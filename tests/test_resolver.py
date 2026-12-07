@@ -9,11 +9,17 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from datamodel_code_generator.reference import FieldNameResolver, ModelResolver, ModelType, PydanticFieldNameResolver
+from datamodel_code_generator.reference import (
+    EnumFieldNameResolver,
+    FieldNameResolver,
+    ModelResolver,
+    ModelType,
+    PydanticFieldNameResolver,
+)
 from tests.conftest import assert_output
 from tests.data.python.model_resolver_pickle_types import (
     GLOBAL_REDUCE_MODEL_RESOLVER,
@@ -23,7 +29,9 @@ from tests.data.python.model_resolver_pickle_types import (
     TupleReduceModelResolver,
 )
 
-EXPECTED_RESOLVER_PATH = Path(__file__).parent / "data" / "expected" / "resolver"
+if TYPE_CHECKING:
+    from datamodel_code_generator.format import PythonVersion
+
 MODEL_RESOLVER_PICKLE_HELPER = Path(__file__).parent / "data" / "python" / "model_resolver_pickle_compat.py"
 MODEL_RESOLVER_MAIN_PICKLE = Path(__file__).parent / "data" / "python" / "model_resolver_main_protocol4.pickle.b64"
 MODEL_RESOLVER_SLOTTED_MAIN_PICKLE = (
@@ -41,9 +49,19 @@ MODEL_RESOLVER_SLOTTED_MAIN_PICKLE = (
     ],
 )
 def test_get_valid_field_name(name: str, expected_resolved: str) -> None:
-    """Test field name resolution to valid Python identifiers."""
     resolver = FieldNameResolver()
     assert expected_resolved == resolver.get_valid_name(name)
+
+
+def test_enum_field_name_resolver_without_a_target_reads_the_oldest_target() -> None:
+    """Name the members of a subclass enum by the builtin attributes of the oldest target, not of the host.
+
+    ``float.from_number`` exists from Python 3.14 only, so a resolver that read the running interpreter named the
+    member ``from_number_`` on 3.14 and ``from_number`` on 3.13. A resolver without a target reads the table of the
+    oldest supported target, as every resolver with a target reads the table of its own.
+    """
+    resolver = EnumFieldNameResolver(use_subclass_enum=True)
+    assert_output("".join(f"{name} -> {resolver.get_valid_name(name)}\n" for name in ("from_number", "upper", "plain")))
 
 
 def test_model_resolver_default_field_policy_is_lazy_and_compatible() -> None:
@@ -140,6 +158,44 @@ def test_model_resolver_public_field_mapping_preserves_independent_instances_and
     assert resolver.default_class_name_generator("3name") == "Replacement3name"
 
 
+def test_model_resolver_builds_a_resolver_class_that_takes_the_arguments_of_0_89_0() -> None:
+    """Build a resolver class whose ``__init__`` takes the arguments of 0.89.0, as the numbered-member option is off.
+
+    ``capitalise_numbered_enum_members`` is passed only when it is on, so such a class names enum members as before.
+    """
+
+    class LegacyArgumentsResolver(EnumFieldNameResolver):
+        def __init__(
+            self,
+            *,
+            aliases: dict[str, str] | None = None,
+            snake_case_field: bool = False,
+            empty_field_name: str | None = None,
+            original_delimiter: str | None = None,
+            special_field_name_prefix: str | None = None,
+            remove_special_field_name_prefix: bool = False,
+            capitalise_enum_members: bool = False,
+            no_alias: bool = False,
+            use_subclass_enum: bool = False,
+            target_python_version: PythonVersion | None = None,
+        ) -> None:
+            super().__init__(
+                aliases=aliases,
+                snake_case_field=snake_case_field,
+                empty_field_name=empty_field_name,
+                original_delimiter=original_delimiter,
+                special_field_name_prefix=special_field_name_prefix,
+                remove_special_field_name_prefix=remove_special_field_name_prefix,
+                capitalise_enum_members=capitalise_enum_members,
+                no_alias=no_alias,
+                use_subclass_enum=use_subclass_enum,
+                target_python_version=target_python_version,
+            )
+
+    resolver = ModelResolver(field_name_resolver_classes={ModelType.ENUM: LegacyArgumentsResolver})
+    assert_output(f"{resolver.get_valid_field_name('a', {'a'}, model_type=ModelType.ENUM)}\n")
+
+
 def test_model_resolver_output_providers_load_only_for_compatibility_access() -> None:
     """Exercise the lazy fast path and the full legacy mapping in a fresh process."""
     result = subprocess.run(
@@ -176,13 +232,16 @@ def test_model_resolver_output_providers_load_only_for_compatibility_access() ->
         text=True,
     )
 
-    assert_output(result.stdout, EXPECTED_RESOLVER_PATH / "field_name_resolver_laziness.txt")
+    assert_output(result.stdout)
 
 
 def test_model_resolver_pickles_are_compatible_across_the_resolver_state_rename(  # noqa: PLR0914
     tmp_path: Path,
 ) -> None:
-    """Load a main-branch pickle and expose current pickles to the earlier public layout."""
+    """Load a main-branch pickle and expose current pickles to the earlier public layout.
+
+    The resolver loaded from the main-branch pickle also names an item class and a numbered enum member.
+    """
     resolver = ModelResolver()
     shallow_copy = copy.copy(resolver)
     deep_copy = copy.deepcopy(resolver)
@@ -197,6 +256,11 @@ def test_model_resolver_pickles_are_compatible_across_the_resolver_state_rename(
     replacement_shallow_copy = copy.copy(replacement_resolver)
     replacement_deep_copy = copy.deepcopy(replacement_resolver)
     replacement_pickle_copy = pickle.loads(pickle.dumps(replacement_resolver, protocol=4))
+    keyed_resolver = ModelResolver()
+    keyed_reference = keyed_resolver.add(["#/definitions/Pet"], "Pet")
+    restored_keyed_reference = pickle.loads(pickle.dumps(keyed_resolver, protocol=4)).references[keyed_reference.path]
+    restored_reference_state, reference_state = vars(restored_keyed_reference).copy(), vars(keyed_reference).copy()
+    new_model_key = restored_reference_state.pop("_model_key") != reference_state.pop("_model_key")
 
     slotted_resolver = SlottedModelResolver()
     slotted_resolver.slot_marker = "current-slot"
@@ -231,6 +295,8 @@ def test_model_resolver_pickles_are_compatible_across_the_resolver_state_rename(
             f"{replacement_pickle_copy.field_name_resolvers is replacement_resolver.field_name_resolvers}\n"
             "replacement pickle field: "
             f"{replacement_pickle_copy.get_valid_field_name('3name', model_type=ModelType.CLASS)}\n"
+            f"reference pickle keeps state: {restored_reference_state == reference_state}\n"
+            f"reference pickle takes a new model key: {new_model_key}\n"
             "current slotted roundtrip\n"
             f"state layout: {'private' if '_field_name_resolvers' in vars(restored_slotted_resolver) else 'public'}\n"
             f"slot marker: {restored_slotted_resolver.slot_marker}\n"
@@ -258,7 +324,7 @@ def test_model_resolver_pickles_are_compatible_across_the_resolver_state_rename(
         )
         outputs.append(result.stdout)
 
-    assert_output("".join(outputs), EXPECTED_RESOLVER_PATH / "model_resolver_pickle_compatibility.txt")
+    assert_output("".join(outputs))
 
 
 def test_model_resolver_reference_name_cache_preserves_multiplicity() -> None:
@@ -321,7 +387,6 @@ def test_model_resolver_reference_name_cache_preserves_multiplicity() -> None:
             f"legacy cache allocated: {legacy_allocated.name}\n",
             f"counter cache allocated: {counter_allocated.name}\n",
         )),
-        EXPECTED_RESOLVER_PATH / "reference_name_multiplicity.txt",
     )
 
 
@@ -434,7 +499,6 @@ def test_ascii_identifier_fallback_prefixes_empty_and_numeric_names() -> None:
 
 
 def test_hierarchical_flat_alias() -> None:
-    """Test traditional flat alias resolution."""
     resolver = FieldNameResolver(aliases={"name": "name_alias"})
     field_name, alias = resolver.get_valid_field_name_and_alias("name")
     assert field_name == "name_alias"
@@ -481,7 +545,6 @@ def test_hierarchical_alias_priority() -> None:
 
 
 def test_hierarchical_class_name_provided_but_no_scoped_aliases() -> None:
-    """Test when class_name is provided but no scoped aliases are configured."""
     resolver = FieldNameResolver(aliases={"name": "name_alias"})
     field_name, alias = resolver.get_valid_field_name_and_alias("name", class_name="User")
     assert field_name == "name_alias"
@@ -577,7 +640,6 @@ def test_multiple_aliases_scoped() -> None:
 
 
 def test_multiple_aliases_mixed_with_single() -> None:
-    """Test mixing multiple aliases with single aliases."""
     resolver = FieldNameResolver(
         aliases={
             "multi": ["alias1", "alias2"],

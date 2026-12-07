@@ -3,28 +3,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, get_args
 
+from datamodel_code_generator._client.model_facts import _name
+from datamodel_code_generator._container_kinds import MAPPINGS
+from datamodel_code_generator._message_text import english_list
+from datamodel_code_generator._openapi_codec_plan import codec_file, extras_symbols, named_symbols
 from datamodel_code_generator._openapi_wire_plan import CodecDiagnostic
 from datamodel_code_generator._python_type_annotation import render_python_type_expr
+from datamodel_code_generator._runtime.model_codecs.media import JSONKind
 from datamodel_code_generator._target_contract import (
     BoundType,
-    BuiltinType,
     GeneratedEnumMember,
     GeneratedSymbolType,
     GenericType,
-    ImportedType,
-    KnownBackendValue,
     LiteralScalar,
     LiteralType,
-    NoneType,
+    UnionDiscriminator,
     UnionType,
 )
+from datamodel_code_generator._target_operations import UNSPELLABLE, Refusal, native_type
+from datamodel_code_generator._target_types import container_slot, is_none, is_wrapper, present
+from datamodel_code_generator.model._decisions.tag_value import tag_key
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator
+    from collections.abc import Collection, Iterable, Iterator
 
     from datamodel_code_generator._client.model_facts import ModelFacts
+    from datamodel_code_generator._container_kinds import ContainerSlot
     from datamodel_code_generator._openapi_wire_plan import CodecReason, WirePlan
     from datamodel_code_generator._target_contract import (
         GeneratedTypeContractBatch,
@@ -32,34 +38,20 @@ if TYPE_CHECKING:
         SymbolId,
         TypeUseId,
         TypeView,
-        UnionDiscriminator,
     )
     from datamodel_code_generator._target_module import TypeNames
 
 CodecBackend: TypeAlias = Literal[
     "pydantic_v2.BaseModel", "pydantic_v2.dataclass", "msgspec.Struct", "dataclasses.dataclass", "typing.TypedDict"
 ]
-CodecKind: TypeAlias = Literal["pydantic", "pydantic_dataclass", "msgspec", "stdlib"]
-JSONKind: TypeAlias = Literal["object", "array", "string", "number", "boolean"]
 Shape: TypeAlias = "Class | Items | Fixed | Values | Choice | None"
-_KINDS: Final[dict[CodecBackend, CodecKind]] = {
-    "pydantic_v2.BaseModel": "pydantic",
-    "pydantic_v2.dataclass": "pydantic_dataclass",
-    "msgspec.Struct": "msgspec",
-    "dataclasses.dataclass": "stdlib",
-    "typing.TypedDict": "stdlib",
-}
-_SEQUENCES: Final = {
-    "list": "list",
-    "typing.List": "list",
-    "typing.Sequence": "list",
-    "collections.abc.Sequence": "list",
+_ITEM_KINDS: Final[dict[ContainerSlot, str]] = {
+    "frozen_set": "frozenset",
     "set": "set",
-    "frozenset": "frozenset",
-    "tuple": "tuple",
+    "sequence": "list",
+    "list": "list",
 }
 _PAIR: Final = 2
-_MAPPINGS: Final = frozenset({"dict", "typing.Mapping", "collections.abc.Mapping"})
 _LEAVES: Final = frozenset({
     "bytes",
     "datetime.datetime",
@@ -80,14 +72,33 @@ _PLAIN: Final = frozenset({
     "list",
     "dict",
 })
-_ALL_KINDS: Final[tuple[JSONKind, ...]] = ("object", "array", "string", "number", "boolean")
-_JSON_KINDS: Final[dict[str | None, tuple[JSONKind, ...]]] = {
-    **dict.fromkeys(_MAPPINGS | {"dict"}, ("object",)),
-    **dict.fromkeys(_SEQUENCES, ("array",)),
-    "bool": ("boolean",),
-    "int": ("number",),
-    "float": ("number",),
-    "decimal.Decimal": ("string", "number"),
+_ALL_KINDS: Final[tuple[JSONKind, ...]] = get_args(JSONKind)
+
+
+@dataclass(frozen=True, slots=True)
+class CodecRuntime:
+    """The runtime module and class of a backend's codec, the modules that one imports, and whether it maps fields.
+
+    A package's bindings import the codec from `module` and the package copies `modules`, so both follow one record.
+    """
+
+    module: str
+    codec: str
+    imports: tuple[str, ...] = ()
+    mapped: bool = False
+
+    @property
+    def modules(self) -> tuple[str, ...]:
+        """Return the runtime modules a package of the backend copies for its codec."""
+        return tuple(map(codec_file, (*self.imports, self.module)))
+
+
+CODEC_RUNTIMES: Final[dict[CodecBackend, CodecRuntime]] = {
+    "pydantic_v2.BaseModel": CodecRuntime("pydantic_models", "PydanticCodec", ("pydantic_adapters",)),
+    "pydantic_v2.dataclass": CodecRuntime("pydantic_dataclasses", "PydanticDataclassCodec", ("pydantic_adapters",)),
+    "msgspec.Struct": CodecRuntime("msgspec_structs", "MsgspecCodec"),
+    "dataclasses.dataclass": CodecRuntime("stdlib_dataclasses", "DataclassCodec", mapped=True),
+    "typing.TypedDict": CodecRuntime("stdlib_typeddicts", "TypedDictCodec", mapped=True),
 }
 
 
@@ -126,7 +137,7 @@ class Choice:
 
     kinds: tuple[tuple[JSONKind, Shape], ...]
     tag: str | None = None
-    tags: tuple[tuple[str, SymbolId], ...] = ()
+    tags: tuple[tuple[str | int | bool, SymbolId], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,17 +156,20 @@ class Model:
 
     symbol: SymbolId
     fields: tuple[Field, ...]
-    keyed: bool
 
 
 @dataclass(frozen=True, slots=True)
 class CodecUse:
-    """One directional use's acquired native type and optional stdlib conversion."""
+    """One directional use's acquired native type and optional stdlib conversion.
+
+    `extras` says the type reaches a Pydantic dataclass that allows extra members, which its codec writes through the
+    runtime's serializer, as Pydantic's own writes none.
+    """
 
     use: TypeUseId
-    kind: CodecKind
     type: TypeView
     shape: Shape = None
+    extras: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,26 +179,21 @@ class ClientCodecs:
     uses: tuple[CodecUse, ...]
     models: tuple[Model, ...]
     diagnostics: tuple[CodecDiagnostic, ...]
-    imports: tuple[tuple[int, str], ...]
     backend: CodecBackend
 
     def __contains__(self, use: TypeUseId) -> bool:
         """Return whether a selected use has an acquired native codec."""
         return any(item.use == use for item in self.uses)
 
+    @property
+    def runtime(self) -> CodecRuntime:
+        """Return the codec runtime of the package's backend."""
+        return CODEC_RUNTIMES[self.backend]
 
-def _name(value: TypeView) -> str | None:
-    name = None
-    if isinstance(value, BuiltinType):
-        name = value.name
-    elif isinstance(value, ImportedType):
-        name = f"{value.import_.from_}.{value.import_.import_}"
-    return name
-
-
-def _literal_kind(value: LiteralType) -> str | None:
-    kinds = {item.kind if isinstance(item, LiteralScalar) else "enum" for item in value.values}
-    return next(iter(kinds)) if len(kinds) == 1 and kinds <= {"str", "int", "none"} else None
+    @property
+    def extras(self) -> bool:
+        """Return whether a codec writes the extra members of Pydantic dataclasses."""
+        return any(item.extras for item in self.uses)
 
 
 class _Planner:
@@ -195,7 +204,7 @@ class _Planner:
 
     def __init__(self, backend: CodecBackend, facts: ModelFacts) -> None:
         self.backend, self.facts = backend, facts
-        self.symbols, self.members = facts.symbols, facts.members
+        self.symbols = facts.symbols
         self.models: dict[SymbolId, Model] = {}
         self.building: set[SymbolId] = set()
         self.aliases: set[SymbolId] = set()
@@ -221,21 +230,20 @@ class _Planner:
         self, value: TypeView, schema: SourceLocation | None, declared: UnionDiscriminator | None = None
     ) -> Shape:
         """Return a type's conversion; an alias passes the discriminator it declares to the union it stands for."""
-        if isinstance(value, NoneType):
+        if is_none(value):
             return None
         if isinstance(value, UnionType):
             return self.union(value, schema, declared or value.discriminator)
         if isinstance(value, GeneratedSymbolType):
             symbol = self.symbols[value.symbol]
-            if symbol.kind in {"alias", "root"}:
-                if value.symbol in self.aliases:
-                    return None
-                root = self.root(symbol.id)
+            if (facts := self.facts.tables.wrapped(value, self.aliases)) is not None:
                 self.aliases.add(value.symbol)
                 try:
-                    return self.shape(root, schema, declared or symbol.discriminator)
+                    return self.shape(facts.type, schema, declared or symbol.discriminator)
                 finally:
                     self.aliases.remove(value.symbol)
+            if is_wrapper(symbol):
+                return None
             if symbol.kind == "enum":
                 return Class(value)
             if symbol.id not in self.models and symbol.id not in self.building:
@@ -249,26 +257,26 @@ class _Planner:
                         == LiteralScalar(kind="none", value=None),
                     )
                     for field in self.facts.fields(symbol.id)
-                    if field.member.model_facts is not None
-                    and field.member.model_facts.backend.constructor_init
-                    != KnownBackendValue(LiteralScalar(kind="bool", value=False))
+                    if field.member.model_facts is not None and field.member.model_facts.in_init
                 )
-                self.models[symbol.id] = Model(symbol.id, fields, symbol.backend == "typeddict")
+                self.models[symbol.id] = Model(symbol.id, fields)
                 self.building.remove(symbol.id)
             return Class(value)
         if isinstance(value, GenericType):
             if value.tuple_form == "fixed":
                 return Fixed(tuple(self.shape(item, schema) for item in value.arguments))
-            name = _name(value.base)
-            if name in _MAPPINGS and len(value.arguments) == _PAIR:
+            slot = container_slot(value)
+            if slot in MAPPINGS.slots and len(value.arguments) == _PAIR:
                 key, item = value.arguments
                 if _name(key) not in {"str", "object", "typing.Any", "typing_extensions.Any"}:
                     self.report(f"The {self.label(key)} key type has no {self.backend} conversion", schema)
                 nested = self.shape(item, schema)
                 return None if nested is None else Values(nested)
-            if name in _SEQUENCES and len(value.arguments) == 1:
+            if (kind := "tuple" if value.tuple_form == "variadic" else _ITEM_KINDS.get(slot)) is not None and len(
+                value.arguments
+            ) == 1:
                 item = self.shape(value.arguments[0], schema)
-                return None if item is None and _SEQUENCES[name] == "list" else Items(item, _SEQUENCES[name])
+                return None if item is None and kind == "list" else Items(item, kind)
             return None
         if isinstance(value, LiteralType):
             enums = [item for item in value.values if isinstance(item, GeneratedEnumMember)]
@@ -280,41 +288,34 @@ class _Planner:
         self.unsupported(value, schema)
         return None
 
-    def root(self, symbol: SymbolId) -> TypeView:
-        return next(member.model_facts.type for member in self.members[symbol] if member.model_facts is not None)
+    def flattened(
+        self,
+        members: tuple[TypeView, ...],
+        declared: UnionDiscriminator | None = None,
+        seen: frozenset[SymbolId] = frozenset(),
+    ) -> Iterator[tuple[TypeView, UnionDiscriminator | None]]:
+        """Yield the members a union stands for, through its aliases and root models, each with its discriminator.
 
-    def flattened(self, members: tuple[TypeView, ...], seen: frozenset[SymbolId] = frozenset()) -> Iterator[TypeView]:
+        A member's discriminator is the outermost declaration on its path, as ``shape`` passes it on: the union's, then
+        the one of each alias or root model, or of the union it wraps, it passes through.
+        """
         for member in members:
             if (
                 isinstance(member, GeneratedSymbolType)
-                and member.symbol not in seen
-                and self.symbols[member.symbol].kind == "alias"
+                and (facts := self.facts.tables.wrapped(member, seen)) is not None
             ):
-                root = self.root(member.symbol)
-                yield from self.flattened(
-                    root.members if isinstance(root, UnionType) else (root,), seen | {member.symbol}
+                own = self.symbols[member.symbol].discriminator or (
+                    facts.type.discriminator if isinstance(facts.type, UnionType) else None
                 )
-            elif not isinstance(member, NoneType):
-                yield member
-
-    def kinds(self, value: TypeView) -> tuple[JSONKind, ...]:
-        if isinstance(value, GeneratedSymbolType):
-            if (symbol := self.symbols[value.symbol]).kind == "enum":
-                kinds = {item.kind for item in symbol.values if item is not None}
-                return tuple(kind for kind, native in (("string", "str"), ("number", "int")) if native in kinds)
-            return ("object",)
-        if isinstance(value, GenericType):
-            return ("object",) if _name(value.base) in _MAPPINGS else ("array",)
-        if isinstance(value, LiteralType):
-            native = _literal_kind(value)
-            return ("string",) if native == "str" else ("number",) if native == "int" else ()
-        name = _name(value)
-        if name in {"object", "typing.Any"}:
-            return _ALL_KINDS
-        return _JSON_KINDS.get(name, ("string",))
+                yield from self.flattened(present(facts.type), declared or own, seen | {member.symbol})
+            elif not is_none(member):
+                yield member, declared
 
     def union(self, value: UnionType, schema: SourceLocation | None, declared: UnionDiscriminator | None) -> Shape:
-        members = tuple(dict.fromkeys(self.flattened(value.members)))
+        flat: dict[TypeView, UnionDiscriminator | None] = {}
+        for member, given in self.flattened(value.members):
+            flat.setdefault(member, given)
+        members = tuple(flat)
         shapes = [(member, self.shape(member, schema)) for member in members]
         if not any(shape is not None for _, shape in shapes):
             return None
@@ -328,7 +329,8 @@ class _Planner:
         model_shapes = [Class(GeneratedSymbolType(symbol)) for symbol in models]
         kinds: dict[JSONKind, Shape] = {}
         for member, shape in shapes:
-            for kind in self.kinds(member):
+            found = self.facts.tables.json_kinds(member, "codec")
+            for kind in (kind for kind in _ALL_KINDS if found is None or kind in found):
                 if (
                     kind in kinds
                     and (shape is not None or kinds[kind] is not None)
@@ -342,47 +344,53 @@ class _Planner:
                 kinds[kind] = shape
         tag, tags = None, ()
         if len(models) > 1:
-            tag, tags = self.discriminator(models, declared)
+            tag, tags = self.discriminator(
+                models, declared or _joined_declarations(flat[GeneratedSymbolType(symbol)] for symbol in models)
+            )
             kinds.pop("object", None)
         return Choice(tuple(kinds.items()), tag, tags)
 
     def discriminator(
         self, models: list[SymbolId], declared: UnionDiscriminator | None
-    ) -> tuple[str | None, tuple[tuple[str, SymbolId], ...]]:
-        """Return a union's discriminator property and the model of each of its values.
-
-        A model takes the values of its literal field of that property, else the values mapped to it, else the last
-        segment of the path of the schema it is generated from.
-        """
+    ) -> tuple[str | None, tuple[tuple[str | int | bool, SymbolId], ...]]:
+        """Return a union's discriminator property and the model of each of its values: the tags the model reads."""
         if declared is None:
             self.report(
-                f"The union of {' and '.join(self.symbols[item].name for item in models)} "
+                f"The union of {english_list((self.symbols[item].name for item in models), 'and', 'each')} "
                 f"needs a declared discriminator for the {self.backend} converter"
             )
             return None, ()
         tag = declared.property_name
-        mapped: dict[str, list[str]] = {}
-        for name, target in declared.mapping:
-            mapped.setdefault(target, []).append(name)
-        tags: dict[str, SymbolId] = {}
+        variants = dict(declared.variants)
+        tags: dict[object, tuple[str | int | bool, SymbolId]] = {}
         for symbol in models:
-            field = next((field for field in self.facts.fields(symbol) if field.wire_name == tag), None)
-            type_ = None if field is None else field.type
-            values = (
-                [item.value for item in type_.values if isinstance(item, LiteralScalar) and isinstance(item.value, str)]
-                if isinstance(type_, LiteralType)
-                else []
-            )
-            source = self.symbols[symbol].source
-            values = values or mapped.get(source, []) or [source.rsplit("/", 1)[-1]]
-            for name in values:
-                if name in tags and tags[name] != symbol:
+            for name in variants.get(self.symbols[symbol].source, ()):
+                key = tag_key(name, "type-and-value")
+                if key in tags and tags[key][1] != symbol:
                     self.report(f"The discriminator {tag} gives {name} to two union models")
-                tags[name] = symbol
-        return tag, tuple(tags.items())
+                tags[key] = name, symbol
+        return tag, tuple(tags.values())
 
 
-def plan_client_codecs(  # ruff: ignore[too-many-arguments]
+def _joined_declarations(declared: Iterable[UnionDiscriminator | None]) -> UnionDiscriminator | None:
+    """Return the one declaration the unions of several models make together, or None.
+
+    The models of a union that declares no discriminator are told apart by the declarations of the unions they come
+    from, the aliases and root models it lists: every model needs one, and all of them the same property.
+    """
+    found = tuple(declared)
+    known = tuple(item for item in found if item is not None)
+    if not known or len(known) != len(found) or len({item.property_name for item in known}) != 1:
+        return None
+    by_source: dict[str, list[str | int | bool]] = {}
+    for item in known:
+        for source, names in item.variants:
+            by_source.setdefault(source, []).extend(names)
+    variants = tuple((source, tuple(names)) for source, names in by_source.items())
+    return UnionDiscriminator(known[0].property_name, variants)
+
+
+def plan_client_codecs(
     batch: GeneratedTypeContractBatch,
     wire: WirePlan,
     backend: CodecBackend,
@@ -396,32 +404,23 @@ def plan_client_codecs(  # ruff: ignore[too-many-arguments]
     A use whose type `names` cannot import in a generated module is reported instead.
     """
     planner = _Planner(backend, facts)
+    extras = extras_symbols(facts.symbols, facts.members)
     planned = []
     for use in batch.type_uses:
         if use.id not in uses or use.id.direction == "neutral" or use.schema is None:
             continue
         planner.source = use.id.use_site
-        if use.state != "bound" or use.type is None:
-            planner.report(
-                "The use has no generated native type",
-                code="BND_MODEL_SCOPE_REQUIRED" if use.state == "not_generated" else use.reason or "MC_BINDING_MISSING",
-            )
+        if isinstance(value := native_type(use), Refusal):
+            planner.report(value.message, code=value.code)
             continue
-        if names.unspellable(use.type):
-            planner.report(
-                "The use's final type has no expression a generated module can import",
-                code="BND_TYPE_EXPRESSION_UNSUPPORTED",
-            )
+        if names.unspellable(value):
+            planner.report(UNSPELLABLE.message, code=UNSPELLABLE.code)
             continue
-        kind = _KINDS[backend]
-        shape = None
-        if kind == "stdlib":
-            shape = planner.shape(use.type, use.schema)
-        planned.append(CodecUse(use.id, kind, use.type, shape))
+        shape = planner.shape(value, use.schema) if CODEC_RUNTIMES[backend].mapped else None
+        planned.append(CodecUse(use.id, value, shape, not extras.isdisjoint(named_symbols(value))))
     return ClientCodecs(
         tuple(planned),
         tuple(planner.models[key] for key in sorted(planner.models)),
         (*wire.diagnostics, *planner.diagnostics),
-        tuple(facts.imports.items()),
         backend,
     )

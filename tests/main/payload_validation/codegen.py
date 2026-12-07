@@ -12,16 +12,18 @@ from dataclasses import dataclass, is_dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from packaging.version import Version
+from pydantic import VERSION as PYDANTIC_VERSION
 from pydantic import TypeAdapter, ValidationError
 
 from datamodel_code_generator import enable_parsed_source_cache
 from datamodel_code_generator.__main__ import Exit, main
 from tests.conftest import assert_output
-from tests.main.conftest import EXPECTED_MAIN_PATH
 
 from .constants import (
     PAYLOAD_CLASS_NAME,
-    PAYLOAD_CODEGEN_WARNING_FILES,
+    PAYLOAD_CODEGEN_WARNING_CASES,
+    PAYLOAD_RUNS_UNSET_TARGET_PYDANTIC_VERSION,
     PAYLOAD_TARGET_PYDANTIC_VERSION,
     PAYLOAD_TARGET_PYTHON_VERSION,
 )
@@ -33,8 +35,38 @@ if TYPE_CHECKING:
     from .models import SchemaCase
 
 
+_PYDANTIC_FLOOR_STATEMENT = re.compile(r"The generated models need pydantic>=(?P<minimum>\d+(?:\.\d+)*)")
+"""The statement of the Pydantic release that generated models need above the target, with that release."""
+
+
+def _stated_floor(recorded: list[warnings.WarningMessage]) -> str | None:
+    """Return the release that the recorded statement of a generation names, or None."""
+    return next(
+        (match["minimum"] for record in recorded if (match := _PYDANTIC_FLOOR_STATEMENT.match(str(record.message)))),
+        None,
+    )
+
+
+def _stated_msgspec_limit(recorded: list[warnings.WarningMessage], backend: PayloadBackend) -> str | None:
+    """Return the first warning of a msgspec generation that states what msgspec cannot decode or check, or None.
+
+    Those warnings start with "msgspec" ("msgspec cannot decode", "msgspec.Meta does not take", ...); the tests of those
+    limits decode the models, and a payload test of the case would fail on the stated limit. Other warnings of the
+    generation do not skip the case.
+    """
+    if backend is not PayloadBackend.MSGSPEC:
+        return None
+    messages = (str(record.message) for record in recorded if issubclass(record.category, UserWarning))
+    return next((message for message in messages if message.startswith("msgspec")), None)
+
+
 def _safe_filename(case_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", case_id)
+
+
+def _output_path(case: SchemaCase, directory: Path) -> Path:
+    """Return where a case's models go: a module, or a package directory for a modular case."""
+    return directory / ("model" if case.modular else "model.py")
 
 
 def _write_input_schema(case: SchemaCase, directory: Path) -> Path:
@@ -50,6 +82,10 @@ def _write_input_schema(case: SchemaCase, directory: Path) -> Path:
 
 class PayloadAdapterError(Exception):
     """Raised when a generated payload adapter cannot be created."""
+
+
+class PayloadModelError(Exception):
+    """Raised when a generated model raises an error that is no rejection of the payload; it holds the error's type."""
 
 
 @dataclass(frozen=True)
@@ -88,16 +124,19 @@ class PayloadRuntime:
 
         return False
 
-    def assert_rejects_python(self, payload: Any) -> None:
-        """Assert the backend rejects a Python payload."""
+    def accepts_python(self, payload: object) -> bool:
+        """Return whether the backend accepts a Python payload; an exception that is no rejection raises its type."""
         try:
             self.validate_python(payload)
         except Exception as exception:
             if self.is_rejection_exception(exception):
-                return
-            raise
+                return False
+            raise PayloadModelError(type(exception).__name__) from exception
+        return True
 
-        pytest.fail(f"{self.backend.value} runtime accepted an invalid payload")
+    def assert_rejects_python(self, payload: Any) -> None:
+        if self.accepts_python(payload):
+            pytest.fail(f"{self.backend.value} runtime accepted an invalid payload")
 
     def validate_python(self, payload: Any) -> Any:
         """Validate or construct the payload using the generated backend."""
@@ -146,7 +185,10 @@ def _payload_codegen_args(case: SchemaCase, input_path: Path, output_path: Path,
     ]
     if case.input_file_type == "openapi":
         args.extend(["--openapi-scopes", "schemas", "--strict-nullable"])
-    if backend in {PayloadBackend.PYDANTIC_V2, PayloadBackend.PYDANTIC_V2_DATACLASS}:
+    if not PAYLOAD_RUNS_UNSET_TARGET_PYDANTIC_VERSION and backend in {
+        PayloadBackend.PYDANTIC_V2,
+        PayloadBackend.PYDANTIC_V2_DATACLASS,
+    }:
         args.extend(["--target-pydantic-version", PAYLOAD_TARGET_PYDANTIC_VERSION])
     args.extend(case.backend_extra_args.get(backend, ()))
     return args
@@ -161,8 +203,14 @@ def _run_payload_codegen(args: list[str]) -> Exit:
 
 
 def _load_payload_type(module_name: str, output_path: Path) -> Any:
-    """Load the named alias, including None, or the sole generated class."""
-    spec = importlib.util.spec_from_file_location(module_name, output_path)
+    """Load the named alias, including None, or the sole generated class; a package directory loads its __init__."""
+    spec = (
+        importlib.util.spec_from_file_location(
+            module_name, output_path / "__init__.py", submodule_search_locations=[str(output_path)]
+        )
+        if output_path.is_dir()
+        else importlib.util.spec_from_file_location(module_name, output_path)
+    )
     if spec is None or spec.loader is None:
         msg = f"Unable to import generated module from {output_path}"
         raise PayloadAdapterError(msg)
@@ -210,35 +258,65 @@ def _payload_runtime(payload_type: Any, backend: PayloadBackend) -> PayloadRunti
             raise PayloadAdapterError(msg)
 
 
+def _assert_codegen_warnings(messages: list[str]) -> None:
+    """Compare the warnings of a case's generation, other than the floor statement, as the test's ``warnings``.
+
+    Each test that loads the case compares them, also when an earlier test of the session generated it.
+    """
+    assert_output(
+        json.dumps([message for message in messages if not _PYDANTIC_FLOOR_STATEMENT.match(message)], indent=2) + "\n",
+        name="warnings",
+    )
+
+
+def _cache_key(case: SchemaCase, backend: PayloadBackend) -> tuple[str, ...]:
+    """Name a generation by its backend, its case and the arguments the case adds for that backend."""
+    return (backend.value, case.id, *case.backend_extra_args.get(backend, ()))
+
+
 def generate_payload_runtime(
     case: SchemaCase,
     generated_model_cache: dict[str, Any],
     backend: PayloadBackend,
 ) -> PayloadRuntime:
-    """Generate or load the backend runtime for a payload validation case."""
-    runtimes: dict[tuple[str, str], PayloadRuntime] = generated_model_cache["adapters"]
-    cache_key = (backend.value, case.id)
+    """Generate or load the backend runtime for a payload validation case.
+
+    The generation's statement of the Pydantic release that the models need above the payload target is kept for
+    ``runtime_below_stated_floor``, not raised.
+    """
+    runtimes: dict[tuple[str, ...], PayloadRuntime] = generated_model_cache["adapters"]
+    cache_key = _cache_key(case, backend)
+    compare_warnings = case.id in PAYLOAD_CODEGEN_WARNING_CASES
     if (runtime := runtimes.get(cache_key)) is not None:
+        if compare_warnings:
+            _assert_codegen_warnings(generated_model_cache["warnings"][cache_key])
         return runtime
 
-    case_dir = generated_model_cache["base"] / _safe_filename(backend.value) / _safe_filename(case.id)
+    module_digest = hashlib.sha256("\0".join(cache_key).encode()).hexdigest()
+    case_dir = (
+        generated_model_cache["base"] / _safe_filename(backend.value) / _safe_filename(case.id) / module_digest[:12]
+    )
     case_dir.mkdir(parents=True, exist_ok=True)
     input_path = _write_input_schema(case, case_dir)
-    output_path = case_dir / "model.py"
-    warning_file = PAYLOAD_CODEGEN_WARNING_FILES.get(case.id)
+    output_path = _output_path(case, case_dir)
     with warnings.catch_warnings(record=True) as captured:
-        if warning_file:
+        if compare_warnings:
             warnings.simplefilter("always", UserWarning)
+        else:
+            if backend is PayloadBackend.MSGSPEC:
+                warnings.simplefilter("always", UserWarning)
+            warnings.filterwarnings("ignore", r"The schema at .* admits (only its const|no value)", UserWarning)
+        warnings.filterwarnings("always", _PYDANTIC_FLOOR_STATEMENT.pattern, UserWarning)
         return_code = _run_payload_codegen(_payload_codegen_args(case, input_path, output_path, backend))
-    if warning_file:
-        assert_output(
-            json.dumps([str(warning.message) for warning in captured], indent=2) + "\n",
-            EXPECTED_MAIN_PATH / warning_file,
-        )
+    generated_model_cache.setdefault("floors", {})[cache_key] = _stated_floor(captured)
+    generated_model_cache.setdefault("limits", {})[cache_key] = _stated_msgspec_limit(captured, backend)
+    if compare_warnings:
+        messages = [str(record.message) for record in captured]
+        generated_model_cache.setdefault("warnings", {})[cache_key] = messages
+        _assert_codegen_warnings(messages)
     if return_code != Exit.OK:
         msg = f"Generation failed with exit code {return_code!r}"
         raise PayloadAdapterError(msg)
-    module_digest = hashlib.sha256("\0".join(cache_key).encode()).hexdigest()
     module_name = f"payload_validation_{module_digest}"
     payload_type = _load_payload_type(module_name, output_path)
     runtime = _payload_runtime(payload_type, backend)
@@ -246,13 +324,46 @@ def generate_payload_runtime(
     return runtime
 
 
-def generate_payload_adapter(case: SchemaCase, generated_model_cache: dict[str, Any]) -> TypeAdapter[Any]:
+def generate_payload_adapter(
+    case: SchemaCase, generated_model_cache: dict[str, Any], backend: PayloadBackend = PayloadBackend.PYDANTIC_V2
+) -> TypeAdapter[Any]:
     """Generate or load the Pydantic v2 adapter for a payload validation case."""
-    runtime = generate_payload_runtime(case, generated_model_cache, PayloadBackend.PYDANTIC_V2)
+    runtime = generate_payload_runtime(case, generated_model_cache, backend)
     if runtime.adapter is None:  # pragma: no cover
         msg = f"{case.id}: pydantic v2 backend did not create a TypeAdapter"
         raise PayloadAdapterError(msg)
     return runtime.adapter
+
+
+def runtime_below_stated_floor(
+    case: SchemaCase, generated_model_cache: dict[str, Any], backend: PayloadBackend
+) -> str | None:
+    """Return the release that the case's generation stated its models need when the installed Pydantic is older."""
+    floor = generated_model_cache.get("floors", {}).get(_cache_key(case, backend))
+    return floor if floor is not None and Version(PYDANTIC_VERSION) < Version(floor) else None
+
+
+def stated_pydantic_floor(case: SchemaCase, directory: Path, backend: PayloadBackend, *args: str) -> str | None:
+    """Generate the case with the arguments added and return the Pydantic release its generation states, or None."""
+    input_path = _write_input_schema(case, directory)
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.filterwarnings("always", _PYDANTIC_FLOOR_STATEMENT.pattern, UserWarning)
+        _run_payload_codegen([*_payload_codegen_args(case, input_path, _output_path(case, directory), backend), *args])
+    return _stated_floor(captured)
+
+
+def _skip_stated_msgspec_limit(
+    case: SchemaCase, generated_model_cache: dict[str, Any], backend: PayloadBackend
+) -> None:
+    """Skip a case whose generation warns about what its msgspec models cannot decode or check."""
+    if (limit := generated_model_cache.get("limits", {}).get(_cache_key(case, backend))) is not None:
+        pytest.skip(f"{case.id} [{backend.value}]: generation states a msgspec limit: {limit}")
+
+
+def _skip_below_stated_floor(case: SchemaCase, generated_model_cache: dict[str, Any], backend: PayloadBackend) -> None:
+    """Skip a case whose generation states that its models need a newer Pydantic than the installed one."""
+    if (floor := runtime_below_stated_floor(case, generated_model_cache, backend)) is not None:
+        pytest.skip(f"{case.id} [{backend.value}]: the generated models need pydantic>={floor}")
 
 
 def load_generated_payload_runtime(
@@ -260,18 +371,27 @@ def load_generated_payload_runtime(
     generated_model_cache: dict[str, Any],
     backend: PayloadBackend,
 ) -> PayloadRuntime:
-    """Generate or load the runtime validator for a payload validation case."""
+    """Generate or load the runtime validator for a payload validation case, skipping it below its stated floor."""
     try:
-        return generate_payload_runtime(case, generated_model_cache, backend)
+        runtime = generate_payload_runtime(case, generated_model_cache, backend)
     except PayloadAdapterError as exc:  # pragma: no cover
+        _skip_below_stated_floor(case, generated_model_cache, backend)
         pytest.fail(f"{case.id} [{backend.value}]: {exc}")
         raise AssertionError from exc
+    _skip_below_stated_floor(case, generated_model_cache, backend)
+    _skip_stated_msgspec_limit(case, generated_model_cache, backend)
+    return runtime
 
 
-def load_generated_payload_adapter(case: SchemaCase, generated_model_cache: dict[str, Any]) -> TypeAdapter[Any]:
-    """Generate or load the Pydantic v2 adapter for a payload validation case."""
+def load_generated_payload_adapter(
+    case: SchemaCase, generated_model_cache: dict[str, Any], backend: PayloadBackend = PayloadBackend.PYDANTIC_V2
+) -> TypeAdapter[Any]:
+    """Generate or load the Pydantic v2 adapter for a payload validation case, skipping it below its stated floor."""
     try:
-        return generate_payload_adapter(case, generated_model_cache)
+        adapter = generate_payload_adapter(case, generated_model_cache, backend)
     except PayloadAdapterError as exc:  # pragma: no cover
+        _skip_below_stated_floor(case, generated_model_cache, backend)
         pytest.fail(f"{case.id}: {exc}")
         raise AssertionError from exc
+    _skip_below_stated_floor(case, generated_model_cache, backend)
+    return adapter

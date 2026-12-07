@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Final
 
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, assert_never
 
 
 class DataclassArguments(TypedDict, total=False):
@@ -28,8 +28,17 @@ class DataclassArguments(TypedDict, total=False):
 
 
 MIN_VERSION: Final[int] = 10
-MAX_VERSION: Final[int] = 13
+MAX_VERSION: Final[int] = 15
 DEFAULT_SHARED_MODULE_NAME: Final[str] = "shared"
+
+
+class _ExitCode:
+    """The exit codes of the command line: `__main__.Exit`, and those its fast paths and target runs return as ints."""
+
+    OK: Final = 0
+    DIFF: Final = 1
+    ERROR: Final = 2
+    INTERRUPTED: Final = 3
 
 
 class InputFileType(Enum):
@@ -60,6 +69,9 @@ class DataModelType(Enum):
     MsgspecStruct = "msgspec.Struct"
 
 
+_PYDANTIC_MODEL_TYPES: Final = frozenset({DataModelType.PydanticV2BaseModel, DataModelType.PydanticV2Dataclass})
+
+
 class _OutputModelFamily(str, Enum):
     """Compatibility family used when preserving input-model references."""
 
@@ -80,8 +92,7 @@ def _get_output_model_family(data_model_type: DataModelType | None) -> _OutputMo
             return _OutputModelFamily.TYPEDDICT
         case DataModelType.MsgspecStruct:
             return _OutputModelFamily.MSGSPEC
-    msg = f"{data_model_type} is unsupported data model type"  # pragma: no cover
-    raise ValueError(msg)  # pragma: no cover
+    assert_never(data_model_type)
 
 
 class ReuseScope(Enum):
@@ -105,6 +116,14 @@ class OpenAPIScope(Enum):
     Webhooks = "webhooks"
     RequestBodies = "requestbodies"
     Api = "api"
+
+
+_DEFAULT_OPENAPI_SCOPES: Final = (OpenAPIScope.Schemas,)
+
+
+def _openapi_scopes_or_default(scopes: list[OpenAPIScope] | None) -> list[OpenAPIScope]:
+    """Return the OpenAPI scopes a configuration gives, or a new list of the default ones where it gives none."""
+    return scopes or [*_DEFAULT_OPENAPI_SCOPES]
 
 
 class AllExportsScope(Enum):
@@ -165,18 +184,27 @@ class HTTPBackend(Enum):
 
 
 class NamingStrategy(Enum):
-    """Strategy for generating unique model names when duplicates occur.
+    """Strategy for naming models and telling duplicate model names apart.
 
     numbered: Append numeric suffix (Address1, Address2) [default].
-    parent_prefixed: Prefix with parent model name (CustomerAddress, UserAddress).
-    full_path: Use full schema path for unique names (OrdersItemsAddress).
+    parent_prefixed: Prefix every nested model with the name of the model that holds it, in CamelCase, nested parents
+        included (CompanyAddress, CompanyEmployeeHomeAddress); the model names are those of full_path where the class
+        names are converted as by default, as a custom_class_name_generator gets the names joined by an underscore
+        (Company_address) here and in CamelCase (CompanyAddress) under full_path.
+    full_path: Prefix every nested model with the names of the models that hold it (CompanyEmployeeHomeAddress).
     primary_first: Prioritize primary schema definitions, others get suffix.
+    definitions_first: Give a definition its own name before any other model that asks for it, in every document, and
+        number the model that took it first; the models are numbered as by numbered otherwise.
+    enclosing_model: Prefix every nested model with the final name of the model it is built for, once (CompanyAddress,
+        StreamEvent1 for the first branch of the union StreamEvent); a definition keeps its own name.
     """
 
     Numbered = "numbered"
     ParentPrefixed = "parent-prefixed"
     FullPath = "full-path"
     PrimaryFirst = "primary-first"
+    DefinitionsFirst = "definitions-first"
+    EnclosingModel = "enclosing-model"
 
 
 class ClassNameAffixScope(Enum):
@@ -240,6 +268,21 @@ class ReadOnlyWriteOnlyModelType(Enum):
     All = "all"
 
 
+class OpenEnums(Enum):
+    """Which enums accept values they do not list (``--open-enums``).
+
+    None_: no enum, as without the option.
+    Extensible: the enums whose schema marks them open (``x-extensible-enum: true``, or ``x-ms-enum`` with
+        ``modelAsString: true``).
+    All: every enum of two or more values, except one whose schema closes it (``x-extensible-enum: false``,
+        ``modelAsString: false``).
+    """
+
+    None_ = "none"
+    Extensible = "extensible"
+    All = "all"
+
+
 class ModuleSplitMode(Enum):
     """Mode for splitting generated models into separate files.
 
@@ -255,10 +298,12 @@ class TargetPydanticVersion(Enum):
     An unset target emits the newest supported feature forms and keeps the populate_by_name config naming of V2,
     and the experimental MISSING import of V2_12.
 
-    V2: Generate code compatible with Pydantic 2.0+ (uses populate_by_name).
+    V2: Generate code tested on Pydantic 2.8.2+, in forms that need 2.1+ (uses populate_by_name).
     V2_11: Generate code for Pydantic 2.11+ (uses validate_by_name).
     V2_12: Generate code for Pydantic 2.12+ (supports MISSING sentinel).
-    V2_14: Generate code for Pydantic 2.14+ (imports MISSING from pydantic).
+    V2_14: Generate code for Pydantic 2.14+ (imports MISSING from pydantic; bytes patterns can select Python's
+        regex engine; pydantic_v2.dataclass writes required Field(...) fields before the fields with defaults of
+        the same class; a number schema keeps multipleOf on a timedelta).
     """
 
     V2 = "2"
@@ -267,17 +312,20 @@ class TargetPydanticVersion(Enum):
     V2_14 = "2.14"
 
 
+def _version_key(version: str) -> tuple[int, ...]:
+    """Convert a dotted version, such as a target or a requirement's minimum, into comparable integer parts."""
+    return tuple(int(part) for part in version.split("."))
+
+
 def _pydantic_version_key(target_version: TargetPydanticVersion | str) -> tuple[int, ...]:
     """Convert a target Pydantic version into comparable integer parts."""
-    value = target_version.value if isinstance(target_version, TargetPydanticVersion) else target_version
-    return tuple(int(part) for part in value.split("."))
+    return _version_key(target_version.value if isinstance(target_version, TargetPydanticVersion) else target_version)
 
 
 def _is_pydantic_version_at_least(
     target_version: TargetPydanticVersion | str,
     minimum: TargetPydanticVersion | str,
 ) -> bool:
-    """Return whether the target Pydantic version is greater than or equal to the minimum."""
     return _pydantic_version_key(target_version) >= _pydantic_version_key(minimum)
 
 
@@ -325,6 +373,9 @@ class StrictTypes(Enum):
     int = "int"
     float = "float"
     bool = "bool"
+    datetime = "datetime"
+    date = "date"
+    time = "time"
 
 
 class DefaultValueType(Enum):
@@ -332,6 +383,21 @@ class DefaultValueType(Enum):
 
     Decimal = "decimal"
     Enum = "enum"
+    Model = "model"
+
+
+class ConstructorFieldOrder(Enum):
+    """What decides the order of the constructor fields of dataclass and msgspec.Struct models."""
+
+    FinalNames = "final-names"
+    WrittenDefaults = "written-defaults"
+
+
+class OpenAPIAsDefinitions(Enum):
+    """OpenAPI schemas that get the model a definitions entry of the same schema gets."""
+
+    PathsBodies = "paths-bodies"
+    RefComponents = "ref-components"
 
 
 class JsonSchemaVersion(Enum):
@@ -452,6 +518,20 @@ class ClientBodyArguments(Enum):
     Both = "both"
 
 
+class ClientAsyncAPIPerspective(Enum):
+    """Which side of its channels an AsyncAPI document describes, whose sends a generated client receives."""
+
+    Server = "server"
+    Client = "client"
+
+
+class ClientTools(Enum):
+    """Which tool table a generated client adds over its operations, for agents that call them by name."""
+
+    Functions = "functions"
+    Mcp = "mcp"
+
+
 __all__ = [
     "DEFAULT_SHARED_MODULE_NAME",
     "MAX_VERSION",
@@ -463,10 +543,13 @@ __all__ = [
     "AllOfMergeMode",
     "AsyncAPIVersion",
     "ClassNameAffixScope",
+    "ClientAsyncAPIPerspective",
     "ClientBodyArguments",
     "ClientSignatureStyle",
+    "ClientTools",
     "ClientType",
     "CollapseRootModelsNameStrategy",
+    "ConstructorFieldOrder",
     "CustomFileHeaderMode",
     "DataModelType",
     "DataclassArguments",
@@ -479,8 +562,10 @@ __all__ = [
     "JsonSchemaVersion",
     "ModuleSplitMode",
     "NamingStrategy",
+    "OpenAPIAsDefinitions",
     "OpenAPIScope",
     "OpenAPIVersion",
+    "OpenEnums",
     "ProtobufVersion",
     "ReadOnlyWriteOnlyModelType",
     "ReuseScope",

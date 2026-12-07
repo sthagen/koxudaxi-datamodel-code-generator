@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import ast
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypeAlias
 
-from datamodel_code_generator.model.base import ALL_MODEL
+from datamodel_code_generator.model._rendered_names import _class_bodies, _expression_names, _parsed
+from datamodel_code_generator.model.base import (
+    _ADDITIONAL_PROPERTIES_TYPE_TEMPLATE_DATA_KEY,
+    ALL_MODEL,
+    _class_body_fields,
+    _mark_forbids_unknown_fields,
+)
 from datamodel_code_generator.reference import ModelType
 
 if TYPE_CHECKING:
     from collections import defaultdict
-    from collections.abc import Collection, Mapping
+    from collections.abc import Callable, Collection, Mapping, Sequence
     from typing import Any
 
     from datamodel_code_generator._format_types import PythonVersion
     from datamodel_code_generator.enums import AliasGenerator, TargetPydanticVersion
     from datamodel_code_generator.imports import Import
     from datamodel_code_generator.model.base import DataModel, DataModelFieldBase
+    from datamodel_code_generator.python_literal import _TypeHintSource
     from datamodel_code_generator.types import DataTypeManager
     from datamodel_code_generator.validators import ModelValidators
 
 
-def prepare_output_model_config(  # noqa: PLR0913, PLR0912
+def prepare_output_model_config(  # noqa: PLR0912
     extra_template_data: defaultdict[str, dict[str, Any]],
     *,
     validators: Mapping[str, ModelValidators] | None,
@@ -31,14 +38,20 @@ def prepare_output_model_config(  # noqa: PLR0913, PLR0912
     no_alias: bool,
     allow_extra_fields: bool,
     extra_fields: str | None,
+    use_msgspec_forbid_unknown_fields: bool,
     enable_faux_immutability: bool,
     use_attribute_docstrings: bool,
     use_single_line_docstring: bool,
     target_pydantic_version: TargetPydanticVersion | None,
     schema_validator_base_class_name: str | None,
     generate_schema_validators: bool,
+    pin_aliases_with_alias_generator: bool,
 ) -> dict[str, Any]:
-    """Prepare output configuration while retaining template keys and insertion order."""
+    """Prepare output configuration while retaining template keys and insertion order.
+
+    Under --use-msgspec-forbid-unknown-fields, --extra-fields forbid marks every model for msgspec's
+    forbid_unknown_fields; with --use-generic-base-class the base class carries it already.
+    """
     if validators:
         for name, model_config in validators.items():
             extra_template_data[name]["validators"] = [
@@ -58,10 +71,14 @@ def prepare_output_model_config(  # noqa: PLR0913, PLR0912
             extra_template_data[ALL_MODEL]["_alias_generator"] = alias_generator
     if no_alias:
         extra_template_data[ALL_MODEL]["_no_alias"] = True
+    if pin_aliases_with_alias_generator:
+        extra_template_data[ALL_MODEL]["_pin_aliases_with_alias_generator"] = True
     if allow_extra_fields:
         (base_config if use_generic_base_class else extra_template_data[ALL_MODEL])["allow_extra_fields"] = True
     if extra_fields:
         (base_config if use_generic_base_class else extra_template_data[ALL_MODEL])["extra_fields"] = extra_fields
+        if extra_fields == "forbid" and use_msgspec_forbid_unknown_fields and not use_generic_base_class:
+            _mark_forbids_unknown_fields(extra_template_data[ALL_MODEL])
     if enable_faux_immutability:
         (base_config if use_generic_base_class else extra_template_data[ALL_MODEL])["allow_mutation"] = False
     if use_attribute_docstrings:
@@ -79,29 +96,21 @@ def prepare_output_model_config(  # noqa: PLR0913, PLR0912
     return base_config
 
 
-def _expression_names(expression: ast.AST) -> set[str]:
-    """Find unqualified loads without treating literal or keyword text as bindings."""
-    return {node.id for node in ast.walk(expression) if isinstance(node, ast.Name)}
+def _model_field_name_collisions(model: DataModel, rendered: str | None, import_names: Collection[str]) -> set[str]:
+    """Find imported names hidden by assignments in the emitted model body, ``rendered`` or rendered now.
 
-
-def _model_field_name_collisions(model: DataModel, import_names: Collection[str]) -> set[str]:
-    """Find imported names hidden by assignments in the emitted model body."""
-    field_names = {field.name for field in model.fields if field.name is not None}
+    A field annotation loads its names wherever it stands; a default and a method decorator load the names of the
+    fields assigned before them.
+    """
+    field_names = {field.name for field in _class_body_fields(model) if field.name is not None}
     candidates = field_names.intersection(import_names)
     if not candidates:
         return set()
-    class_body = next(
-        (
-            node.body
-            for node in ast.parse(model.render()).body
-            if isinstance(node, ast.ClassDef) and node.name == model.class_name
-        ),
-        None,
-    )
-    if class_body is None:
+    tree, restore_name = _parsed(model.render() if rendered is None else rendered)
+    if (class_body := next(_class_bodies(tree, restore_name, model.class_name), None)) is None:
         return set()
     fields = [
-        (node.target.id, node)
+        (restore_name(node.target.id), node)
         for node in class_body
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
     ]
@@ -113,12 +122,241 @@ def _model_field_name_collisions(model: DataModel, import_names: Collection[str]
     candidates.intersection_update(assigned_names)
     collisions: set[str] = set()
     previous_names: set[str] = set()
-    for name, node in fields:
-        collisions.update(candidates.intersection(_expression_names(node.annotation)))
-        if node.value is not None:
-            collisions.update(candidates.intersection(previous_names, _expression_names(node.value)))
-            previous_names.add(name)
+    for node in class_body:
+        if isinstance(node, ast.FunctionDef):
+            collisions.update(
+                candidates.intersection(
+                    previous_names,
+                    {name for decorator in node.decorator_list for name in _expression_names(decorator, restore_name)},
+                )
+            )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            collisions.update(candidates.intersection(_expression_names(node.annotation, restore_name)))
+            if node.value is not None:
+                collisions.update(candidates.intersection(previous_names, _expression_names(node.value, restore_name)))
+                previous_names.add(restore_name(node.target.id))
     return collisions
+
+
+_Kind: TypeAlias = Literal["type", "none", "object", "raise", "stop"]
+"""What evaluating an annotation expression in a namespace gives.
+
+``type`` a class or typing form, ``none`` the value ``None``, ``object`` any other value a class body binds,
+``raise`` an error that is no ``NameError`` (``names``: the names whose value causes it), ``stop`` a ``NameError``,
+which the library tolerates.
+"""
+
+
+class _Value(NamedTuple):
+    kind: _Kind
+    names: tuple[str, ...] = ()
+
+
+class _Namespace(NamedTuple):
+    """The names an annotation loads in the namespace of a base: its class body, its module, the class itself."""
+
+    body: Mapping[str, Literal["none", "object"]]
+    module_names: Collection[str]
+    restore_name: Callable[[str], str]
+    aliased: Collection[str]
+    is_builtin: Callable[[str], bool]
+    binds_aliases: bool = False
+
+
+_TYPE = _Value("type")
+_NONE = _Value("none")
+_STOP = _Value("stop")
+
+
+def _evaluate_name(node: ast.Name, namespace: _Namespace) -> _Value:
+    """Return the value of a name an annotation loads: the class body first, then the module and the builtins.
+
+    An aliased name is loaded under its alias, which the module of the base binds where the base stands in the module
+    that writes it, and which is a ``NameError`` in any other.
+    """
+    name = namespace.restore_name(node.id)
+    if name in namespace.aliased:
+        return _TYPE if namespace.binds_aliases else _STOP
+    if (kind := namespace.body.get(name)) is not None:
+        return _Value(kind, (name,))
+    if name in namespace.module_names or namespace.is_builtin(name):
+        return _TYPE
+    return _STOP
+
+
+def _evaluate(node: ast.expr, namespace: _Namespace) -> _Value:
+    """Evaluate an annotation expression in ``namespace`` in Python's order, as far as its values go.
+
+    An attribute, a subscript or a call of ``None`` or of another value that a class body binds raises, and so does
+    ``|`` of one of them. The arguments of a subscript or a call load their names and raise on an attribute of
+    such a value; the check of their values (``typing`` of Python 3.10) is not modelled, so a miss keeps today's
+    failure and never changes a working module. A type names the values of a class body it was built of.
+    """
+    if isinstance(node, ast.Name):
+        return _evaluate_name(node, namespace)
+    if isinstance(node, ast.Constant):
+        return _NONE if node.value is None else _TYPE
+    head = (
+        node.value
+        if isinstance(node, (ast.Attribute, ast.Subscript))
+        else node.func
+        if isinstance(node, ast.Call)
+        else None
+    )
+    if (head_value := _TYPE if head is None else _evaluate(head, namespace)).kind != "type":
+        return _Value("raise", head_value.names) if head_value.kind in {"none", "object"} else head_value
+    operands = (
+        [*node.args, *(keyword.value for keyword in node.keywords)]
+        if isinstance(node, ast.Call)
+        else [child for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr) and child is not head]
+    )
+    values: list[_Value] = []
+    for operand in operands:
+        value = _evaluate(operand, namespace)
+        if value.kind in {"raise", "stop"}:
+            return value
+        values.append(value)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _union_value(values)
+    return _Value("type", (*head_value.names, *(name for value in values for name in value.names)))
+
+
+def _union_value(operands: Sequence[_Value]) -> _Value:
+    """Return the value of ``a | b``: it raises for any other value that a class body binds and for two ``None``."""
+    kinds = [operand.kind for operand in operands]
+    if "object" in kinds or kinds == ["none", "none"]:
+        return _Value("raise", tuple(name for operand in operands if operand.kind != "type" for name in operand.names))
+    return _Value("type", tuple(name for operand in operands for name in operand.names))
+
+
+class _ModuleScope(NamedTuple):
+    """What the module of a model binds, as the namespace of a base reads it.
+
+    ``in_module`` tells whether a base stands in the module of the model, which binds the aliases the model writes.
+    """
+
+    module_names_of: Callable[[DataModel], Collection[str]]
+    aliased: Collection[str]
+    is_builtin: Callable[[str], bool]
+    in_module: Callable[[DataModel], bool]
+
+
+def _hidden_name(annotation: ast.expr, namespace: _Namespace, hideable: Collection[str]) -> str | None:
+    """Return the first name of ``hideable`` whose value in ``namespace`` makes ``annotation`` raise, if it raises."""
+    value = _evaluate(annotation, namespace)
+    if value.kind != "raise":
+        return None
+    return next((name for name in value.names if name in hideable), None)
+
+
+def _inherited_field_name_collisions(
+    class_name: str,
+    namespaces: Mapping[str, Sequence[DataModel]],
+    rendered: str,
+    hideable: Collection[str],
+    scope: _ModuleScope,
+) -> set[str]:
+    """Find the names that a base of the class binds in its class body to a value the annotations raise on.
+
+    The library evaluates the annotation of a field that ``namespaces`` names (``annotation_namespaces``) in the
+    namespace of each of its bases that declares it: the base's module and its class body. A name an annotation loads
+    whose value there makes the evaluation raise is a collision, where it is one of ``hideable``: a name the module
+    imports, a builtin or a class of the module, the class itself included. Its alias is a ``NameError`` in the base of
+    another module and a class in the base of the same one. An alias lets the evaluation go on to the next name that
+    raises, so each annotation is evaluated again until it no longer raises. The names the own fields alias
+    (``aliased``) are loaded under their aliases already.
+    """
+    tree, restore_name = _parsed(rendered)
+    scopes = {
+        id(base): _Namespace(
+            base.class_namespace_bindings(),
+            {*scope.module_names_of(base), class_name},
+            restore_name,
+            scope.aliased,
+            scope.is_builtin,
+            scope.in_module(base),
+        )
+        for bases in namespaces.values()
+        for base in bases
+    }
+    found: set[str] = set()
+    for node in next(_class_bodies(tree, restore_name, class_name), []):
+        if not (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)):
+            continue
+        hidden: set[str] = set()
+        for base in namespaces.get(restore_name(node.target.id), ()):
+            namespace = scopes[id(base)]
+            while (
+                name := _hidden_name(node.annotation, namespace._replace(aliased=[*scope.aliased, *hidden]), hideable)
+            ) is not None:
+                hidden.add(name)
+        found.update(hidden)
+    return found
+
+
+def _own_hidden_names(annotation: ast.expr, namespace: _Namespace, hideable: Collection[str]) -> Collection[str]:
+    """Return the names the annotation loads from the values ``namespace`` binds, until it evaluates without them.
+
+    Each is loaded under its alias next. None where a name is not one of ``hideable``: the annotation keeps its text.
+    """
+    hidden: set[str] = set()
+    while (
+        value := _evaluate(annotation, namespace._replace(aliased=[*namespace.aliased, *hidden]))
+    ).kind != "stop" and (names := value.names):
+        if not all(name in hideable for name in names):
+            return ()
+        hidden.update(names)
+    return hidden
+
+
+class _OwnNamespace(NamedTuple):
+    """A class namespace ``body`` and the ``fields`` whose annotations the library evaluates in it (None: all)."""
+
+    body: Mapping[str, Literal["none", "object"]]
+    fields: Collection[str] | None
+    binds_aliases: bool = True
+
+
+class _Visible(NamedTuple):
+    """The names a module binds while the class is defined, ``defined``, and those an alias may stand for."""
+
+    defined: Collection[str]
+    hideable: Collection[str]
+
+
+def _own_namespace_collisions(
+    class_name: str,
+    rendered: str,
+    own: _OwnNamespace,
+    visible: _Visible,
+    scope: _ModuleScope,
+) -> set[str]:
+    """Find the names that a class namespace ``body`` hides from the annotations of the class body of ``class_name``.
+
+    The library evaluates each annotation of ``fields`` (all where None) in a namespace that holds ``body`` and then
+    the names its module binds, ``defined``, while the class is defined: the class's own namespace with its inherited
+    defaults (``DataModel.inherited_namespace_bindings``), or that of a subclass that collects the field
+    (``DataModel.collected_annotation_owners``). A name it loads from ``body`` is a collision, whether the
+    evaluation then raises or gives a type that holds the value, unless it stops at a ``NameError`` first. Only a name
+    of ``hideable`` takes an alias, and an annotation loading another name keeps its text: for the class's own
+    namespace these are the imports, the builtins and the earlier classes, whose alias the module binds before the
+    class, and the later classes and the class itself for a name the class still holds once built, whose alias the
+    library resolves at the first use of the class (the names only the defaults of Pydantic 2.0 bind stay out, issue
+    #7689); for a subclass that collects the field every class of the module
+    counts, as the library resolves an alias the module binds later at the first use of the class. The names
+    ``scope.aliased`` names are loaded under their aliases already, which the namespace binds where
+    ``binds_aliases``, its module being the module of the class body.
+    """
+    tree, restore_name = _parsed(rendered)
+    namespace = _Namespace(own.body, visible.defined, restore_name, scope.aliased, scope.is_builtin, own.binds_aliases)
+    return {
+        name
+        for node in next(_class_bodies(tree, restore_name, class_name), [])
+        if isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and (own.fields is None or restore_name(node.target.id) in own.fields)
+        for name in _own_hidden_names(node.annotation, namespace, visible.hideable)
+    }
 
 
 class OutputModelContext:
@@ -127,14 +365,21 @@ class OutputModelContext:
     __slots__ = (
         "_data_model_root_type",
         "_data_model_type",
+        "checks_constraints",
+        "decodes_mixed_enum_values",
+        "decodes_value_unions",
+        "layers_repeated_constraints",
+        "literal_holds_enum_members",
         "requires_additional_properties_reference_classes",
         "requires_tagged_union_discriminator",
         "supports_annotated_constraints",
         "supports_boolean_literals",
         "supports_internal_annotated_constraints",
+        "writes_constrained_types",
+        "writes_discriminator_argument",
     )
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         *,
         data_model_type: type[DataModel],
@@ -144,8 +389,19 @@ class OutputModelContext:
         supports_boolean_literals: bool,
         requires_tagged_union_discriminator: bool,
         requires_additional_properties_reference_classes: bool,
+        decodes_mixed_enum_values: bool = True,
+        writes_constrained_types: bool = False,
+        decodes_value_unions: bool = True,
+        literal_holds_enum_members: bool = True,
+        layers_repeated_constraints: bool = True,
+        checks_constraints: bool = False,
+        writes_discriminator_argument: bool = False,
     ) -> None:
-        """Initialize capabilities with the established keyword signature."""
+        """Initialize capabilities with the established keyword signature.
+
+        ``writes_discriminator_argument`` tells whether a union field writes ``discriminator=``, which Pydantic builds
+        and checks (``DataModelFieldBase.SUPPORTS_DISCRIMINATOR``).
+        """
         self._data_model_type = data_model_type
         self._data_model_root_type = data_model_root_type
         self.supports_annotated_constraints = supports_annotated_constraints
@@ -153,9 +409,16 @@ class OutputModelContext:
         self.supports_boolean_literals = supports_boolean_literals
         self.requires_tagged_union_discriminator = requires_tagged_union_discriminator
         self.requires_additional_properties_reference_classes = requires_additional_properties_reference_classes
+        self.decodes_mixed_enum_values = decodes_mixed_enum_values
+        self.writes_constrained_types = writes_constrained_types
+        self.decodes_value_unions = decodes_value_unions
+        self.literal_holds_enum_members = literal_holds_enum_members
+        self.layers_repeated_constraints = layers_repeated_constraints
+        self.checks_constraints = checks_constraints
+        self.writes_discriminator_argument = writes_discriminator_argument
 
     @classmethod
-    def from_generation_types(  # noqa: PLR0913
+    def from_generation_types(
         cls,
         *,
         data_model_type: type[DataModel],
@@ -189,6 +452,13 @@ class OutputModelContext:
             requires_additional_properties_reference_classes=(
                 data_model_type.REQUIRES_ADDITIONAL_PROPERTIES_REFERENCE_CLASSES
             ),
+            decodes_mixed_enum_values=data_model_type._DECODES_MIXED_ENUM_VALUES,  # noqa: SLF001
+            writes_constrained_types=data_type_manager_type._WRITES_CONSTRAINED_TYPES,  # noqa: SLF001
+            decodes_value_unions=data_model_type._DECODES_VALUE_UNIONS,  # ruff: ignore[private-member-access]
+            literal_holds_enum_members=data_model_type._LITERAL_HOLDS_ENUM_MEMBERS,  # noqa: SLF001
+            layers_repeated_constraints=data_model_type._LAYERS_REPEATED_CONSTRAINTS,  # ruff: ignore[private-member-access]
+            checks_constraints=data_model_type._CHECKS_CONSTRAINTS,  # ruff: ignore[private-member-access]
+            writes_discriminator_argument=data_model_field_type.SUPPORTS_DISCRIMINATOR,
         )
 
     def resolve_nested_constrained_model_type(self) -> type[DataModel]:
@@ -216,7 +486,12 @@ class OutputModelContext:
         """Return whether output metadata contains a typed additional-properties entry."""
         return self._data_model_type.has_additional_properties_type(extra_template_data)
 
-    def store_additional_properties_type(  # noqa: PLR0913
+    @staticmethod
+    def additional_properties_type_source(extra_template_data: dict[str, Any]) -> _TypeHintSource | None:
+        """Return the data type a typed additional-properties entry was rendered from, while it names classes."""
+        return getattr(extra_template_data.get(_ADDITIONAL_PROPERTIES_TYPE_TEMPLATE_DATA_KEY), "source", None)
+
+    def store_additional_properties_type(
         self,
         extra_template_data: dict[str, Any],
         type_hint: str,

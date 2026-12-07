@@ -10,8 +10,9 @@ from itertools import product
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
-from datamodel_code_generator import DataModelType, Formatter
+from datamodel_code_generator import DataModelType, Formatter, PythonVersion
 from datamodel_code_generator.config import JSONSchemaParserConfig
 from datamodel_code_generator.imports import Import
 from datamodel_code_generator.model import _rebuild_model_with_datamodel_namespace, get_data_model_types
@@ -34,13 +35,12 @@ from datamodel_code_generator.model.runtime_validation import (
     UniqueItemsRule,
     _make_internal_schema_runtime_validation,
 )
-from datamodel_code_generator.parser.base import Parser, _get_builtin_pydantic_v2_field_constructor
+from datamodel_code_generator.parser.base import Parser
 from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
 from datamodel_code_generator.reference import Reference
 from datamodel_code_generator.types import DataType
 from tests.conftest import assert_output
 
-EXPECTED_PYDANTIC_V2_MODEL_PATH = Path(__file__).parents[2] / "data" / "expected" / "model" / "pydantic_v2"
 JSON_SCHEMA_DATA_PATH = Path(__file__).parents[2] / "data" / "jsonschema"
 
 
@@ -76,7 +76,6 @@ def test_base_model_methods_render_once_after_all_fields() -> None:
 
     assert_output(
         f"method count: {rendered.count('def generated_method(')}\n\n{rendered}\n",
-        EXPECTED_PYDANTIC_V2_MODEL_PATH / "base_model_methods_once.txt",
     )
 
 
@@ -98,43 +97,12 @@ def test_schema_runtime_validation_unique_items_follows_model_description() -> N
         ),
     )
 
-    expected = EXPECTED_PYDANTIC_V2_MODEL_PATH / "schema_runtime_unique_items_description.txt"
-    assert_output(model.render(), expected)
+    assert_output(model.render(), name="model")
 
     model._process_schema_runtime_validation()
     model.invalidate_render_caches()
 
-    assert_output(model.render(), expected)
-
-
-@pytest.mark.allow_direct_assert
-def test_schema_runtime_validation_base_inheritance_detects_transitive_base() -> None:
-    """Detect inherited runtime validation bases through non-runtime intermediate models."""
-    runtime_base = BaseModel(
-        fields=[],
-        reference=Reference(name="RuntimeBase", path="#/RuntimeBase"),
-        extra_template_data=defaultdict(
-            dict,
-            {"#/RuntimeBase": {"schema_runtime_validation": _schema_runtime_validation()}},
-        ),
-    )
-
-    intermediate = BaseModel(
-        fields=[],
-        reference=Reference(name="Intermediate", path="#/Intermediate"),
-        base_classes=[runtime_base.reference],
-    )
-    runtime_leaf = BaseModel(
-        fields=[],
-        reference=Reference(name="RuntimeLeaf", path="#/RuntimeLeaf"),
-        base_classes=[intermediate.reference],
-    )
-
-    assert BaseModel._inherits_schema_runtime_validation_base(runtime_leaf, seen=set())
-    assert not BaseModel._inherits_schema_runtime_validation_base(
-        runtime_leaf,
-        seen={runtime_leaf.reference.path},
-    )
+    assert_output(model.render(), name="model")
 
 
 @pytest.mark.allow_direct_assert
@@ -466,6 +434,7 @@ def test_parser_simple_field_matches_validated_field() -> None:
         "serialization_alias": "itemName",
         "constraints": None,
         "strip_default_none": True,
+        "order_constructor_fields_by_written_defaults": True,
         "nullable": True,
         "parent": None,
         "extras": {},
@@ -480,6 +449,7 @@ def test_parser_simple_field_matches_validated_field() -> None:
         "use_default_kwarg": True,
         "use_missing_sentinel": True,
         "use_one_literal_as_default": True,
+        "target_python_version": PythonVersion.PY_313,
         "type_has_null": True,
         "read_only": True,
         "write_only": True,
@@ -529,6 +499,19 @@ def test_parser_simple_field_preserves_parent_and_fresh_extras() -> None:
     assert first.extras is not second.extras
 
 
+def test_constraints_validation_refuses_a_value_that_is_no_mapping() -> None:
+    """``Constraints`` leaves a value that is no mapping to Pydantic, which refuses it."""
+    with pytest.raises(ValidationError, match="Input should be a valid dictionary or instance of Constraints"):
+        Constraints.model_validate(["minItems", 1])
+
+
+def test_get_data_model_types_refuses_a_value_that_is_no_model_type() -> None:
+    """``get_data_model_types`` takes the enum member, not its string value."""
+    not_a_member: object = "pydantic_v2.BaseModel"
+    with pytest.raises(ValueError, match=r"pydantic_v2\.BaseModel is unsupported data model type"):
+        get_data_model_types(not_a_member)
+
+
 @pytest.mark.allow_direct_assert
 def test_parser_simple_field_falls_back_for_processed_values() -> None:
     """Retain Pydantic validation for constraints, extras, and const fields."""
@@ -549,44 +532,64 @@ def test_parser_simple_field_falls_back_for_processed_values() -> None:
 
 
 @pytest.mark.allow_direct_assert
-def test_parser_simple_field_constructor_requires_exact_builtin_type() -> None:
-    """Keep custom field subclasses on their public constructors."""
-
-    class CustomDataModelField(DataModelField):
-        pass
-
-    assert _get_builtin_pydantic_v2_field_constructor(DataModelField) is _construct_parser_simple_field
-    assert _get_builtin_pydantic_v2_field_constructor(CustomDataModelField) is None
-
-
-@pytest.mark.allow_direct_assert
 def test_parser_simple_field_call_keywords_match_model_fields() -> None:
-    """Move future parser keyword audits out of the per-field runtime path."""
-    parser_tree = ast.parse(textwrap.dedent(inspect.getsource(JsonSchemaParser)))
+    """Move future parser keyword audits out of the per-field runtime path.
+
+    Every field a parser builds goes through ``Parser._build_field``: its constructor call, the aliases it splits, the
+    configured options of ``Parser._field_option_kwargs``, the facts its callers may pass and the options its rows leave
+    out are model fields.
+    """
+    parser_tree = ast.parse(textwrap.dedent(inspect.getsource(Parser)))
+    build_field = next(
+        node for node in ast.walk(parser_tree) if isinstance(node, ast.FunctionDef) and node.name == "_build_field"
+    )
     constructor_calls = [
         node
-        for node in ast.walk(parser_tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_data_model_field_constructor"
+        for node in ast.walk(build_field)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._field_policy[row]"
     ]
-    assert len(constructor_calls) == 2
+    assert len(constructor_calls) == 1
+    assert [ast.unparse(keyword.value) for keyword in constructor_calls[0].keywords if keyword.arg is None] == [
+        "{**aliases, **facts}",
+        "self._data_model_field_common_kwargs_cache",
+    ]
+    keywords = {keyword.arg for keyword in constructor_calls[0].keywords if keyword.arg is not None} | {
+        node.slice.value
+        for node in ast.walk(build_field)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "aliases"
+        and isinstance(node.slice, ast.Constant)
+    }
 
-    constructor_keywords: set[str] = set()
-    for call in constructor_calls:
-        expansions = [keyword.value for keyword in call.keywords if keyword.arg is None]
-        assert len(expansions) == 1
-        match expansions[0]:
-            case ast.Call(
-                func=ast.Attribute(
-                    value=ast.Name(id="self"),
-                    attr="_data_model_field_common_kwargs",
-                )
-            ):
-                pass
-            case expansion:  # pragma: no cover
-                pytest.fail(f"Unexpected field-constructor kwargs expansion: {ast.unparse(expansion)}")
-        constructor_keywords.update(keyword.arg for keyword in call.keywords if keyword.arg is not None)
+    (option_dict,) = [
+        node
+        for node in ast.walk(
+            next(
+                node
+                for node in ast.walk(parser_tree)
+                if isinstance(node, ast.FunctionDef) and node.name == "_field_option_kwargs"
+            )
+        )
+        if isinstance(node, ast.Dict)
+    ]
+    option_names = {key.value for key in option_dict.keys if isinstance(key, ast.Constant)}
+    assert len(option_names) == len(option_dict.keys)
+
+    rows_tree = ast.parse((Path(inspect.getfile(Parser)).parent / "_field_rows.py").read_text(encoding="utf-8"))
+    facts = next(node for node in rows_tree.body if isinstance(node, ast.ClassDef) and node.name == "FieldFacts")
+    fact_names = {node.target.id for node in facts.body if isinstance(node, ast.AnnAssign)}
+    left_out_names = {
+        element.value
+        for statement in rows_tree.body
+        if isinstance(statement, ast.Assign | ast.AnnAssign) and not ast.unparse(statement).startswith("FIELD_ROWS_")
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Set)
+        for element in node.elts
+        if isinstance(element, ast.Constant)
+    }
+    assert left_out_names
+    assert left_out_names <= option_names
 
     init_tree = ast.parse(textwrap.dedent(inspect.getsource(Parser.__init__)))
     common_kwargs_assignments = [
@@ -604,23 +607,33 @@ def test_parser_simple_field_call_keywords_match_model_fields() -> None:
         isinstance(key, ast.Constant) and isinstance(key.value, str) for key in assignment.keys
     ):  # pragma: no cover
         pytest.fail(f"Common field kwargs must stay a static dict: {ast.unparse(assignment)}")
-    constructor_keywords.update(key.value for key in assignment.keys if isinstance(key, ast.Constant))
+    common_names = {key.value for key in assignment.keys if isinstance(key, ast.Constant)}
 
-    assert "data_type" in constructor_keywords
-    assert constructor_keywords <= DataModelField.model_fields.keys()
+    assert "data_type" in keywords
+    assert keywords | option_names | fact_names | common_names <= DataModelField.model_fields.keys()
+    builder_calls = [
+        node
+        for path in sorted(Path(inspect.getfile(Parser)).parent.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_build_field"
+    ]
+    assert len(builder_calls) > 1
+    assert {keyword.arg for call in builder_calls for keyword in call.keywords} <= fact_names | {
+        "source_name",
+        "scope",
+    }
 
 
 @pytest.mark.parametrize(
-    ("use_missing_sentinel", "expected_file"),
+    "use_missing_sentinel",
     [
-        pytest.param(False, "simple_pydantic_v2_field_states.snapshot", id="standard-default"),
-        pytest.param(True, "simple_pydantic_v2_field_states_missing.snapshot", id="missing-sentinel"),
+        pytest.param(False, id="standard-default"),
+        pytest.param(True, id="missing-sentinel"),
     ],
 )
 @pytest.mark.allow_direct_assert
 def test_parser_simple_field_matches_public_constructor_for_schema_states(
     use_missing_sentinel: bool,
-    expected_file: str,
 ) -> None:
     """Compare actual parser states with public validation across field-state pairs."""
 
@@ -643,9 +656,8 @@ def test_parser_simple_field_matches_public_constructor_for_schema_states(
     fast_parser = JsonSchemaParser(data_model_field_type=DataModelField, **parser_kwargs)
     public_parser = JsonSchemaParser(data_model_field_type=PublicDataModelField, **parser_kwargs)
 
-    expected_path = JSON_SCHEMA_DATA_PATH / expected_file
-    assert_output(fast_parser.parse(), expected_path)
-    assert_output(public_parser.parse(), expected_path)
+    assert_output(fast_parser.parse(), name="model", suffix=".snapshot")
+    assert_output(public_parser.parse(), name="model", suffix=".snapshot")
 
     fast_fields = {field.name: field for model in fast_parser.results for field in model.fields}
     public_fields = {field.name: field for model in public_parser.results for field in model.fields}

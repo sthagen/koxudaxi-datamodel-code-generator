@@ -17,7 +17,6 @@ from datamodel_code_generator.parser.schema_version import (
 )
 from datamodel_code_generator.parser.xmlschema import detect_xmlschema_version
 
-# Path to test data
 JSON_SCHEMA_DATA_PATH = Path(__file__).parent.parent / "data" / "jsonschema"
 XML_SCHEMA_DATA_PATH = Path(__file__).parent.parent / "data" / "xmlschema"
 
@@ -67,7 +66,6 @@ def test_detect_jsonschema_version_defs_heuristic() -> None:
 
 
 def test_detect_jsonschema_version_definitions_heuristic() -> None:
-    """Test detection using definitions heuristic."""
     assert detect_jsonschema_version({"definitions": {"Foo": {"type": "string"}}}) == snapshot(JsonSchemaVersion.Draft7)
 
 
@@ -77,7 +75,6 @@ def test_detect_jsonschema_version_fallback() -> None:
 
 
 def test_detect_jsonschema_version_non_string_schema() -> None:
-    """Test handling of non-string $schema value."""
     assert detect_jsonschema_version({"$schema": 123}) == snapshot(JsonSchemaVersion.Draft7)
 
 
@@ -102,7 +99,6 @@ def test_detect_openapi_version_fallback() -> None:
 
 
 def test_detect_openapi_version_non_string() -> None:
-    """Test handling of non-string openapi value."""
     assert detect_openapi_version({"openapi": 3.0}) == snapshot(OpenAPIVersion.V31)
 
 
@@ -129,7 +125,6 @@ def test_detect_xmlschema_version_11_from_construct() -> None:
 
 
 def test_jsonschema_features_draft4() -> None:
-    """Test Draft 4 features."""
     assert JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft4) == snapshot(
         JsonSchemaFeatures(
             null_in_type_array=True,
@@ -149,7 +144,6 @@ def test_jsonschema_features_draft4() -> None:
 
 
 def test_jsonschema_features_draft6() -> None:
-    """Test Draft 6 features."""
     assert JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft6) == snapshot(
         JsonSchemaFeatures(
             null_in_type_array=True,
@@ -167,7 +161,6 @@ def test_jsonschema_features_draft6() -> None:
 
 
 def test_jsonschema_features_draft7() -> None:
-    """Test Draft 7 features."""
     assert JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft7) == snapshot(
         JsonSchemaFeatures(
             null_in_type_array=True,
@@ -185,7 +178,6 @@ def test_jsonschema_features_draft7() -> None:
 
 
 def test_jsonschema_features_2019_09() -> None:
-    """Test Draft 2019-09 features."""
     assert JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft201909) == snapshot(
         JsonSchemaFeatures(
             null_in_type_array=True,
@@ -193,18 +185,19 @@ def test_jsonschema_features_2019_09() -> None:
             prefix_items=False,
             boolean_schemas=True,
             id_field="$id",
+            contains_counts=True,
             definitions_key="$defs",
             exclusive_as_number=True,
             read_only_write_only=True,
             anchor=True,
             recursive_ref=True,
             dynamic_ref=False,
+            ref_sibling_keywords=True,
         )
     )
 
 
 def test_jsonschema_features_2020_12() -> None:
-    """Test Draft 2020-12 features."""
     assert JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft202012) == snapshot(
         JsonSchemaFeatures(
             null_in_type_array=True,
@@ -213,11 +206,13 @@ def test_jsonschema_features_2020_12() -> None:
             boolean_schemas=True,
             id_field="$id",
             definitions_key="$defs",
+            contains_counts=True,
             exclusive_as_number=True,
             read_only_write_only=True,
             anchor=True,
             recursive_ref=True,
             dynamic_ref=True,
+            ref_sibling_keywords=True,
         )
     )
 
@@ -232,17 +227,18 @@ def test_jsonschema_features_auto() -> None:
             boolean_schemas=True,
             id_field="$id",
             definitions_key="$defs",
+            contains_counts=True,
             exclusive_as_number=True,
             read_only_write_only=True,
             anchor=True,
             recursive_ref=True,
             dynamic_ref=True,
+            ref_sibling_keywords=True,
         )
     )
 
 
 def test_jsonschema_features_frozen() -> None:
-    """Test that features are immutable."""
     features = JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft7)
     with pytest.raises(AttributeError):
         features.null_in_type_array = True  # type: ignore[misc]
@@ -278,6 +274,7 @@ def test_openapi_features_v31() -> None:
             boolean_schemas=True,
             id_field="$id",
             definitions_key="$defs",
+            contains_counts=True,
             webhooks=True,
             ref_sibling_keywords=True,
             exclusive_as_number=True,
@@ -287,6 +284,7 @@ def test_openapi_features_v31() -> None:
             dynamic_ref=True,
             nullable_keyword=False,
             discriminator_support=True,
+            mutual_tls=True,
         )
     )
 
@@ -301,6 +299,7 @@ def test_openapi_features_auto() -> None:
             boolean_schemas=True,
             id_field="$id",
             definitions_key="$defs",
+            contains_counts=True,
             webhooks=True,
             ref_sibling_keywords=True,
             exclusive_as_number=True,
@@ -310,6 +309,7 @@ def test_openapi_features_auto() -> None:
             dynamic_ref=True,
             nullable_keyword=False,
             discriminator_support=True,
+            mutual_tls=True,
         )
     )
 
@@ -322,7 +322,6 @@ def test_openapi_features_inherits_jsonschema() -> None:
 
 
 def test_openapi_features_frozen() -> None:
-    """Test that features are immutable."""
     features = OpenAPISchemaFeatures.from_openapi_version(OpenAPIVersion.V30)
     with pytest.raises(AttributeError):
         features.nullable_keyword = False  # type: ignore[misc]
@@ -637,7 +636,6 @@ or OpenAPI (3.0, 3.1, 3.2). Default is 'auto' (detected from $schema or openapi 
     golden_output="jsonschema/simple_string.py",
 )
 def test_cli_schema_version_jsonschema() -> None:
-    """Test --schema-version option with JSON Schema input."""
     from datamodel_code_generator import generate
 
     result = generate(
@@ -661,7 +659,6 @@ The `--schema-version-mode` option controls how schema version validation is per
     golden_output="jsonschema/simple_string.py",
 )
 def test_cli_schema_version_mode() -> None:
-    """Test --schema-version-mode option."""
     from datamodel_code_generator import generate
 
     result = generate(
@@ -854,7 +851,6 @@ def test_exclusive_as_bool_strict_warning_draft7() -> None:
 
 
 def test_prefix_items_strict_warning_draft7() -> None:
-    """Test that prefixItems emits warning in Draft 7 Strict mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaObject, JsonSchemaParser
@@ -878,7 +874,6 @@ def test_prefix_items_strict_warning_draft7() -> None:
 
 
 def test_items_array_strict_warning_2020_12() -> None:
-    """Test that items as array emits warning in Draft 2020-12 Strict mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaObject, JsonSchemaParser
@@ -902,7 +897,6 @@ def test_items_array_strict_warning_2020_12() -> None:
 
 
 def test_boolean_schema_strict_warning_draft4() -> None:
-    """Test that boolean schema emits warning in Draft 4 Strict mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -922,7 +916,6 @@ def test_boolean_schema_strict_warning_draft4() -> None:
 
 
 def test_boolean_schema_no_warning_draft7() -> None:
-    """Test that boolean schema does NOT emit warning in Draft 7."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -941,7 +934,6 @@ def test_boolean_schema_no_warning_draft7() -> None:
 
 
 def test_read_only_strict_warning_draft6() -> None:
-    """Test that readOnly emits warning in Draft 6 Strict mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -962,7 +954,6 @@ def test_read_only_strict_warning_draft6() -> None:
 
 
 def test_write_only_strict_warning_draft4() -> None:
-    """Test that writeOnly emits warning in Draft 4 Strict mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -983,7 +974,6 @@ def test_write_only_strict_warning_draft4() -> None:
 
 
 def test_read_only_no_warning_draft7() -> None:
-    """Test that readOnly does NOT emit warning in Draft 7."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -1023,7 +1013,6 @@ def test_write_only_no_warning_openapi_30() -> None:
 
 
 def test_version_checks_lenient_no_warnings() -> None:
-    """Test that version checks do NOT emit warnings in Lenient mode."""
     import warnings
 
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -1067,7 +1056,6 @@ Default is 'auto' (detected from $schema field).""",
     golden_output="jsonschema/simple_string.py",
 )
 def test_cli_schema_version_jsonschema_parametrized(schema_version: str) -> None:
-    """Test --schema-version option with different JSON Schema versions."""
     from datamodel_code_generator import generate
 
     result = generate(
@@ -1133,7 +1121,6 @@ def test_cli_schema_version_xmlschema_parametrized(
     expected: str,
     unexpected: str,
 ) -> None:
-    """Test --schema-version option with different XML Schema versions."""
     from datamodel_code_generator import generate
 
     result = generate(
@@ -1209,7 +1196,6 @@ The `--schema-version-mode` option controls how schema version validation is per
     golden_output="jsonschema/simple_string.py",
 )
 def test_cli_schema_version_mode_parametrized(version_mode: VersionMode) -> None:
-    """Test --schema-version-mode option with different modes."""
     from datamodel_code_generator import generate
 
     result = generate(
@@ -1241,7 +1227,6 @@ class Model(BaseModel):
 
 
 def test_invalid_jsonschema_version_error() -> None:
-    """Test that invalid JSON Schema version raises Error."""
     from datamodel_code_generator import Error, generate
 
     with pytest.raises(Error) as exc_info:
@@ -1255,7 +1240,6 @@ def test_invalid_jsonschema_version_error() -> None:
 
 
 def test_invalid_openapi_version_error() -> None:
-    """Test that invalid OpenAPI version raises Error."""
     from datamodel_code_generator import Error, generate
 
     with pytest.raises(Error) as exc_info:
@@ -1269,7 +1253,6 @@ def test_invalid_openapi_version_error() -> None:
 
 
 def test_invalid_xmlschema_version_error() -> None:
-    """Test that invalid XML Schema version raises Error."""
     from datamodel_code_generator import Error, generate
 
     with pytest.raises(Error) as exc_info:
@@ -1283,7 +1266,6 @@ def test_invalid_xmlschema_version_error() -> None:
 
 
 def test_graphql_schema_version_not_supported() -> None:
-    """Test that --schema-version is not supported for GraphQL."""
     from datamodel_code_generator import Error, generate
 
     graphql_data_path = Path(__file__).parent.parent / "data" / "graphql"
@@ -1376,3 +1358,86 @@ def test_e2e_exclusive_maximum_as_number_strict_warning_draft4() -> None:
             user_warnings = [x for x in w if issubclass(x.category, UserWarning)]
             assert any("exclusiveMaximum as number" in str(uw.message) for uw in user_warnings)
             assert result is not None
+
+
+def test_read_schema_version_per_document_keeps_a_subclass_schema_features() -> None:
+    """Keep the version a parser subclass's ``schema_features`` decides, with a warning, under the option."""
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from tests.conftest import assert_output
+
+    class Draft7Parser(JsonSchemaParser):
+        @property
+        def schema_features(self) -> JsonSchemaFeatures:
+            return JsonSchemaFeatures.from_version(JsonSchemaVersion.Draft7)
+
+    source = JSON_SCHEMA_DATA_PATH / "schema_version_per_document" / "b_2020_12.json"
+    with pytest.warns(UserWarning, match=r"--read-schema-version-per-document has no effect with Draft7Parser"):
+        generated = Draft7Parser(source, read_schema_version_per_document=True, formatters=["builtin"]).parse()
+    assert_output(generated)
+
+
+_JSON_SCHEMA_POSITIONAL_FIELDS = (
+    "null_in_type_array",
+    "defs_not_definitions",
+    "prefix_items",
+    "boolean_schemas",
+    "id_field",
+    "definitions_key",
+    "exclusive_as_number",
+    "read_only_write_only",
+    "const_support",
+    "property_names",
+    "contains",
+    "deprecated_keyword",
+    "if_then_else",
+    "content_encoding",
+    "content_schema",
+    "anchor",
+    "vocabulary",
+    "unevaluated_properties",
+    "unevaluated_items",
+    "dependent_required",
+    "dependent_schemas",
+    "recursive_ref",
+    "dynamic_ref",
+    "ref_sibling_keywords",
+)
+_OPENAPI_POSITIONAL_FIELDS = (
+    *_JSON_SCHEMA_POSITIONAL_FIELDS,
+    "nullable_keyword",
+    "discriminator_support",
+    "webhooks",
+    "media_item_schema",
+    "openapi_self",
+    "querystring_parameter",
+    "xml_support",
+    "external_docs",
+    "links",
+    "callbacks",
+    "security_schemes",
+    "http_auth_schemes",
+    "mutual_tls",
+    "cookie_style",
+    "deep_object_style",
+    "structured_parameter_values",
+    "binary_in_text_media",
+    "multipart_media",
+    "part_content_type",
+)
+
+
+@pytest.mark.parametrize(
+    ("features_class", "fields"),
+    [
+        (JsonSchemaFeatures, _JSON_SCHEMA_POSITIONAL_FIELDS),
+        (OpenAPISchemaFeatures, _OPENAPI_POSITIONAL_FIELDS),
+    ],
+)
+def test_schema_features_keep_the_positional_parameters_of_0_97_0(
+    features_class: type[JsonSchemaFeatures], fields: tuple[str, ...]
+) -> None:
+    """Pass the fields by position in 0.97.0's order: each lands on its field; ``contains_counts`` is by keyword."""
+    features = features_class(*(f"value {name}" for name in fields))
+    assert {name: getattr(features, name) for name in fields} == {name: f"value {name}" for name in fields}
+    assert features.contains_counts is False
+    assert features_class(contains_counts=True).contains_counts is True

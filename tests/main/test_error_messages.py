@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import py_compile
 import re
 import shutil
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -17,25 +20,37 @@ from graphql import GraphQLSyntaxError
 from graphql import Source as GraphQLSource
 
 from datamodel_code_generator import (
+    ClassNameAffixScope,
     DanglingRefWarning,
+    DataModelType,
     Error,
     InputFileType,
     InvalidFileFormatError,
     SchemaResourceRefWarning,
     YamlValue,
+    enable_debug_message,
     generate,
+    snooper_to_methods,
 )
-from datamodel_code_generator.__main__ import Exit
+from datamodel_code_generator.__main__ import Config, Exit
 from datamodel_code_generator.config import GenerateConfig
 from datamodel_code_generator.format import Formatter
 from datamodel_code_generator.parser.base import Source, dump_templates
 from datamodel_code_generator.parser.graphql import GraphQLParser
 from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
 from datamodel_code_generator.parser.openapi import OpenAPIParser
-from tests.conftest import assert_output, assert_warnings_contain, create_assert_file_content
+from tests.capabilities import needs
+from tests.conftest import (
+    assert_output,
+    assert_warnings_contain,
+    assert_warnings_do_not_contain,
+    stored_expected,
+)
 from tests.main.conftest import (
     DATA_PATH,
+    OPEN_API_DATA_PATH,
     InputFileTypeLiteral,
+    assert_generated_model_json_validation,
     run_generate_file_and_assert,
     run_main_and_assert,
     run_main_with_args,
@@ -43,14 +58,29 @@ from tests.main.conftest import (
 from tests.test_http import _SchemaHandler, local_http_server  # ruff: ignore[unused-import] - Register the existing fixture.
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+    from types import ModuleType
     from typing import Literal
 
 
 MALFORMED_DATA_PATH = DATA_PATH / "malformed"
-EXPECTED_MALFORMED_PATH = DATA_PATH / "expected" / "main" / "malformed"
-assert_file_content = create_assert_file_content(EXPECTED_MALFORMED_PATH)
 TRACEBACK_HEADER = "Traceback (most recent call last)"
+ISSUE_SCHEMA = '{"type": "object", "title": "Pet", "properties": {"name": {"type": "string"}}}\n'
+UNENCODABLE_HEADER = "# Café 漢"
+UNKNOWN_ENCODING_ERROR = "Unable to encode output using encoding 'nosuch': unknown encoding: nosuch"
+NON_TEXT_ENCODING_ERROR = (
+    "Unable to encode output using encoding 'hex': 'hex' is not a text encoding; "
+    "use codecs.encode() to handle arbitrary codecs"
+)
+ENCODING_ERRORS = pytest.mark.parametrize(
+    ("encoding", "message"),
+    [("nosuch", UNKNOWN_ENCODING_ERROR), ("hex", NON_TEXT_ENCODING_ERROR)],
+    ids=["unknown", "not-text"],
+)
+UNENCODABLE_METADATA_ERROR = (
+    "Unable to encode output using encoding 'latin-1': "
+    "'latin-1' codec can't encode character '\\u6f22' in position 258: ordinal not in range(256)"
+)
 
 ERROR_CASES: tuple[tuple[str, InputFileTypeLiteral, str], ...] = (
     (
@@ -64,18 +94,18 @@ ERROR_CASES: tuple[tuple[str, InputFileTypeLiteral, str], ...] = (
     (
         "pointer_through_scalar_openapi.yaml",
         "openapi",
-        "Error at schema path 'pointer_through_scalar_openapi.yaml/#/components/schemas/Name'",
+        "Error at schema path 'pointer_through_scalar_openapi.yaml#/components/schemas/Name'",
     ),
     (
         "pointer_through_scalar.json",
         "jsonschema",
-        "Error at schema path 'pointer_through_scalar.json/#/definitions/Name': ValidationError",
+        "Error at schema path 'pointer_through_scalar.json#/definitions/Name': ValidationError",
     ),
-    ("wrong_type_properties.json", "jsonschema", "Error at schema path 'wrong_type_properties.json'"),
-    ("required_as_string.json", "jsonschema", "Error at schema path 'required_as_string.json'"),
-    ("enum_as_dict.json", "jsonschema", "Error at schema path 'enum_as_dict.json'"),
+    ("wrong_type_properties.json", "jsonschema", "Error at schema path 'wrong_type_properties.json#'"),
+    ("required_as_string.json", "jsonschema", "Error at schema path 'required_as_string.json#'"),
+    ("enum_as_dict.json", "jsonschema", "Error at schema path 'enum_as_dict.json#'"),
     ("missing_external_ref.json", "jsonschema", "$ref file not found:"),
-    ("malformed_external_ref.json", "jsonschema", "truncated_external.json"),
+    ("malformed_external_ref.json", "jsonschema", "truncated_jsonschema.json"),
     ("empty_jsonschema.json", "jsonschema", "Models not found in the input data"),
 )
 
@@ -106,7 +136,6 @@ def test_output_path_does_not_overwrite_input(
     )
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
@@ -132,11 +161,10 @@ def test_model_metadata_path_does_not_overwrite_input(
     )
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 def test_symlinked_output_path_does_not_overwrite_input(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -159,11 +187,10 @@ def test_symlinked_output_path_does_not_overwrite_input(
     )
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 def test_generate_symlinked_output_path_does_not_overwrite_input(tmp_path: Path) -> None:
     """Protect public API inputs when an output keeps its symlink spelling."""
     source = DATA_PATH / "jsonschema" / "person.json"
@@ -177,11 +204,10 @@ def test_generate_symlinked_output_path_does_not_overwrite_input(tmp_path: Path)
 
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="hardlink creation requires elevated privileges")
+@needs("symlinks")
 def test_generate_hardlinked_output_path_does_not_overwrite_input(tmp_path: Path) -> None:
     """Protect public API inputs when an output is a hardlink."""
     source = DATA_PATH / "jsonschema" / "person.json"
@@ -195,7 +221,6 @@ def test_generate_hardlinked_output_path_does_not_overwrite_input(tmp_path: Path
 
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
@@ -210,7 +235,33 @@ def test_generate_list_input_does_not_overwrite_input(tmp_path: Path) -> None:
 
     assert_output(
         f"{input_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
+    )
+
+
+@pytest.mark.parametrize(
+    "input_",
+    [pytest.param([], id="empty"), pytest.param(["person.json"], id="strings")],
+)
+def test_generate_list_input_that_is_no_path_list_is_refused(input_: list[str]) -> None:
+    """Refuse a list input that is empty or holds anything but paths."""
+    with pytest.raises(Error, match="List input is only supported for file path lists"):
+        generate(input_, input_file_type=InputFileType.JsonSchema)
+
+
+def test_json_input_directory_is_a_clean_cli_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A directory given with ``--input-file-type json`` is refused: the sample has to be a file."""
+    source_path = tmp_path / "samples"
+    source_path.mkdir()
+    (source_path / "sample.json").write_text('{"name": "dcg"}\n', encoding="utf-8")
+
+    run_main_and_assert(
+        input_path=source_path,
+        output_path=tmp_path / "output.py",
+        input_file_type="json",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains="Input must be a file for InputFileType.Json",
+        output_should_not_exist=True,
     )
 
 
@@ -236,10 +287,6 @@ def test_output_path_can_write_inside_input_directory(
     metadata = None
     if metadata_location is not None:
         metadata = (input_path if metadata_location == "inside" else tmp_path) / "model_map.json"
-    expected_directory = tmp_path / "expected"
-    expected_directory.mkdir()
-    shutil.copyfile(DATA_PATH / "expected" / "main" / "person.py", expected_directory / "person.py")
-    shutil.copyfile(EXPECTED_MALFORMED_PATH / "directory_input_init.py", expected_directory / "__init__.py")
     for run in range(2):
         match entrypoint:
             case "api":
@@ -252,7 +299,7 @@ def test_output_path_can_write_inside_input_directory(
                     emit_model_metadata=metadata,
                     update_lock=update_lock,
                     lockfile=tmp_path / "refs.lock",
-                    expected_directory=expected_directory,
+                    name="tree",
                 )
             case _:
                 extra_args = ["--disable-timestamp", "--formatters", "builtin"]
@@ -265,7 +312,7 @@ def test_output_path_can_write_inside_input_directory(
                     output_path=output_path,
                     input_file_type="jsonschema" if input_file_type == InputFileType.JsonSchema else None,
                     extra_args=extra_args,
-                    expected_directory=expected_directory,
+                    name="tree",
                     capsys=capsys,
                     assert_no_stderr=input_file_type == InputFileType.JsonSchema,
                 )
@@ -282,7 +329,6 @@ def test_output_path_can_write_inside_input_directory(
             )
     assert_output(
         f"{(input_path / source.name).read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
@@ -301,6 +347,71 @@ def test_invalid_pyproject_configuration_is_a_clean_cli_error(
         capsys=capsys,
         expected_stderr_contains="Invalid configuration: 1 validation error for Config",
     )
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        pytest.param(
+            'http-headers = "Authorization: x"', "Invalid http_headers value: 'Authorization: x'", id="http-headers"
+        ),
+        pytest.param("http-query-parameters = 5", "Invalid http_query_parameters value: 5", id="http-query-parameters"),
+    ],
+)
+def test_pyproject_http_pairs_that_are_no_list_are_a_clean_cli_error(
+    setting: str,
+    message: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An HTTP header or query parameter setting of pyproject.toml that is no list is refused, naming its value."""
+    (tmp_path / "pyproject.toml").write_text(f"[tool.datamodel-codegen]\n{setting}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    run_main_with_args([], expected_exit=Exit.ERROR, capsys=capsys, expected_stderr_contains=message)
+
+
+def test_http_header_without_a_colon_is_a_clean_cli_error(capsys: pytest.CaptureFixture[str]) -> None:
+    """A ``--http-headers`` value without the separator is refused, naming the value."""
+    run_main_with_args(
+        ["--http-headers", "NoColon"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains="Invalid http header: 'NoColon'",
+    )
+
+
+def test_pyproject_http_pairs_may_be_written_as_arrays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A header of pyproject.toml written as a ``[name, value]`` array is taken as the pair it is."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.datamodel-codegen]\nhttp-headers = [["X-Token", "secret"]]\nhttp-query-parameters = [["page", "1"]]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    input_path = tmp_path / "pet.json"
+    input_path.write_text(
+        '{"title": "Pet", "type": "object", "properties": {"name": {"type": "string"}}}\n', encoding="utf-8"
+    )
+
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=tmp_path / "o.py",
+        input_file_type="jsonschema",
+        extra_args=["--disable-timestamp", "--formatters", "builtin"],
+    )
+
+
+@pytest.mark.allow_direct_assert("states the facts of the public Config class, which writes no output")
+def test_config_takes_unset_values_and_item_access() -> None:
+    """The public ``Config`` keeps ``None`` for its optional settings and reads settings by item or ``get``."""
+    config = Config(http_headers=None, url=None, class_name_affix_scope=None)
+
+    assert config.http_headers is None
+    assert config["url"] is None
+    assert config.get("class_name_affix_scope") is ClassNameAffixScope.All
+    assert Config(class_name_affix_scope=ClassNameAffixScope.Enums).class_name_affix_scope is ClassNameAffixScope.Enums
 
 
 @pytest.mark.parametrize(
@@ -351,6 +462,7 @@ def test_directory_input_preserves_nonstandard_schema_files(
             extra_args=extra_args,
             # The output tree also contains the intentionally non-Python .py input.
             skip_code_validation=yaml_key is not None,
+            name="tree",
         )
         generated = module_path.read_text(encoding="utf-8")
         if header is not None:
@@ -361,8 +473,9 @@ def test_directory_input_preserves_nonstandard_schema_files(
             generated = generated.replace(
                 f"#   filename:  {source_path.relative_to(input_path).as_posix()}", "#   filename:  person.json"
             )
-        assert_output(generated, DATA_PATH / "expected" / "main" / "person.py")
-    assert_output(source_path.read_text(encoding="utf-8"), original_source)
+        assert_output(generated, name="model", suffix=".py")
+    assert_output(original_source.read_text(encoding="utf-8"), name="source")
+    assert_output(source_path.read_text(encoding="utf-8"), name="source")
 
 
 @pytest.mark.parametrize(("mode", "trailing"), [("prepend", "\n\n"), ("prepend", "\r\n\r\n"), ("replace", "\n\n")])
@@ -390,6 +503,7 @@ def test_directory_input_custom_header_trailing_newlines(
                 "--custom-file-header-mode",
                 mode,
             ],
+            name="tree",
         )
         generated = (output_path / "person.py").read_text(encoding="utf-8")
         if mode == "prepend":
@@ -397,10 +511,10 @@ def test_directory_input_custom_header_trailing_newlines(
         else:
             generated = generated.removeprefix(header + "\n\n")
             generated = f"# generated by datamodel-codegen:\n#   filename:  person.json\n\n{generated}"
-        assert_output(generated, DATA_PATH / "expected" / "main" / "person.py")
+        assert_output(generated, name="model", suffix=".py")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 @pytest.mark.parametrize("target_inside", [False, True])
 def test_directory_input_excludes_metadata_symlink_spellings(tmp_path: Path, target_inside: bool) -> None:
     """Exclude both a configured metadata symlink and its in-directory target."""
@@ -410,17 +524,13 @@ def test_directory_input_excludes_metadata_symlink_spellings(tmp_path: Path, tar
     output_path = tmp_path / "generated"
     metadata = input_path / "model_map.json"
     metadata.symlink_to((input_path if target_inside else tmp_path) / "metadata.json")
-    expected_directory = tmp_path / "expected"
-    expected_directory.mkdir()
-    shutil.copyfile(DATA_PATH / "expected" / "main" / "person.py", expected_directory / "person.py")
-    shutil.copyfile(EXPECTED_MALFORMED_PATH / "directory_input_init.py", expected_directory / "__init__.py")
     for _ in range(2):
         run_main_and_assert(
             input_path=input_path,
             output_path=output_path,
             input_file_type="jsonschema",
             extra_args=["--disable-timestamp", "--formatters", "builtin", "--emit-model-metadata", str(metadata)],
-            expected_directory=expected_directory,
+            name="tree",
         )
 
 
@@ -462,8 +572,7 @@ def test_directory_input_retains_type_aliases_without_future_imports(tmp_path: P
                 "3.12",
                 "--disable-future-imports",
             ],
-            assert_func=assert_file_content,
-            output_to_expected=[("child.py", "directory_input_alias.py")],
+            name="tree",
             skip_code_validation=sys.version_info < (3, 12),
         )
         if run == 0:
@@ -479,15 +588,76 @@ def test_directory_auto_input_does_not_infer_from_generated_files(
     """A directory containing only previous output has no schema to infer."""
     source_path = tmp_path / "schemas"
     source_path.mkdir()
-    shutil.copyfile(DATA_PATH / "expected" / "main" / "person.py", source_path / "person.py")
+    shutil.copyfile(stored_expected(DATA_PATH / "expected" / "main" / "person.py"), source_path / "person.py")
     run_main_and_assert(
         input_path=source_path,
         output_path=source_path,
         expected_exit=Exit.ERROR,
         capsys=capsys,
-        expected_stderr_contains="File not found:",
+        expected_stderr_contains=f"No file found in: {source_path}",
         extra_args=["--formatters", "builtin"],
     )
+
+
+def test_directory_auto_input_without_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A directory that holds only directories has no file to infer the input type from."""
+    source_path = tmp_path / "schemas"
+    (source_path / "empty").mkdir(parents=True)
+    run_main_and_assert(
+        input_path=source_path,
+        output_path=tmp_path / "models",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=f"No file found in: {source_path}",
+        extra_args=["--formatters", "builtin"],
+    )
+
+
+def test_empty_directory_auto_input_is_not_reported_as_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A directory that exists without a file is reported as one without a file, not as not found (#7798)."""
+    source_path = tmp_path / "emptydir"
+    source_path.mkdir()
+    run_main_and_assert(
+        input_path=source_path,
+        output_path=tmp_path / "models.py",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=f"No file found in: {source_path}",
+        extra_args=["--formatters", "builtin"],
+        output_should_not_exist=True,
+    )
+
+
+def test_missing_auto_input_is_reported_as_not_found(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A path that does not exist keeps the not found message when the input type is detected (#7798)."""
+    missing_path = tmp_path / "missing.json"
+    run_main_and_assert(
+        input_path=missing_path,
+        output_path=tmp_path / "models.py",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=f"File not found: {missing_path}",
+        extra_args=["--formatters", "builtin"],
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("create_directory", "message"),
+    [(False, "File not found: {first}"), (True, "No file found in: {first}")],
+    ids=["missing-path", "empty-directory"],
+)
+def test_generate_names_the_first_input_of_a_list_that_has_no_file(
+    tmp_path: Path, create_directory: bool, message: str
+) -> None:
+    """A list of inputs reports its first path with the message of what is wrong with it, not the list (#7798)."""
+    first = tmp_path / "first"
+    if create_directory:
+        first.mkdir()
+    with pytest.raises(Error, match=rf"^{re.escape(message.format(first=first))}$"):
+        generate([first, tmp_path / "second.json"], output=tmp_path / "models.py")
 
 
 @pytest.mark.parametrize(
@@ -532,15 +702,13 @@ def test_modular_output_file_is_a_clean_cli_error(tmp_path: Path, capsys: pytest
         expected_exit=Exit.ERROR,
         capsys=capsys,
         expected_stderr="Modular references require an output directory, not a file\n",
-        copy_files=[(existing_file, output_path)],
+        copy_files=[(stored_expected(existing_file), output_path)],
     )
-    assert_output(output_path.read_text(encoding="utf-8"), existing_file)
+    assert_output(output_path.read_text(encoding="utf-8"), suffix=".py")
 
 
-def test_modular_output_below_a_file_keeps_the_filesystem_error(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A file above the output path is a filesystem error, not the modular output refusal."""
+def test_modular_output_below_a_file_names_the_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A file above the output path is named as the path that is not a directory, not the modular output refusal."""
     occupied_path = tmp_path / "occupied"
 
     run_main_and_assert(
@@ -550,9 +718,105 @@ def test_modular_output_below_a_file_keeps_the_filesystem_error(
         extra_args=["--formatters", "builtin"],
         expected_exit=Exit.ERROR,
         capsys=capsys,
-        expected_stderr_contains=TRACEBACK_HEADER,
-        copy_files=[(DATA_PATH / "expected" / "main" / "person.py", occupied_path)],
+        expected_stderr=f"Output path cannot be created: Not a directory: {occupied_path}\n",
+        copy_files=[(stored_expected(DATA_PATH / "expected" / "main" / "person.py"), occupied_path)],
     )
+
+
+_LAYOUT_MISMATCHES = {
+    "module-onto-directory": (
+        DATA_PATH / "jsonschema" / "person.json",
+        "jsonschema",
+        "Single-module output requires a file path, not a directory",
+    ),
+    "package-onto-file": (
+        DATA_PATH / "openapi" / "modular.yaml",
+        "openapi",
+        "Modular references require an output directory, not a file",
+    ),
+}
+_LAYOUT_RUNS = {
+    "direct": [],
+    "check": ["--check"],
+    "json": ["--output-format", "json"],
+    "update-lock": ["--update-lock", "--lockfile", "refs.lock"],
+    "jobs": ["--all-jobs"],
+    "jobs-json": ["--all-jobs", "--output-format", "json"],
+    "jobs-check": ["--all-jobs", "--check"],
+}
+
+
+def _occupy_output(output: Path, layout: str) -> None:
+    """Hold an existing directory at the output of a single module, an existing file at the output of a package."""
+    if layout == "module-onto-directory":
+        output.mkdir()
+        (output / "kept.py").write_text("kept = 1\n", encoding="utf-8")
+    else:
+        output.write_text("kept = 1\n", encoding="utf-8")
+
+
+def _written_files(root: Path) -> str:
+    """Name every file below a run's directory, other than its project config, with its text."""
+    return "".join(
+        f"{path.relative_to(root).as_posix()}: {path.read_text(encoding='utf-8')}"
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and path.name != "pyproject.toml"
+    )
+
+
+@pytest.mark.parametrize("run", _LAYOUT_RUNS)
+@pytest.mark.parametrize("layout", _LAYOUT_MISMATCHES)
+def test_output_layout_mismatch_is_refused_by_every_run(
+    layout: str,
+    run: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that writes, stages or checks its output refuses a generation whose layout cannot replace it.
+
+    It gives the refusal of a direct write, and leaves the output as it was and writes nothing (#4497, #5617).
+    """
+    source, input_file_type, message = _LAYOUT_MISMATCHES[layout]
+    _occupy_output(tmp_path / "out", layout)
+    options = _LAYOUT_RUNS[run]
+    if options[:1] == ["--all-jobs"]:
+        (tmp_path / "pyproject.toml").write_text(
+            "[tool.datamodel-codegen.jobs.models]\n"
+            f"input = '{source.as_posix()}'\ninput-file-type = '{input_file_type}'\noutput = 'out'\n",
+            encoding="utf-8",
+        )
+    else:
+        options = ["--input", str(source), "--input-file-type", input_file_type, "--output", "out", *options]
+    monkeypatch.chdir(tmp_path)
+    run_main_with_args(
+        [*options, "--formatters", "builtin", "--disable-timestamp"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=f"{message}\n",
+    )
+    assert_output(_written_files(tmp_path))
+
+
+@pytest.mark.parametrize("layout", _LAYOUT_MISMATCHES)
+def test_generate_with_a_lock_update_refuses_an_output_layout_mismatch(
+    layout: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`generate()` publishing with a lock update refuses the layout mismatch a direct write refuses (#4497)."""
+    source, input_file_type, message = _LAYOUT_MISMATCHES[layout]
+    _occupy_output(output := tmp_path / "out", layout)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(Error, match=f"^{re.escape(message)}$"):
+        generate(
+            source,
+            input_file_type=InputFileType(input_file_type),
+            output=output,
+            update_lock=True,
+            lockfile=tmp_path / "refs.lock",
+            formatters=[Formatter.BUILTIN],
+            disable_timestamp=True,
+        )
+    assert_output(_written_files(tmp_path))
 
 
 def test_model_metadata_directory_is_a_clean_cli_error(
@@ -572,6 +836,50 @@ def test_model_metadata_directory_is_a_clean_cli_error(
         expected_exit=Exit.ERROR,
         capsys=capsys,
         expected_stderr_contains="Model metadata output requires a file path, not a directory",
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize("scopes", [(), ("--openapi-scopes", "schemas", "api")], ids=["models", "api-scope"])
+@pytest.mark.parametrize(
+    ("documents", "location"),
+    [
+        pytest.param({"input.json": {"components": []}}, "input.json#/components", id="components-list"),
+        pytest.param({"input.json": {"components": None}}, "input.json#/components", id="components-null"),
+        pytest.param(
+            {"input.json": {"components": {"schemas": []}}}, "input.json#/components/schemas", id="schemas-list"
+        ),
+        pytest.param(
+            {
+                "input.json": {"components": {"schemas": {"S": {"$ref": "other.json#/definitions/X"}}}},
+                "other.json": {"components": [], "definitions": {"X": {"type": "string"}}},
+            },
+            "other.json#/components",
+            id="components-list-of-a-referenced-document",
+        ),
+    ],
+)
+def test_openapi_components_that_is_no_object_is_a_clean_cli_error(
+    documents: dict[str, dict[str, YamlValue]],
+    location: str,
+    scopes: tuple[str, ...],
+    tmp_path: Path,
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Report components or its schemas section that is no object as the api scope does, in every scope (#6104)."""
+    head = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {}}
+    for name, document in documents.items():
+        (tmp_path / name).write_text(json.dumps({**head, **document}), encoding="utf-8")
+
+    run_main_and_assert(
+        input_path=tmp_path / "input.json",
+        output_path=output_file,
+        input_file_type="openapi",
+        extra_args=scopes,
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=f"Error at schema path '{location}': API_INVALID_OBJECT: expected an object",
         output_should_not_exist=True,
     )
 
@@ -606,6 +914,104 @@ def test_cli_input_errors_are_clean(
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=extra_args,
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=expected_stderr_contains,
+        output_should_not_exist=True,
+    )
+
+
+_OPENAPI_HEAD = 'openapi: "3.0.3"\ninfo: {title: T, version: "1"}\n'
+_PETS = "  /pets:\n    get:\n      responses: {'200': {description: ok}}\n"
+
+
+@pytest.mark.parametrize(
+    ("document", "scopes", "expected_stderr_contains"),
+    [
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\ncomponents: []\n",
+            ("schemas",),
+            "Error at schema path 'api.yaml#/components': API_INVALID_OBJECT: expected an object\n",
+            id="components-list",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\ncomponents:\n",
+            ("schemas",),
+            "Error at schema path 'api.yaml#/components': API_INVALID_OBJECT: expected an object\n",
+            id="components-null",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\ncomponents:\n  schemas: []\n",
+            ("schemas",),
+            "Error at schema path 'api.yaml#/components/schemas': API_INVALID_OBJECT: expected an object\n",
+            id="schemas-list",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\ncomponents:\n  schemas:\n    Pet:\n      allOf: 5\n",
+            ("schemas",),
+            "Error at schema path 'api.yaml#/components/schemas/Pet': ValidationError: 1 validation error for "
+            "JsonSchemaObject\nallOf\n  Input should be a valid list",
+            id="all-of-number",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: []\n",
+            ("paths",),
+            "Error at schema path 'api.yaml/#/paths': API_INVALID_OBJECT: expected an object\n",
+            id="paths-list",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths:\n  parameters: 5\n{_PETS}",
+            ("paths",),
+            "Error at schema path 'api.yaml/#/paths/parameters': API_INVALID_OBJECT: expected parameter array\n",
+            id="paths-parameters-number",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths:\n  /pets: 5\n",
+            ("paths",),
+            "Error at schema path 'api.yaml/#/paths//pets': API_INVALID_OBJECT: expected an object\n",
+            id="path-item-number",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths:\n{_PETS}    parameters:\n",
+            ("paths",),
+            "Error at schema path 'api.yaml/#/paths//pets/parameters': API_INVALID_OBJECT: expected parameter array\n",
+            id="path-item-parameters-null",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths:\n  /pets:\n    get: 5\n",
+            ("paths",),
+            "Error at schema path 'api.yaml/#/paths//pets/get': API_INVALID_OBJECT: expected an object\n",
+            id="operation-number",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\nwebhooks: []\n",
+            ("webhooks",),
+            "Error at schema path 'api.yaml/#/webhooks': API_INVALID_OBJECT: expected an object\n",
+            id="webhooks-list",
+        ),
+        pytest.param(
+            f"{_OPENAPI_HEAD}paths: {{}}\ncomponents:\n  requestBodies:\n    Pet: 5\n",
+            ("requestbodies",),
+            "Error at schema path 'api.yaml/#/components/requestBodies/Pet': API_INVALID_OBJECT: expected an object\n",
+            id="request-body-number",
+        ),
+    ],
+)
+def test_openapi_section_of_the_wrong_type_names_its_location(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    document: str,
+    scopes: tuple[str, ...],
+    expected_stderr_contains: str,
+) -> None:
+    """A section that the schemas or paths walk reads, of the wrong type, is the API scope's located error."""
+    input_path = tmp_path / "api.yaml"
+    input_path.write_text(document, encoding="utf-8")
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=tmp_path / "model.py",
+        input_file_type="openapi",
+        extra_args=["--openapi-scopes", *scopes],
         expected_exit=Exit.ERROR,
         capsys=capsys,
         expected_stderr_contains=expected_stderr_contains,
@@ -780,7 +1186,7 @@ def test_cli_rejects_default_project_lock_inside_root_directory_input(
     assert not (project / "datamodel-codegen.lock").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 @pytest.mark.allow_direct_assert
 def test_cli_rejects_resolved_lockfile_alias_inside_directory_input(
     tmp_path: Path,
@@ -834,7 +1240,7 @@ def test_public_api_rejects_lockfile_inside_any_listed_directory_input(
     assert not lockfile.exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 @pytest.mark.allow_direct_assert
 def test_public_api_rejects_lockfile_inside_resolved_directory_input_alias(tmp_path: Path) -> None:
     """A symlink-spelled directory input protects its resolved contents too."""
@@ -875,7 +1281,7 @@ def test_public_api_rejects_default_lock_inside_root_directory_input(
     assert not (tmp_path / "datamodel-codegen.lock").exists()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation requires elevated privileges")
+@needs("symlinks")
 def test_generate_output_and_model_metadata_symlinks_must_differ(tmp_path: Path) -> None:
     """Reject public API artifact paths that alias the same existing file."""
     source = DATA_PATH / "jsonschema" / "person.json"
@@ -894,11 +1300,10 @@ def test_generate_output_and_model_metadata_symlinks_must_differ(tmp_path: Path)
 
     assert_output(
         f"{output_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="hardlink creation requires elevated privileges")
+@needs("symlinks")
 def test_generate_output_and_model_metadata_hardlinks_must_differ(tmp_path: Path) -> None:
     """Reject public API artifact paths that are hardlinks to the same file."""
     source = DATA_PATH / "jsonschema" / "person.json"
@@ -917,7 +1322,6 @@ def test_generate_output_and_model_metadata_hardlinks_must_differ(tmp_path: Path
 
     assert_output(
         f"{output_path.read_text(encoding='utf-8')}\n",
-        EXPECTED_MALFORMED_PATH / "path_conflict_input.txt",
     )
 
 
@@ -933,9 +1337,12 @@ def test_malformed_input_error_messages(
     output_file: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Known malformed inputs emit concise diagnostics and a non-zero exit code."""
+    """Known malformed inputs emit concise diagnostics and a non-zero exit code; an empty input needs no fixture."""
+    input_path = MALFORMED_DATA_PATH / fixture_name
+    if fixture_name == "empty_jsonschema.json":
+        (input_path := output_file.parent / fixture_name).write_text("", encoding="utf-8")
     run_main_and_assert(
-        input_path=MALFORMED_DATA_PATH / fixture_name,
+        input_path=input_path,
         output_path=output_file,
         input_file_type=input_file_type,
         expected_exit=Exit.ERROR,
@@ -943,6 +1350,793 @@ def test_malformed_input_error_messages(
         expected_stderr_contains=expected_stderr_contains,
         output_should_not_exist=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "input_file_type", "extra_args", "expected_stderr_contains"),
+    [
+        pytest.param(
+            "schema_location_definition.json",
+            "jsonschema",
+            [],
+            "Error at schema path 'schema_location_definition.json#/definitions/a~1b~0c': ValidationError",
+            id="definition",
+        ),
+        pytest.param(
+            "schema_location_documents",
+            "jsonschema",
+            [],
+            "Error at schema path 'ext/invalid.json#/definitions/Invalid': ValidationError",
+            id="referenced-document",
+        ),
+        pytest.param(
+            "schema_location_ref_scalar.json",
+            "jsonschema",
+            [],
+            "Error at schema path 'schema_location_ref_scalar.json#/misc/a~1b': ValidationError",
+            id="ref-target-scalar-keeps-reference",
+        ),
+        pytest.param(
+            "schema_location_scalar_component.yaml",
+            "openapi",
+            [],
+            "Error at schema path 'schema_location_scalar_component.yaml#/components/schemas/a~1b': ValidationError",
+            id="scalar-component",
+        ),
+        pytest.param(
+            "schema_location_scalar_component.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'schema_location_scalar_component.yaml#/components/schemas/a~1b': ValidationError",
+            id="scalar-component-api",
+        ),
+        pytest.param(
+            "integer_component_parameter.yaml",
+            "openapi",
+            ["--openapi-scopes", "schemas", "api"],
+            "Error at schema path 'integer_component_parameter.yaml#/components/parameters/1': "
+            "component name 1 is not a string",
+            id="integer-parameter-name-api",
+        ),
+        pytest.param(
+            "integer_component_schema.yaml",
+            "openapi",
+            [],
+            "Error at schema path 'integer_component_schema.yaml#/components/schemas/1': "
+            "component name 1 is not a string",
+            id="integer-schema-name",
+        ),
+        pytest.param(
+            "integer_component_schema.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_component_schema.yaml#/components/schemas/1': "
+            "component name 1 is not a string",
+            id="integer-schema-name-api",
+        ),
+        pytest.param(
+            "integer_component_request_body.yaml",
+            "openapi",
+            ["--openapi-scopes", "schemas", "requestbodies"],
+            "Error at schema path 'integer_component_request_body.yaml#/components/requestBodies/1': "
+            "component name 1 is not a string",
+            id="integer-request-body-name",
+        ),
+        pytest.param(
+            "integer_component_request_body.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_component_request_body.yaml#/components/requestBodies/1': "
+            "component name 1 is not a string",
+            id="integer-request-body-name-api",
+        ),
+        pytest.param(
+            "integer_component_path_item.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_component_path_item.yaml#/components/pathItems/1': "
+            "component name 1 is not a string",
+            id="integer-path-item-name-api",
+        ),
+        pytest.param(
+            "integer_component_callback.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_component_callback.yaml#/components/callbacks/1': "
+            "component name 1 is not a string",
+            id="integer-callback-name-api",
+        ),
+        pytest.param(
+            "integer_path.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'integer_path.yaml#/paths/1': path 1 is not a string",
+            id="integer-path",
+        ),
+        pytest.param(
+            "integer_path.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_path.yaml#/paths/1': path 1 is not a string",
+            id="integer-path-api",
+        ),
+        pytest.param(
+            "integer_webhook.yaml",
+            "openapi",
+            ["--openapi-scopes", "webhooks"],
+            "Error at schema path 'integer_webhook.yaml#/webhooks/1': webhook name 1 is not a string",
+            id="integer-webhook-name",
+        ),
+        pytest.param(
+            "integer_webhook.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_webhook.yaml#/webhooks/1': webhook name 1 is not a string",
+            id="integer-webhook-name-api",
+        ),
+        pytest.param(
+            "integer_callback_name.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_callback_name.yaml#/paths/~1pets/post/callbacks/1': "
+            "callback name 1 is not a string",
+            id="integer-operation-callback-name-api",
+        ),
+        pytest.param(
+            "integer_callback_expression.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_callback_expression.yaml#/paths/~1pets/post/callbacks/onEvent/1': "
+            "callback expression 1 is not a string",
+            id="integer-callback-expression-api",
+        ),
+        pytest.param(
+            "integer_additional_operation.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_additional_operation.yaml#/paths/~1pets/additionalOperations/1': "
+            "method 1 is not a string",
+            id="integer-additional-operation-api",
+        ),
+        pytest.param(
+            "integer_additional_operation_ref.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path "
+            "'integer_additional_operation_ref.yaml#/components/pathItems/Pets/additionalOperations/1': "
+            "method 1 is not a string",
+            id="integer-additional-operation-referenced-api",
+        ),
+        pytest.param(
+            "additional_operations_list.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'additional_operations_list.yaml/#/paths//pets/additionalOperations': "
+            "API_INVALID_OBJECT: expected an object",
+            id="additional-operations-list-api",
+        ),
+        pytest.param(
+            "integer_header_name.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_header_name.yaml#/paths/~1pets/get/responses/200/headers/1': "
+            "header name 1 is not a string",
+            id="integer-header-name-api",
+        ),
+        pytest.param(
+            "integer_media_type.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_media_type.yaml#/paths/~1pets/get/responses/200/content/1': "
+            "media type 1 is not a string",
+            id="integer-media-type-api",
+        ),
+        pytest.param(
+            "integer_media_type_item_schema.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_media_type_item_schema.yaml#/paths/~1pets/get/responses/200/content/1': "
+            "media type 1 is not a string",
+            id="integer-media-type-of-item-schema-api",
+        ),
+        pytest.param(
+            "integer_media_type_encoding.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_media_type_encoding.yaml#/paths/~1pets/post/requestBody/content/1': "
+            "media type 1 is not a string",
+            id="integer-media-type-beside-encoding-api",
+        ),
+        pytest.param(
+            "integer_encoding_header_name.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_encoding_header_name.yaml"
+            "#/paths/~1pets/post/requestBody/content/multipart~1form-data/encoding/name/headers/1': "
+            "header name 1 is not a string",
+            id="integer-encoding-header-name-api",
+        ),
+        pytest.param(
+            "integer_encoding_property_name.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'integer_encoding_property_name.yaml"
+            "#/paths/~1pets/post/requestBody/content/multipart~1form-data/encoding/1': "
+            "encoding property name 1 is not a string",
+            id="integer-encoding-property-name-api",
+        ),
+        pytest.param(
+            "integer_asyncapi_component.yaml",
+            "asyncapi",
+            [],
+            "Error at schema path 'integer_asyncapi_component.yaml#/components/schemas/1': name 1 is not a string",
+            id="integer-asyncapi-component-name",
+        ),
+        pytest.param(
+            "integer_asyncapi_channel.yaml",
+            "asyncapi",
+            [],
+            "Error at schema path 'integer_asyncapi_channel.yaml#/channels/1/messages/petAdded/payload': "
+            "name 1 is not a string",
+            id="integer-asyncapi-channel-name",
+        ),
+        pytest.param(
+            "integer_asyncapi_schema_format.yaml",
+            "asyncapi",
+            [],
+            "AsyncAPI message schemaFormat must be a string at "
+            "integer_asyncapi_schema_format.yaml/#/channels/1/messages/petAdded",
+            id="integer-asyncapi-channel-name-beside-invalid-schema-format",
+        ),
+        pytest.param(
+            "schema_alias_cycle_property.yaml",
+            "openapi",
+            [],
+            "Schema nesting is too deep to generate: parsing the nested schemas exceeded the Python recursion limit",
+            id="schema-alias-cycle",
+        ),
+        pytest.param(
+            "ref_sibling_cycle.yaml",
+            "openapi",
+            [],
+            "Error at schema path 'ref_sibling_cycle.yaml#/components/schemas/A': its $ref chain loops back without "
+            "reaching a schema to type it by: ref_sibling_cycle.yaml#/components/schemas/A -> "
+            "ref_sibling_cycle.yaml#/components/schemas/B -> ref_sibling_cycle.yaml#/components/schemas/A",
+            id="ref-sibling-cycle",
+        ),
+        pytest.param(
+            "ref_sibling_cycle_additional_properties.yaml",
+            "openapi",
+            ["--output-model-type", "typing.TypedDict"],
+            "Error at schema path 'ref_sibling_cycle_additional_properties.yaml#/components/schemas/A': its $ref "
+            "chain loops back without reaching a schema to type it by: "
+            "ref_sibling_cycle_additional_properties.yaml#/components/schemas/A -> "
+            "ref_sibling_cycle_additional_properties.yaml#/components/schemas/B -> "
+            "ref_sibling_cycle_additional_properties.yaml#/components/schemas/A",
+            id="ref-sibling-cycle-additional-properties-typeddict",
+        ),
+        pytest.param(
+            "ref_alias_cycle.yaml",
+            "openapi",
+            ["--output-model-type", "pydantic_v2.dataclass"],
+            "Holder uses a $ref chain that loops back without reaching a schema, which Pydantic cannot "
+            "build: A (ref_alias_cycle.yaml#/components/schemas/A) -> B (ref_alias_cycle.yaml#/components/schemas/B) "
+            "-> A (ref_alias_cycle.yaml#/components/schemas/A)",
+            id="ref-alias-cycle-pydantic-dataclass",
+        ),
+        pytest.param(
+            "ref_alias_cycle_through_alias.json",
+            "jsonschema",
+            ["--output-model-type", "pydantic_v2.dataclass"],
+            "Model uses a $ref chain that loops back without reaching a schema, which Pydantic cannot "
+            "build: A (ref_alias_cycle_through_alias.json#/$defs/A) -> B (ref_alias_cycle_through_alias.json#/$defs/B) "
+            "-> A (ref_alias_cycle_through_alias.json#/$defs/A)",
+            id="ref-alias-cycle-through-alias-pydantic-dataclass",
+        ),
+        pytest.param(
+            "ref_alias_cycle.yaml",
+            "openapi",
+            ["--output-model-type", "msgspec.Struct"],
+            "Holder uses a $ref chain that loops back without reaching a schema, which msgspec cannot "
+            "decode: A (ref_alias_cycle.yaml#/components/schemas/A) -> B (ref_alias_cycle.yaml#/components/schemas/B) "
+            "-> A (ref_alias_cycle.yaml#/components/schemas/A)",
+            id="ref-alias-cycle-msgspec",
+        ),
+        pytest.param(
+            "ref_alias_cycle_through_alias.json",
+            "jsonschema",
+            ["--output-model-type", "msgspec.Struct"],
+            "Model uses a $ref chain that loops back without reaching a schema, which msgspec cannot "
+            "decode: A (ref_alias_cycle_through_alias.json#/$defs/A) -> "
+            "B (ref_alias_cycle_through_alias.json#/$defs/B) -> A (ref_alias_cycle_through_alias.json#/$defs/A)",
+            id="ref-alias-cycle-through-alias-msgspec",
+        ),
+        *(
+            pytest.param(
+                "ref_self_reference.yaml",
+                "openapi",
+                ["--output-model-type", output_model_type],
+                f"Holder uses a $ref chain that loops back without reaching a schema, which {failure}: "
+                "A (ref_self_reference.yaml#/components/schemas/A) -> "
+                "A (ref_self_reference.yaml#/components/schemas/A)",
+                id=f"ref-self-reference-{output_model_type}",
+            )
+            for output_model_type, failure in (
+                ("pydantic_v2.BaseModel", "Pydantic cannot build"),
+                ("pydantic_v2.dataclass", "Pydantic cannot build"),
+                ("msgspec.Struct", "msgspec cannot decode"),
+            )
+        ),
+        *(
+            pytest.param(
+                "ref_self_reference_through_alias.json",
+                "jsonschema",
+                ["--output-model-type", output_model_type],
+                f"{user} uses a $ref chain that loops back without reaching a schema, which {failure}: "
+                "A (ref_self_reference_through_alias.json#/$defs/A) -> "
+                "A (ref_self_reference_through_alias.json#/$defs/A)",
+                id=f"ref-self-reference-through-alias-{output_model_type}",
+            )
+            for output_model_type, user, failure in (
+                ("pydantic_v2.BaseModel", "C", "Pydantic cannot build"),
+                ("pydantic_v2.dataclass", "Model", "Pydantic cannot build"),
+                ("msgspec.Struct", "Model", "msgspec cannot decode"),
+            )
+        ),
+        *(
+            pytest.param(
+                fixture_name,
+                "openapi",
+                ["--output-model-type", output_model_type, *extra_args],
+                f"{user} uses a $ref chain that loops back without reaching a schema, which "
+                f"Python cannot evaluate as the module runs: A ({fixture_name}#/components/schemas/A) -> "
+                f"A ({fixture_name}#/components/schemas/A)",
+                id=f"ref-self-reference-{case}-{output_model_type}",
+            )
+            for case, fixture_name, output_model_type, extra_args, user in (
+                ("unused-alias", "ref_self_reference_unused.yaml", "pydantic_v2.dataclass", [], "C"),
+                ("unused-alias", "ref_self_reference_unused.yaml", "msgspec.Struct", [], "C"),
+            )
+        ),
+        pytest.param(
+            "schema_location_request_body.yaml",
+            "openapi",
+            ["--openapi-scopes", "api"],
+            "Error at schema path 'schema_location_request_body.yaml"
+            "#/paths/~1pets~1{id}/post/requestBody/content/application~1json/schema': ValidationError",
+            id="request-body-api",
+        ),
+        pytest.param(
+            "schema_location_request_body.yaml",
+            "openapi",
+            ["--openapi-scopes", "schemas", "paths", "parameters"],
+            "Error at schema path 'schema_location_request_body.yaml"
+            "#/paths/~1pets~1{id}/post/requestBody/content/application~1json/schema': ValidationError: "
+            "1 validation error for JsonSchemaObject",
+            id="request-body-paths",
+        ),
+        pytest.param(
+            "schema_location_request_body_ref.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'schema_location_request_body_ref.yaml"
+            "#/components/requestBodies/Pet/content/application~1json/schema': ValidationError: "
+            "1 validation error for JsonSchemaObject",
+            id="referenced-request-body-paths",
+        ),
+        pytest.param(
+            "schema_location_response_after_reference.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'schema_location_response_after_reference.yaml"
+            "#/paths/~1pets/get/responses/200/content/application~1json/schema': ValidationError: "
+            "1 validation error for JsonSchemaObject",
+            id="response-after-reference-paths",
+        ),
+        pytest.param(
+            "invalid_operation.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'invalid_operation.yaml#/paths/~1pets/post': ValidationError: ",
+            id="invalid-operation-paths",
+        ),
+        pytest.param(
+            "invalid_operation_null_schema.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'invalid_operation_null_schema.yaml#/paths/~1pets/post': ValidationError: ",
+            id="invalid-operation-beside-null-schemas-paths",
+        ),
+        pytest.param(
+            "schema_location_unsatisfiable_request_body.yaml",
+            "openapi",
+            ["--openapi-scopes", "paths"],
+            "Error at schema path 'schema_location_unsatisfiable_request_body.yaml"
+            "#/paths/~1pets~1{id}/post/requestBody/content/application~1json/schema/properties/value': "
+            "allOf contains a boolean false schema that makes the schema unsatisfiable",
+            id="unsatisfiable-request-body",
+        ),
+        pytest.param(
+            "schema_location_unsatisfiable_payload.yaml",
+            "asyncapi",
+            [],
+            "Error at schema path 'schema_location_unsatisfiable_payload.yaml"
+            "#/channels/user~1signup/messages/UserSignedUp/payload/properties/address': "
+            "allOf contains a boolean false schema that makes the schema unsatisfiable",
+            id="unsatisfiable-payload",
+        ),
+        pytest.param(
+            "schema_location_unsatisfiable_payload.yaml",
+            "asyncapi",
+            ["--openapi-scopes", "api"],
+            "The 'api' scope of --openapi-scopes is not available for AsyncAPI input, "
+            "which generates models from every location that holds a schema",
+            id="asyncapi-api-scope",
+        ),
+        pytest.param(
+            "schema_location_mapped_ref_without_fragment/api.yaml",
+            "openapi",
+            ["--external-ref-mapping", "common.yaml=mypackage.shared.models"],
+            "Error at schema path 'api.yaml#/components/schemas/UserResponse/properties/wrapper': "
+            "$ref 'common.yaml#' names no schema of the document that --external-ref-mapping maps to "
+            "'mypackage.shared.models'; a mapped $ref needs a fragment that names a schema of that document",
+            id="mapped-ref-without-fragment",
+        ),
+        pytest.param(
+            "schema_location_python_import_expression_base.yaml",
+            "openapi",
+            [],
+            "A Parser can not resolve classes: "
+            "[class: schema_location_python_import_expression_base.yaml#/components/schemas/Branch "
+            "references: frozenset({'schema_location_python_import_expression_base.yaml#/components/schemas/Twig'})].",
+            id="python-import-expression-base",
+        ),
+    ],
+)
+def test_schema_location_error_messages(
+    fixture_name: str,
+    input_file_type: InputFileTypeLiteral,
+    extra_args: list[str],
+    expected_stderr_contains: str,
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Errors name the document and the JSON Pointer of the schema they reject, as model metadata does."""
+    run_main_and_assert(
+        input_path=MALFORMED_DATA_PATH / fixture_name,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=extra_args,
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=expected_stderr_contains,
+        output_should_not_exist=True,
+    )
+
+
+_DEDUPE_HINT = (
+    " --dedupe-request-response-variants decides the read/write variants from the schema graph and can generate "
+    "such schemas."
+)
+
+
+@pytest.mark.parametrize(
+    ("input_path", "input_file_type", "expected_stderr_contains"),
+    [
+        pytest.param(
+            MALFORMED_DATA_PATH / "request_response_allof_child_before_base.json",
+            "jsonschema",
+            f"p.{_DEDUPE_HINT}",
+            id="allof-child-before-base",
+        ),
+        pytest.param(
+            OPEN_API_DATA_PATH / "recursive_ref_discriminator.yaml",
+            "openapi",
+            "[class: recursive_ref_discriminator.yaml#/components/schemas/CompoundFilter/properties/"
+            "filters/items references: frozenset({'recursive_ref_discriminator.yaml#', "
+            "'recursive_ref_discriminator.yaml#/components/schemas/ComparisonFilter'})]",
+            id="recursive-discriminator-references-sorted",
+        ),
+    ],
+)
+def test_request_response_legacy_error_names_dedupe_option(
+    input_path: Path,
+    input_file_type: InputFileTypeLiteral,
+    expected_stderr_contains: str,
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Name --dedupe-request-response-variants in the error of an input that 0.86.0 facts stop on.
+
+    Without the option the facts of a key come from a temporary parse and the walk reads every reference of a key, as in
+    0.86.0: an allOf child defined before its base put the inline model of the base's property at no owner path (#5266),
+    and a recursive discriminated union left classes that cannot be ordered (#5570, #5613), whose references the
+    message lists in sorted order.
+    """
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=["--read-only-write-only-model-type", "request-response", "--disable-timestamp"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=expected_stderr_contains,
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_path", "input_file_type"),
+    [
+        pytest.param(
+            MALFORMED_DATA_PATH / "request_response_allof_child_before_base.json",
+            "jsonschema",
+            id="allof-child-before-base",
+        ),
+        pytest.param(
+            MALFORMED_DATA_PATH / "request_response_dynamic_ref_in_id_defs.json",
+            "jsonschema",
+            id="dynamic-ref-in-id-defs",
+        ),
+        pytest.param(OPEN_API_DATA_PATH / "recursive_ref_discriminator.yaml", "openapi", id="recursive-discriminator"),
+    ],
+)
+def test_request_response_dedupe_generates_legacy_stops(
+    input_path: Path, input_file_type: InputFileTypeLiteral, output_file: Path
+) -> None:
+    """Generate with --dedupe-request-response-variants the inputs that stop without it."""
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=[
+            "--read-only-write-only-model-type",
+            "request-response",
+            "--dedupe-request-response-variants",
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_request_response_dynamic_ref_to_its_resource_anchor(output_file: Path) -> None:
+    """Generate the request and response models of a `$dynamicRef` to its own resource's `$dynamicAnchor` (#6216).
+
+    The walk of the read/write facts resolves `#node` through the anchors of `https://example.com/node` without
+    --dedupe-request-response-variants too, so the run gives the models the option gives; up to 0.89.0 the walk
+    stopped with "Unresolved $id reference" (#5556).
+    """
+    run_main_and_assert(
+        input_path=MALFORMED_DATA_PATH / "request_response_dynamic_ref_in_id_defs.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--read-only-write-only-model-type",
+            "request-response",
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+    assert_generated_model_json_validation(
+        output_file,
+        module_name="request_response_dynamic_ref_to_its_resource_anchor",
+        model_name="TreeResponse",
+        valid_json='{"id": "a", "child": {"id": "b", "next": {"id": "c"}}}',
+        invalid_json='{"child": {"next": {"id": 1}}}',
+        expected_error_type="string_type",
+    )
+
+
+def _object_with_ref(name: str) -> dict[str, YamlValue]:
+    return {"type": "object", "properties": {"value": {"$ref": f"#/$defs/{name}"}}}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected_location", "keyword"),
+    [
+        pytest.param(
+            {"type": "object", "properties": {"a/b": {"allOf": [{"type": "string"}, False]}}},
+            "#/properties/a~1b",
+            "allOf",
+            id="property-allof",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "values": {"type": "array", "items": {"allOf": [{"type": "string"}, False], "minLength": 1}}
+                },
+            },
+            "#/properties/values/items",
+            "allOf",
+            id="items-allof",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Direct": {"allOf": [False, {"type": "object", "properties": {"name": {"type": "string"}}}]}},
+                **_object_with_ref("Direct"),
+            },
+            "#/$defs/Direct",
+            "allOf",
+            id="allof-direct",
+        ),
+        pytest.param(
+            {"$defs": {"Nested": {"allOf": [{"allOf": [False]}]}}, **_object_with_ref("Nested")},
+            "#/$defs/Nested/allOf/0",
+            "allOf",
+            id="allof-nested",
+        ),
+        pytest.param(
+            {"$defs": {"Never": False, "Single": {"allOf": [{"$ref": "#/$defs/Never"}]}}, **_object_with_ref("Single")},
+            "#/$defs/Single",
+            "allOf",
+            id="allof-single-ref",
+        ),
+        pytest.param(
+            {
+                "$defs": {
+                    "Never": False,
+                    "Member": {
+                        "allOf": [
+                            {"$ref": "#/$defs/Never"},
+                            {"type": "object", "properties": {"name": {"type": "string"}}},
+                        ]
+                    },
+                },
+                **_object_with_ref("Member"),
+            },
+            "#/$defs/Member",
+            "allOf",
+            id="allof-member-ref",
+        ),
+        pytest.param(
+            {
+                "$defs": {
+                    "Base": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "Never": False,
+                    "Merged": {"allOf": [{"$ref": "#/$defs/Base"}, {"$ref": "#/$defs/Never"}]},
+                },
+                **_object_with_ref("Merged"),
+            },
+            "#/$defs/Merged",
+            "allOf",
+            id="allof-merged-ref",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"value": {"anyOf": [False, False]}}},
+            "#/properties/value",
+            "anyOf",
+            id="anyof-all-false",
+        ),
+    ],
+)
+def test_unsatisfiable_schema_error_names_location(
+    schema: dict[str, YamlValue],
+    expected_location: str,
+    keyword: str,
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An error about branches that leave no value names the schema that holds them."""
+    (input_path := output_file.parent / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=(
+            f"Error at schema path 'schema.json{expected_location}': "
+            f"{keyword} contains a boolean false schema that makes the schema unsatisfiable"
+        ),
+        output_should_not_exist=True,
+    )
+
+
+def test_schema_validation_error_details_name_the_model(output_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Pydantic's error details name the schema model inside a union, as in 0.86.0, beside the schema location."""
+    (input_path := output_file.parent / "schema.json").write_text(
+        json.dumps({"type": "object", "properties": {"x": {"type": "integer", "minimum": "low"}}}), encoding="utf-8"
+    )
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains="\nproperties.x.JsonSchemaObject.minimum.",
+        output_should_not_exist=True,
+    )
+
+
+NESTED_STRICT_FIXTURES = (
+    pytest.param("schema_location_strict_nested_draft2020.json", "jsonschema", [], id="nested-draft2020"),
+    pytest.param("schema_location_strict_nested_openapi31.yaml", "openapi", [], id="nested-openapi31"),
+    pytest.param(
+        "schema_location_strict_nested_openapi31.yaml",
+        "openapi",
+        ["--openapi-scopes", "schemas", "paths"],
+        id="nested-openapi31-paths",
+    ),
+    pytest.param("schema_location_strict_nested_asyncapi3.yaml", "asyncapi", [], id="nested-asyncapi3"),
+    pytest.param("schema_location_strict_nested_asyncapi2.yaml", "asyncapi", [], id="nested-asyncapi2"),
+    *(
+        pytest.param(
+            "schema_location_strict_nested_boolean.json",
+            "jsonschema",
+            ["--schema-version", version],
+            id=f"nested-boolean-{version}",
+        )
+        for version in ("draft-04", "draft-07", "2020-12")
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "input_file_type", "extra_args"),
+    [
+        pytest.param("schema_location_strict_draft4.json", "jsonschema", [], id="draft4"),
+        pytest.param("schema_location_strict_draft2020.json", "jsonschema", [], id="draft2020"),
+        pytest.param("schema_location_strict_openapi.yaml", "openapi", [], id="openapi"),
+        pytest.param("schema_location_strict_openapi.yaml", "openapi", ["--openapi-scopes", "api"], id="openapi-api"),
+        pytest.param("schema_location_strict_asyncapi.yaml", "asyncapi", [], id="asyncapi"),
+        *NESTED_STRICT_FIXTURES,
+    ],
+)
+def test_schema_version_warnings_name_location(
+    fixture_name: str,
+    input_file_type: InputFileTypeLiteral,
+    extra_args: list[str],
+    output_file: Path,
+) -> None:
+    """Strict-mode warnings name the document and the JSON Pointer of the schema that uses the feature.
+
+    A subschema inside a parsed schema is checked too, once where two ``$ref`` reach it, and an AsyncAPI 2 document
+    reads the exclusive bounds as OpenAPI 3.0 does (#4980). A boolean subschema warns where its version has no boolean
+    schemas, except where Draft 4 accepts a boolean (``additionalProperties``, ``additionalItems``).
+    """
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        run_main_and_assert(
+            input_path=MALFORMED_DATA_PATH / fixture_name,
+            output_path=output_file,
+            input_file_type=input_file_type,
+            extra_args=[
+                "--schema-version-mode",
+                "strict",
+                "--disable-timestamp",
+                "--formatters",
+                "builtin",
+                *extra_args,
+            ],
+        )
+    messages = [str(record.message) for record in recorded if "Schema path:" in str(record.message)]
+    assert_output("".join(f"{message}\n" for message in messages), name="warnings")
+
+
+@pytest.mark.parametrize(("fixture_name", "input_file_type", "extra_args"), NESTED_STRICT_FIXTURES)
+def test_schema_version_lenient_mode_names_no_nested_location(
+    fixture_name: str,
+    input_file_type: InputFileTypeLiteral,
+    extra_args: list[str],
+    output_file: Path,
+) -> None:
+    """Lenient mode warns about no version-specific feature of a subschema (#4980)."""
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        run_main_and_assert(
+            input_path=MALFORMED_DATA_PATH / fixture_name,
+            output_path=output_file,
+            input_file_type=input_file_type,
+            extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+        )
+    assert_warnings_do_not_contain(recorded, "Schema path:")
 
 
 @pytest.mark.parametrize(
@@ -985,6 +2179,36 @@ def test_missing_input_error_messages(
     )
 
 
+@pytest.mark.parametrize(
+    ("input_file_type", "expected_stderr_contains"),
+    MISSING_INPUT_CASES,
+    ids=[input_file_type or "auto" for input_file_type, _ in MISSING_INPUT_CASES],
+)
+def test_missing_input_error_messages_over_an_existing_output(
+    input_file_type: InputFileTypeLiteral | None,
+    expected_stderr_contains: str,
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A missing input is reported as missing when the output exists too (#5803)."""
+    output_file.write_text("kept = 1\n", encoding="utf-8")
+    run_main_and_assert(
+        input_path=MALFORMED_DATA_PATH / "missing.json",
+        output_path=output_file,
+        input_file_type=input_file_type,
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=expected_stderr_contains,
+    )
+
+
+def test_generate_missing_input_over_an_existing_output(output_file: Path) -> None:
+    """`generate()` reports a missing input as missing when the output exists too (#5803)."""
+    output_file.write_text("kept = 1\n", encoding="utf-8")
+    with pytest.raises(Error, match=r"^File not found: "):
+        generate(MALFORMED_DATA_PATH / "missing.json", input_file_type=InputFileType.JsonSchema, output=output_file)
+
+
 def test_dangling_local_ref_warns_and_preserves_generated_output(
     output_file: Path,
     capsys: pytest.CaptureFixture[str],
@@ -996,8 +2220,6 @@ def test_dangling_local_ref_warns_and_preserves_generated_output(
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=EXPECTED_MALFORMED_PATH / "dangling_local_ref.py",
             capsys=capsys,
             assert_no_stderr=True,
             importable_module_name="generated_dangling_local_ref",
@@ -1008,8 +2230,184 @@ def test_dangling_local_ref_warns_and_preserves_generated_output(
         "".join(
             f"{filename}\n" for filename in dict.fromkeys(Path(warning.filename).name for warning in dangling_warnings)
         ),
-        EXPECTED_MALFORMED_PATH / "dangling_ref_warning_location.txt",
     )
+
+
+def test_dangling_local_ref_warning_is_filtered_as_the_package(tmp_path: Path) -> None:
+    """`PYTHONWARNINGS=error:::datamodel_code_generator` makes the dangling `$ref` warning an error, as before."""
+    package = Path(inspect.getfile(generate)).parent
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "datamodel_code_generator",
+            "--input",
+            str(MALFORMED_DATA_PATH / "dangling_local_ref.json"),
+            "--input-file-type",
+            "jsonschema",
+            "--formatters",
+            "builtin",
+        ],
+        capture_output=True,
+        check=False,
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(package.parent), "PYTHONWARNINGS": "error:::datamodel_code_generator"},
+        text=True,
+        timeout=120,
+    )
+    assert_output(
+        f"exit status: {result.returncode}\n"
+        + "".join(
+            line[:60] + "\n" for line in result.stderr.splitlines() if line.startswith("datamodel_code_generator.")
+        )
+    )
+
+
+def test_dangling_component_ref_warning_names_the_parse_caller(output_file: Path) -> None:
+    """The diagnostics warnings of an OpenAPI document name ``OpenAPIParser.parse()``, which calls the base one."""
+    with pytest.warns(DanglingRefWarning) as warning_records:
+        run_main_with_args([
+            "--input",
+            str(MALFORMED_DATA_PATH / "dangling_component_ref.yaml"),
+            "--input-file-type",
+            "openapi",
+            "--output",
+            str(output_file),
+        ])
+    assert_output(
+        "".join(
+            f"{filename}\n"
+            for filename in dict.fromkeys(
+                Path(warning.filename).name for warning in warning_records if warning.category is DanglingRefWarning
+            )
+        )
+    )
+
+
+@pytest.fixture
+def debug_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
+    """Turn on the tracing of ``--debug`` and leave the process as it was found when the test ends.
+
+    The tracing state, and the namespaces of the package, of its tracing module and of the parser's modules, whose
+    functions the decoration of ``snooper_to_methods`` wraps, come back afterwards, so no wrapper changes a frame a
+    later test's warnings name.
+    """
+    pysnooper = pytest.importorskip("pysnooper")
+    monkeypatch.setattr(pysnooper.tracer, "DISABLED", pysnooper.tracer.DISABLED)
+    namespaces = [
+        (vars(module), dict(vars(module)))
+        for module_name, module in [*sys.modules.items()]
+        if module_name in {"datamodel_code_generator", "datamodel_code_generator._debug"}
+        or module_name.startswith("datamodel_code_generator.parser._")
+    ]
+    enable_debug_message()
+    yield pysnooper
+    for namespace, found in namespaces:
+        namespace.update(found)
+
+
+@pytest.mark.usefixtures("debug_tracing")
+def test_dangling_ref_warning_names_the_caller_of_a_traced_parse() -> None:
+    """Under the tracing wrappers that ``--debug`` installs, the diagnostics warnings name the caller of ``parse()``."""
+
+    @snooper_to_methods()
+    class TracedParser(JsonSchemaParser):
+        """A parser whose methods, ``parse()`` included, run inside the tracing wrappers."""
+
+    parser = TracedParser(MALFORMED_DATA_PATH / "dangling_local_ref.json", formatters=[Formatter.BUILTIN])
+    with pytest.warns(DanglingRefWarning) as warning_records:
+        parser.parse()
+    assert_output(
+        "".join(
+            f"{filename}\n"
+            for filename in dict.fromkeys(
+                Path(warning.filename).name for warning in warning_records if warning.category is DanglingRefWarning
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "input_file_type", "options"),
+    [
+        (DATA_PATH / "jsonschema" / "msgspec_wide_int_enums.json", InputFileType.JsonSchema, {}),
+        (
+            DATA_PATH / "openapi" / "discriminator_msgspec_tagged_unions_inherited.yaml",
+            InputFileType.OpenAPI,
+            {"use_msgspec_tagged_unions": True, "snake_case_field": True},
+        ),
+    ],
+    ids=["finish-pass", "module-pass"],
+)
+def test_pass_warnings_name_the_package_once_traced(
+    monkeypatch: pytest.MonkeyPatch,
+    debug_tracing: ModuleType,
+    source: Path,
+    input_file_type: InputFileType,
+    options: dict[str, object],
+) -> None:
+    """Once the tracing that ``--debug`` installs has wrapped the pass functions, their warnings still name the caller.
+
+    The frame they name is the package's frame that called the pass, and a filter on module ``parser.base`` matches
+    them, as without the wrappers.
+    """
+
+    @snooper_to_methods()
+    class TracedParser(JsonSchemaParser):
+        """A parser whose decoration wraps the functions of the pass modules, which stay wrapped."""
+
+    monkeypatch.setattr(debug_tracing.tracer, "DISABLED", True)
+
+    def warned(*filters: str) -> list[warnings.WarningMessage]:
+        with warnings.catch_warnings(record=True) as records:
+            warnings.simplefilter("always")
+            for module in filters:
+                warnings.filterwarnings("ignore", module=module)
+            generate(
+                source,
+                input_file_type=input_file_type,
+                output_model_type=DataModelType.MsgspecStruct,
+                formatters=[Formatter.BUILTIN],
+                **options,
+            )
+        return [record for record in records if record.category is UserWarning]
+
+    kept = warned(r"datamodel_code_generator\.parser\.base$")
+    assert_output(
+        "".join(f"{Path(record.filename).name}: {str(record.message)[:60]}\n" for record in warned())
+        + f"kept by a parser.base module filter: {len(kept)}\n"
+    )
+
+
+def test_debug_generates_an_allof_with_a_oneof_member(
+    monkeypatch: pytest.MonkeyPatch, debug_tracing: ModuleType
+) -> None:
+    """Keep the static methods of a traced parser static, so ``--debug`` writes the models a run without it writes.
+
+    Up to 0.104.0 the decoration made ``JsonSchemaParser._union_chain`` an instance method, and this schema failed with
+    a ``TypeError``.
+    """
+    schema = json.dumps({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Pet",
+        "allOf": [
+            {"type": "object", "properties": {"name": {"type": "string"}}},
+            {
+                "oneOf": [
+                    {"type": "object", "properties": {"cat": {"type": "boolean"}}},
+                    {"type": "object", "properties": {"dog": {"type": "boolean"}}},
+                ]
+            },
+        ],
+    })
+
+    @snooper_to_methods()
+    class TracedParser(JsonSchemaParser):
+        """A parser whose methods run inside the tracing wrappers."""
+
+    monkeypatch.setattr(debug_tracing.tracer, "DISABLED", True)
+    for parser_class in (JsonSchemaParser, TracedParser):
+        assert_output(parser_class(schema, formatters=[Formatter.BUILTIN]).parse(), name="model", suffix=".py")
 
 
 def test_auto_detected_dangling_ref_keeps_source_context_and_generated_output(
@@ -1023,8 +2421,6 @@ def test_auto_detected_dangling_ref_keeps_source_context_and_generated_output(
             output_path=output_file,
             input_file_type=None,
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=EXPECTED_MALFORMED_PATH / "auto_dangling_local_ref.py",
             capsys=capsys,
         )
 
@@ -1057,8 +2453,6 @@ def test_out_of_range_array_ref_warns_and_generates_importable_fallback(
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=EXPECTED_MALFORMED_PATH / "out_of_range_array_ref.py",
             capsys=capsys,
             assert_no_stderr=True,
             importable_module_name="generated_out_of_range_array_ref",
@@ -1152,8 +2546,6 @@ def test_openapi_dangling_component_ref_warns(
             output_path=output_file,
             input_file_type="openapi",
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=EXPECTED_MALFORMED_PATH / "dangling_component_ref.py",
             capsys=capsys,
             assert_no_stderr=True,
         )
@@ -1168,7 +2560,7 @@ fallback `Any` model. Enable this option in validation-sensitive workflows to st
 generation instead. Existing empty schemas remain valid references.""",
     input_schema="malformed/empty_local_ref.json",
     cli_args=["--strict-refs"],
-    golden_output="main/malformed/empty_local_ref.py",
+    golden_output="main/error_messages/empty_local_ref_is_valid_in_strict_mode.py",
 )
 def test_empty_local_ref_is_valid_in_strict_mode(
     output_file: Path,
@@ -1185,8 +2577,6 @@ def test_empty_local_ref_is_valid_in_strict_mode(
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--strict-refs", "--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file=EXPECTED_MALFORMED_PATH / "empty_local_ref.py",
         capsys=capsys,
         assert_no_stderr=True,
         importable_module_name="generated_empty_local_ref",
@@ -1204,25 +2594,23 @@ def test_cross_file_empty_ref_is_valid_in_strict_mode(
         output_path=output_dir,
         input_file_type="jsonschema",
         extra_args=["--strict-refs", "--disable-timestamp"],
-        expected_directory=EXPECTED_MALFORMED_PATH / "cross_file_empty_ref",
         capsys=capsys,
         assert_no_stderr=True,
     )
 
 
 @pytest.mark.parametrize(
-    ("raw", "ref", "expected_file", "expected_warning"),
+    ("raw", "ref", "expected_warning"),
     [
-        ({"$defs": {"Empty": {}}}, "#/$defs/Empty", "parsed_empty_pointer.py", None),
-        ({"$defs": {}}, "#/$defs/Missing", "parsed_missing_pointer.py", r"Unresolved local \$ref"),
-        ({"items": [{}]}, "#/items/0", "parsed_array_pointer.py", None),
+        ({"$defs": {"Empty": {}}}, "#/$defs/Empty", None),
+        ({"$defs": {}}, "#/$defs/Missing", r"Unresolved local \$ref"),
+        ({"items": [{}]}, "#/items/0", None),
     ],
     ids=("empty", "missing", "array"),
 )
 def test_parse_deferred_json_pointer(
     raw: dict[str, YamlValue],
     ref: str,
-    expected_file: str,
     expected_warning: str | None,
 ) -> None:
     """Resolve deferred JSON pointers without conflating missing and empty schemas."""
@@ -1233,7 +2621,7 @@ def test_parse_deferred_json_pointer(
     else:
         with pytest.warns(DanglingRefWarning, match=expected_warning):
             parser._report_parse_diagnostics()
-    assert_output(f"{dump_templates(list(parser.results))}\n", EXPECTED_MALFORMED_PATH / expected_file)
+    assert_output(f"{dump_templates(list(parser.results))}\n", suffix=".py")
 
 
 def test_parse_file_object_path_without_resolved_ref() -> None:
@@ -1242,7 +2630,7 @@ def test_parse_file_object_path_without_resolved_ref() -> None:
     parser._parse_file({"$defs": {"Empty": {}}}, "Empty", [], ["$defs", "Empty"])
     assert_output(
         f"{dump_templates(list(parser.results))}\n",
-        EXPECTED_MALFORMED_PATH / "parsed_empty_pointer.py",
+        suffix=".py",
     )
 
 
@@ -1274,8 +2662,6 @@ def test_external_dangling_pointer_warns_and_preserves_output(
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=EXPECTED_MALFORMED_PATH / "external_dangling_ref.py",
             capsys=capsys,
             assert_no_stderr=True,
         )
@@ -1291,8 +2677,6 @@ def test_boolean_openapi_schema_remains_valid(
         output_path=output_file,
         input_file_type="openapi",
         extra_args=["--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file=EXPECTED_MALFORMED_PATH / "boolean_schema_openapi.py",
         capsys=capsys,
         assert_no_stderr=True,
     )
@@ -1436,7 +2820,7 @@ def test_external_ref_parse_error_has_format_and_source_context() -> None:
     """External JSON/YAML decoding failures are translated at the reference-load boundary."""
     with pytest.raises(
         InvalidFileFormatError,
-        match=r"Invalid file format for jsonschema at .+truncated_external\.json",
+        match=r"Invalid file format for jsonschema at .+truncated_jsonschema\.json",
     ):
         generate(
             MALFORMED_DATA_PATH / "malformed_external_ref.json",
@@ -1840,3 +3224,213 @@ def test_parser_internal_missing_file_keeps_traceback(
         expected_stderr_contains=TRACEBACK_HEADER,
         output_should_not_exist=True,
     )
+
+
+@pytest.mark.allow_direct_assert("checks the latin-1 module starts with the encodable header")
+def test_cli_latin1_custom_header_writes_module(output_file: Path) -> None:
+    """An encodable custom header still exits 0 and writes the module for --encoding latin-1."""
+    header = "# Cafe"
+    run_main_and_assert(
+        input_path=DATA_PATH / "jsonschema" / "person.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", "latin-1", "--custom-file-header", header],
+    )
+    written = output_file.read_text(encoding="latin-1")
+    assert written.startswith(f"{header}\n")
+    assert "class Person" in written
+
+
+@pytest.mark.allow_direct_assert("compares output bytes an encode failure must leave unchanged")
+def test_cli_unencodable_custom_header_is_one_error_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Latin-1 cannot encode the issue header, so the CLI exits 2 and does not touch the destination."""
+    schema = tmp_path / "schema.json"
+    schema.write_text(ISSUE_SCHEMA, encoding="utf-8")
+    with pytest.raises(UnicodeEncodeError) as encode_failure:
+        UNENCODABLE_HEADER.encode("latin-1")
+    expected_stderr = f"Unable to encode output using encoding 'latin-1': {encode_failure.value}\n"
+    missing = tmp_path / "missing" / "out.py"
+    run_main_and_assert(
+        input_path=schema,
+        output_path=missing,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", "latin-1", "--custom-file-header", UNENCODABLE_HEADER, "--formatters", "builtin"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=expected_stderr,
+        file_should_not_exist=missing.parent,
+    )
+
+    existing = tmp_path / "out.py"
+    original = b"# precious\n"
+    existing.write_bytes(original)
+    run_main_and_assert(
+        input_path=schema,
+        output_path=existing,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", "latin-1", "--custom-file-header", UNENCODABLE_HEADER],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=expected_stderr,
+    )
+    run_main_and_assert(
+        input_path=schema,
+        output_path=existing,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", "latin-1", "--custom-file-header", UNENCODABLE_HEADER, "--check"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=expected_stderr,
+    )
+    assert existing.read_bytes() == original
+
+
+@pytest.mark.allow_direct_assert("compares module bytes an encode failure in a later module must leave unchanged")
+def test_cli_unencodable_later_module_leaves_every_module(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An encode failure in one module of modular output writes none of the modules."""
+    output = tmp_path / "model"
+    output.mkdir()
+    original = b"# precious\n"
+    modules = [output / "__init__.py", output / "a.py", output / "b.py"]
+    for module in modules:
+        module.write_bytes(original)
+    run_main_and_assert(
+        input_path=DATA_PATH / "openapi" / "modular_unencodable_last_module.yaml",
+        output_path=output,
+        input_file_type="openapi",
+        extra_args=["--encoding", "latin-1"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=(
+            "Unable to encode output using encoding 'latin-1': 'latin-1' codec can't encode character '\\u6f22'"
+        ),
+    )
+    assert [module.read_bytes() for module in modules] == [original] * len(modules)
+
+
+@ENCODING_ERRORS
+@pytest.mark.allow_direct_assert("compares output bytes an unknown encoding must leave unchanged")
+def test_cli_unknown_encoding_is_one_error_line(
+    encoding: str,
+    message: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unknown encoding or a codec that is not a text encoding exits 2 on one line and writes nothing."""
+    schema = tmp_path / "schema.json"
+    schema.write_text(ISSUE_SCHEMA, encoding="utf-8")
+    expected_stderr = f"{message}\n"
+    missing = tmp_path / "missing" / "out.py"
+    run_main_and_assert(
+        input_path=schema,
+        output_path=missing,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", encoding, "--formatters", "builtin"],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=expected_stderr,
+        file_should_not_exist=missing.parent,
+    )
+
+    existing = tmp_path / "out.py"
+    original = b"# precious\n"
+    existing.write_bytes(original)
+    run_main_and_assert(
+        input_path=schema,
+        output_path=existing,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", encoding],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=expected_stderr,
+    )
+    assert existing.read_bytes() == original
+
+
+@pytest.mark.allow_direct_assert("compares output bytes an encode failure must leave unchanged")
+def test_generate_unencodable_custom_header_leaves_existing_output(tmp_path: Path) -> None:
+    """The public API raises the encode error and leaves an existing output file unchanged."""
+    schema = tmp_path / "schema.json"
+    schema.write_text(ISSUE_SCHEMA, encoding="utf-8")
+    output = tmp_path / "out.py"
+    original = b"# precious\n"
+    output.write_bytes(original)
+    with pytest.raises(UnicodeEncodeError) as encode_failure:
+        UNENCODABLE_HEADER.encode("latin-1")
+    message = f"Unable to encode output using encoding 'latin-1': {encode_failure.value}"
+
+    with pytest.raises(Error, match=rf"^{re.escape(message)}$"):
+        generate(
+            schema,
+            input_file_type=InputFileType.JsonSchema,
+            encoding="latin-1",
+            custom_file_header=UNENCODABLE_HEADER,
+            output=output,
+        )
+
+    assert output.read_bytes() == original
+
+
+@ENCODING_ERRORS
+@pytest.mark.allow_direct_assert("checks an unknown encoding creates neither the output nor its parent")
+def test_generate_unknown_encoding_does_not_create_output(encoding: str, message: str, tmp_path: Path) -> None:
+    """The public API rejects an unknown encoding or a binary codec before creating the output path."""
+    schema = tmp_path / "schema.json"
+    schema.write_text(ISSUE_SCHEMA, encoding="utf-8")
+    output = tmp_path / "missing" / "out.py"
+
+    with pytest.raises(Error, match=rf"^{re.escape(message)}$"):
+        generate(
+            schema,
+            input_file_type=InputFileType.JsonSchema,
+            encoding=encoding,
+            output=output,
+        )
+
+    assert not output.exists()
+    assert not output.parent.exists()
+
+
+@pytest.mark.allow_direct_assert("compares model and metadata bytes an unencodable metadata file must leave unchanged")
+def test_cli_unencodable_model_metadata_leaves_outputs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Latin-1 cannot encode a model title in the metadata, so the CLI exits 2 and changes neither file."""
+    output, metadata = tmp_path / "out.py", tmp_path / "meta.json"
+    original = b"# precious\n"
+    output.write_bytes(original)
+    metadata.write_bytes(original)
+    run_main_and_assert(
+        input_path=DATA_PATH / "jsonschema" / "unencodable_title.json",
+        output_path=output,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", "latin-1", "--emit-model-metadata", str(metadata)],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=f"{UNENCODABLE_METADATA_ERROR}\n",
+    )
+    assert [output.read_bytes(), metadata.read_bytes()] == [original, original]
+
+
+@pytest.mark.allow_direct_assert("checks an unencodable metadata file creates neither output")
+def test_generate_unencodable_model_metadata_writes_nothing(tmp_path: Path) -> None:
+    """The public API raises the metadata encode error before writing the models or the metadata."""
+    output, metadata = tmp_path / "models" / "out.py", tmp_path / "meta" / "meta.json"
+
+    with pytest.raises(Error, match=rf"^{re.escape(UNENCODABLE_METADATA_ERROR)}$"):
+        generate(
+            DATA_PATH / "jsonschema" / "unencodable_title.json",
+            input_file_type=InputFileType.JsonSchema,
+            encoding="latin-1",
+            emit_model_metadata=metadata,
+            output=output,
+        )
+
+    assert [output.parent.exists(), metadata.parent.exists()] == [False, False]

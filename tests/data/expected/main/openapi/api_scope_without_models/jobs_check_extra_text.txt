@@ -1,1 +1,0 @@
-EXTRA: <ROOT>/models.py (no longer generated)

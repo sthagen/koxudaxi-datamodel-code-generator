@@ -1,0 +1,147 @@
+{
+  "$defs": {
+    "Flagged": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "readOnly": true
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "Sized": {
+      "type": "object",
+      "x-python-type": "int",
+      "properties": {
+        "id": {
+          "type": "string",
+          "readOnly": true
+        }
+      }
+    },
+    "Extended": {
+      "type": "object",
+      "properties": {
+        "a": {
+          "type": "string"
+        },
+        "flagged": {
+          "type": "object",
+          "x-python-type": "int",
+          "properties": {
+            "id": {
+              "type": "string",
+              "readOnly": true
+            }
+          }
+        }
+      }
+    },
+    "Other": {
+      "type": "object",
+      "properties": {
+        "b": {
+          "type": "string"
+        },
+        "flagged": {
+          "type": "object",
+          "x-python-type": "int",
+          "properties": {
+            "id": {
+              "type": "string",
+              "readOnly": true
+            }
+          }
+        }
+      }
+    },
+    "Positions": {
+      "type": "object",
+      "properties": {
+        "list": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "x-python-type": "int",
+            "properties": {"id": {"type": "string", "readOnly": true}}
+          }
+        },
+        "pair": {
+          "type": "array",
+          "items": [
+            {
+              "type": "object",
+              "x-python-type": "int",
+              "properties": {"id": {"type": "string", "readOnly": true}}
+            },
+            {"type": "string"}
+          ],
+          "additionalItems": {
+            "type": "object",
+            "x-python-type": "int",
+            "properties": {"id": {"type": "string", "readOnly": true}}
+          }
+        },
+        "union": {
+          "anyOf": [
+            {
+              "type": "object",
+              "x-python-type": "int",
+              "properties": {"id": {"type": "string", "readOnly": true}}
+            },
+            {"type": "string"}
+          ]
+        },
+        "choice": {
+          "oneOf": [
+            {
+              "type": "object",
+              "x-python-type": "int",
+              "properties": {"id": {"type": "string", "readOnly": true}}
+            },
+            {"type": "null"}
+          ]
+        },
+        "ref": {"$ref": "#/$defs/Sized", "minProperties": 1}
+      }
+    },
+    "Extras": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "x-python-type": "int",
+        "properties": {"id": {"type": "string", "readOnly": true}}
+      }
+    },
+    "Sizes": {
+      "type": "object",
+      "properties": {
+        "sizes": {"type": "array", "items": {"$ref": "#/$defs/Sized", "minProperties": 1}}
+      }
+    }
+  },
+  "type": "object",
+  "properties": {
+    "extended": {
+      "$ref": "#/$defs/Extended"
+    },
+    "other": {
+      "$ref": "#/$defs/Other"
+    },
+    "flagged": {
+      "$ref": "#/$defs/Flagged"
+    },
+    "positions": {
+      "$ref": "#/$defs/Positions"
+    },
+    "extras": {
+      "$ref": "#/$defs/Extras"
+    },
+    "sizes": {
+      "$ref": "#/$defs/Sizes"
+    }
+  }
+}

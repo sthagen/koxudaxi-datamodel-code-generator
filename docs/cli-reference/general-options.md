@@ -23,11 +23,15 @@
 | [`--locked`](#locked) | Require an existing remote lock and validate each fetched re... |
 | [`--lockfile`](#lockfile) | Select the remote reference integrity lock file (experimenta... |
 | [`--module-split-mode`](#module-split-mode) | Split generated models into separate files, one per model cl... |
+| [`--read-implied-options-from-merged-values`](#read-implied-options-from-merged-values) | Read the options that another option turns on from the argum... |
+| [`--recommend-options`](#recommend-options) | Recommend options for the input schema on top of the latest ... |
 | [`--shared-module-name`](#shared-module-name) | Customize the name of the shared module for deduplicated mod... |
 | [`--strict-refs`](#strict-refs) | Treat unresolved local `$ref` JSON pointers as errors. |
+| [`--untrusted-input`](#untrusted-input) | Treat the input as a schema from an untrusted source. |
 | [`--update-lock`](#update-lock) | Create or atomically update the selected remote lock after g... |
 | [`--watch`](#watch) | Watch input file(s) for changes and regenerate output automa... |
 | [`--watch-delay`](#watch-delay) | Set debounce delay in seconds for watch mode. |
+| [`--write-pyproject-config`](#write-pyproject-config) | Write the recommended or generated table into pyproject.toml... |
 
 ---
 
@@ -67,7 +71,7 @@ uses the complete module path. Requires `--all-exports-scope=recursive`.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --all-exports-scope recursive --all-exports-collision-strategy minimal-prefix # (1)!
+    datamodel-codegen --input modular.yaml --all-exports-scope recursive --all-exports-collision-strategy minimal-prefix # (1)!
     ```
 
     1. :material-arrow-left: `--all-exports-collision-strategy` - the option documented here
@@ -640,7 +644,7 @@ Use 'recursive' to include all descendant exports with collision handling.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --all-exports-scope children # (1)!
+    datamodel-codegen --input modular.yaml --all-exports-scope children # (1)!
     ```
 
     1. :material-arrow-left: `--all-exports-scope` - the option documented here
@@ -1277,7 +1281,7 @@ Automatically enabled when using `--url` input.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --allow-remote-refs # (1)!
+    datamodel-codegen --input root_id.json --allow-remote-refs # (1)!
     ```
 
     1. :material-arrow-left: `--allow-remote-refs` - the option documented here
@@ -1369,7 +1373,7 @@ and generated code stay in sync. Works with both single files and directory outp
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --disable-timestamp --check # (1)!
+    datamodel-codegen --input person.json --disable-timestamp --check # (1)!
     ```
 
     1. :material-arrow-left: `--check` - the option documented here
@@ -1515,7 +1519,7 @@ or potential issues). Useful for clean output in CI/CD pipelines.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --disable-warnings # (1)!
+    datamodel-codegen --input all_of_with_object.json --disable-warnings # (1)!
     ```
 
     1. :material-arrow-left: `--disable-warnings` - the option documented here
@@ -1638,7 +1642,7 @@ instead of coalescing it.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --fail-on-multi-module-stdout --disable-timestamp # (1)!
+    datamodel-codegen --input person.json --fail-on-multi-module-stdout --disable-timestamp # (1)!
     ```
 
     1. :material-arrow-left: `--fail-on-multi-module-stdout` - the option documented here
@@ -2103,7 +2107,7 @@ testing without project configuration.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --ignore-pyproject # (1)!
+    datamodel-codegen --input ignore_pyproject_example.json --ignore-pyproject # (1)!
     ```
 
     1. :material-arrow-left: `--ignore-pyproject` - the option documented here
@@ -2250,8 +2254,8 @@ Select the remote reference integrity lock file (experimental).
 An existing selected lock is verified automatically; a missing selected lock is ignored unless `--locked` requires it.
 Without `--lockfile`, the CLI uses `datamodel-codegen.lock` beside the discovered `pyproject.toml`, or in the invocation
 working directory when no project is found. Explicit relative `--lockfile` paths resolve from the invocation working
-directory, not the project root or output directory. The public API uses the caller's working directory for both its
-default lock and relative `lockfile` paths.
+directory, not the project root or output directory. The public API reads relative `lockfile` paths from the caller's
+working directory and keeps its default lock there, or beside the `pyproject.toml` that `load_pyproject_config()` read.
 
 Remote reference lock support is experimental: its lock document schema and request-identity compatibility may evolve. It remains fail-closed on integrity mismatches, and it never persists credentials.
 
@@ -2331,7 +2335,7 @@ create an __init__.py that re-exports all models for convenient imports.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --module-split-mode single --all-exports-scope recursive --use-exact-imports # (1)!
+    datamodel-codegen --input input.json --module-split-mode single --all-exports-scope recursive --use-exact-imports # (1)!
     ```
 
     1. :material-arrow-left: `--module-split-mode` - the option documented here
@@ -2430,6 +2434,440 @@ create an __init__.py that re-exports all models for convenient imports.
 
 ---
 
+## `--read-implied-options-from-merged-values` {#read-implied-options-from-merged-values}
+
+Read the options that another option turns on from the arguments and pyproject.toml together.
+
+`--use-annotated` turns `--field-constraints` on. The command line reads the values of `pyproject.toml` before it
+applies the arguments, so with `use-annotated = true` and `field-constraints = false` in `pyproject.toml` the argument
+`--no-use-annotated` turns `--use-annotated` off and `--field-constraints` stays on, which `use-annotated = true`
+turned on: the field constraint is written and the run warns, as in 0.96.0, while `use-annotated = false` in
+`pyproject.toml` writes `conint`. With `--read-implied-options-from-merged-values` the argument writes what the key
+writes.
+
+**Related:** [`--field-constraints`](field-customization.md#field-constraints), [`--use-annotated`](typing-customization.md#use-annotated)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --no-use-annotated --read-implied-options-from-merged-values # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-implied-options-from-merged-values` - the option documented here
+
+??? example "Examples"
+
+    **Configuration (pyproject.toml):**
+
+    ```toml
+    [tool.datamodel-codegen]
+    use-annotated = true
+    field-constraints = false
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  integer_maximum.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, conint
+
+
+        class Model(BaseModel):
+            a: conint(le=10) | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  integer_maximum.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field
+
+
+        class Model(BaseModel):
+            a: int | None = Field(None, le=10)
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--recommend-options` {#recommend-options}
+
+Recommend options for the input schema on top of the latest dated preset (experimental).
+
+`--recommend-options` reads the input schema, measures how it is written (shared property names, inline
+enums and objects, repeated shapes, titles, tagged unions, dotted keys, constraint keywords and formats), and
+applies the recommender's rule data. For a schema of up to 3000 estimated models, it then generates the
+candidate configurations in memory (the preset, the recommendation, and the recommendation without or with
+each option), compares their class names and the fields generated without their constraints, and recommends
+the best candidate, with class names before and after each option. It prints the latest dated preset to
+start from, the options to add with the reason for each, optional validation and policy options that stay out
+of the command, options it advises against, the compared candidates, and the resulting command and
+pyproject.toml block. Nothing is written. Options set on the command line or in pyproject.toml are kept and
+reported when the rules suggest another value. Add `--output-format json` for a structured payload, or
+`--generate-prompt` to include the recommendation in an LLM prompt instead.
+
+**Related:** [`--enum-field-as-literal`](typing-customization.md#enum-field-as-literal), `--generate-prompt`, [`--naming-strategy`](model-customization.md#naming-strategy), `--output-format`, [`--preset`](base-options.md#preset)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input api.yaml --input-file-type openapi --recommend-options # (1)!
+    ```
+
+    1. :material-arrow-left: `--recommend-options` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.1.0
+    info:
+      title: Store API
+      version: 1.0.0
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          responses:
+            '200':
+              description: Pets
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Pet'
+      /orders:
+        post:
+          operationId: createOrder
+          requestBody:
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Order'
+          responses:
+            '201':
+              description: Created
+    components:
+      schemas:
+        Pet:
+          type: object
+          properties:
+            name:
+              type: string
+            status:
+              type: string
+              enum: [available, pending, sold]
+            size:
+              type: string
+              enum: [small, medium, large]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+        Order:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [placed, approved, delivered]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            total:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            payment:
+              $ref: '#/components/schemas/Payment'
+        Store:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [open, closed]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            revenue:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+        Payment:
+          oneOf:
+            - type: object
+              properties:
+                type:
+                  const: card
+                number:
+                  type: string
+            - type: object
+              properties:
+                type:
+                  const: bank
+                iban:
+                  type: string
+        billing.Invoice:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [draft, sent, paid]
+            payer:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            total:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            tax:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            shipment:
+              $ref: '#/components/schemas/shipping.Shipment'
+        shipping.Shipment:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [packed, shipped, delivered]
+            recipient:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            cost:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            invoice:
+              $ref: '#/components/schemas/billing.Invoice'
+    ```
+
+    **Output:**
+
+    <!-- fmt: off -->
+
+    ```
+    Option recommendations (experimental; full mode; rules 2026-12-02)
+
+    Schema  OpenAPI 3.1.0 (OpenAPI scopes: schemas)
+      components                       6, 2 operations
+      inline objects / enums           12 / 6, nesting depth 1
+      shared property names            4 (status x3, owner x3, state x2, total x2)
+      inline names = component names   0
+      repeated inline objects / enums  10 of 2 shapes / 0 of 0 value sets
+      titled components                0: 0 shared titles (none), 0 equal another key, 0 equal their own key
+      inline titles                    5 objects, most repeated 5 (User x5)
+      unions                           1 oneOf/anyOf, 0 with a discriminator, 2 inline variants
+      union branch tags                2 tagged, 0 single required key, 0 tagged only through allOf $ref, 0 copy their parent
+      component keys                   PascalCase (4 of 6); 2 dotted in 2 namespaces
+      constraint keywords              uniqueItems 0, patternProperties 0 (0 beyond a typed map), multipleOf 0, OpenAPI 3.0 nullable 0, boolean exclusive bounds 0
+      formats                          0 (none), decimal 0; int32/int64 0, ranges not enforced
+      integer/number/boolean schemas   5
+
+    Start from  --preset standard-py310-20261206
+
+    Add (5 options)
+      --enum-field-as-literal all   [enums.inline-value-sets-as-literal]
+          Most enums are inline value sets of one property (inline enums: 6 of 6). As Enum classes they
+          add one class name each, the longest and most numbered names; Literal types keep the values
+          without a class.
+          measured: GitHub REST API description: 1872 -> 1538 types, names over 40 characters 370 -> 227
+          measured: Stripe API description: problem names 348 -> 158
+          measured: SchemaStore workflow schema: Type1 to Type19 disappear
+          trial: recommended - naming-strategy - enum-shape -> recommended - naming-strategy: classes 15
+          -> 9, problem names 3 -> 0; 0 of 9 classes matched by schema location renamed (0 only
+          renumbered), 6 removed, 0 added
+      --reuse-model --collapse-reuse-models   [reuse.identical-inline-shapes]
+          The schema repeats shapes (inline objects repeating a shape: 10, in 2 shapes; inline enums
+          repeating a value set: 0, in 0 sets; union branches that only constrain their parent's
+          properties, which generation copies per branch: 0). Reuse emits each shape once, and collapse
+          refers to it instead of an empty subclass.
+          measured: GitHub REST API description: 3263 -> 1872 types, numbered names 1774 -> 663
+          measured: Stripe API description: 2512 -> 2022 types
+          measured: SchemaStore workflow schema: the step branches' copies With1 to With11 became one
+          With1
+          trial: recommended - naming-strategy - reuse -> recommended - naming-strategy: classes 14 ->
+          9, problem names 0 -> 0; 0 of 9 classes matched by schema location renamed (0 only
+          renumbered), 5 removed, 0 added
+      --no-treat-dot-as-module   [dotted-keys.flat-when-namespaces-cycle]
+          Dotted keys (2, in 2 namespaces) reference each other in cycles (namespace groups: 1). As
+          modules, cycle members move to _internal.py, where same-named classes of different namespaces
+          get _1 suffixes; flat names avoid that.
+          measured: Stripe API description: Card_1 and Customer_1 disappear, problem names 158 -> 153
+          measured: Kubernetes apps/v1: no cycles, so modules stay (median name length 16 as modules, 32
+          flat)
+          trial: recommended - naming-strategy - dotted-keys -> recommended - naming-strategy: classes
+          12 -> 9, problem names 0 -> 0; 2 of 9 classes matched by schema location renamed (0 only
+          renumbered), 3 removed, 0 added, e.g.
+            Invoice -> BillingInvoice   at components/schemas/billing.Invoice
+            Shipment -> ShippingShipment   at components/schemas/shipping.Shipment
+      --use-tag-as-union-variant-name   [unions.name-variants-after-tags]
+          Inline oneOf/anyOf branches can be named after a tag or key (branches with a tag value no
+          sibling shares: 2; objects with one required key: 0); otherwise they are named after their
+          parent and a number.
+          measured: OpenAI API description (59 tagged, 10 key branches): preset 797 -> 759 problem names
+          (ThreadStreamEvent1 -> ThreadStreamEventThreadCreated)
+          measured: GitHub REST API description (1 tagged, 4 key branches): preset 1808 -> 1805
+          (Changes23 -> ChangesBody)
+          measured: SchemaStore workflow schema (5 tagged): 49 -> 44 (WorkflowDispatchInput1 to 5 ->
+          WorkflowDispatchInputString, Boolean, ...)
+          measured: with full-path on the GitHub and OpenAI descriptions: no change in problem names;
+          schemas without tagged or key branches: no change
+          trial: recommended - naming-strategy - union-variant-names -> recommended - naming-strategy:
+          classes 9 -> 9, problem names 2 -> 0; 2 of 9 classes matched by schema location renamed (0
+          only renumbered), 0 removed, 0 added, e.g.
+            Payment1 -> PaymentCard   at components/schemas/Payment > oneOf 0
+            Payment2 -> PaymentBank   at components/schemas/Payment > oneOf 1
+
+    Left out after the trial (the rules recommend these)
+      --naming-strategy enclosing-model   [naming.qualify-shared-inline-names]
+          Inline schemas under different parents share property names (names: 4, e.g. status x3, owner
+          x3, state x2, total x2; inline names equal to a component name: 0). Numbered names (Status,
+          Status1) depend on parse order and shift when the schema grows; enclosing-model names each
+          inline model after the model it is built for, once, and leaves definitions their own names.
+          measured: GitHub REST API description: numbered names 663 -> 53; locations renamed between two
+          versions 17% -> 0.0%
+          measured: Petstore: Status and Status1 became OrderStatus and PetStatus
+          measured: Stripe API description: the expandable ID string of charge no longer displaces the
+          charge component (ChargeModel)
+          measured: SchemaStore workflow and tsconfig schemas: full-path doubled or lengthened names and
+          lost
+          trial: recommended - naming-strategy -> recommended: classes 9 -> 9, problem names 0 -> 0; 2
+          of 9 classes matched by schema location renamed (0 only renumbered), 0 removed, 0 added, e.g.
+            Total -> OrderTotal   at components/schemas/Order > total
+            Owner -> PetOwner   at components/schemas/Pet > owner
+
+    Optional (policy; not in the command)
+      --strict-types int float bool   [policy.strict-scalar-types]
+          Pydantic validates in lax mode, which coerces input into the 5 integer, number and boolean
+          schemas: it accepts the string "5" and true as integers, "1.5" as a number, and "true" or 1 as
+          booleans. Strict types reject such input. Whether to accept it depends on the project's
+          clients, not on the schema; strict int also rejects 5.0, which JSON Schema counts as an
+          integer, so leave int out to accept it.
+          measured: 11 JSON documents for integer, number, boolean and string properties, 6 of them
+          invalid: lax mode accepted 5 invalid ones; with int float bool, 0 accepted and 1 valid one
+          rejected (5.0 as an integer); with float bool, 2 accepted ("5" and true as integers) and none
+          rejected
+
+    Not recommended
+      --use-title-as-name   [titles.keys-when-titles-collide]
+          Titles do not identify the schemas (shared titles: 0, covering 0 components; titles equal to
+          another component's key: 0; most repeated inline title: 5; titles that repeat their own key: 0
+          of 0). Titles as class names would number components, or rename them when a title changes;
+          names from the keys avoid both.
+          measured: GitHub REST API description: 53 shared component titles numbered components
+          (page-deployment became GitHubPages1, Actor2)
+          measured: OpenAI API description: 503 problem names with titles off, 544 with titles on
+          measured: Stripe API description: 17% of component titles changed in four months; class names
+          from keys renamed 0.0% of locations
+
+    Trial  12 candidates generated in memory without formatting; nothing written
+      candidate                                            classes   problems  numbered  long  doubled  displaced  median  unconstrained
+      current                                                   22  5 (22.7%)         5     0        0          0       6              0
+      preset                                                    22  5 (22.7%)         5     0        0          0       6              0
+      recommended                                                9   0 (0.0%)         0     0        0          0      10              0
+      recommended - naming-strategy                              9   0 (0.0%)         0     0        0          0       5              0   selected
+      recommended - enum-shape                                  15   0 (0.0%)         0     0        0          0      11              0
+      recommended - reuse                                       17   0 (0.0%)         0     0        0          0      11              0
+      recommended - dotted-keys                                 12   0 (0.0%)         0     0        0          0       7              0
+      recommended - union-variant-names                          9  2 (22.2%)         2     0        0          0       8              0
+      recommended - naming-strategy - enum-shape                15  3 (20.0%)         3     0        0          0       6              0
+      recommended - naming-strategy - reuse                     14   0 (0.0%)         0     0        0          0       5              0
+      recommended - naming-strategy - dotted-keys               12   0 (0.0%)         0     0        0          0       5              0
+      recommended - naming-strategy - union-variant-names        9  2 (22.2%)         2     0        0          0       5              0
+      current: the configuration as set, without the preset; never selected
+      the last 4 rows: the selected configuration without or with one option, to measure each option on
+      it; never selected
+      unconstrained: fields that dcg warns it generates without some of their constraints
+
+    Changes from the current configuration (current -> recommended - naming-strategy)
+      4 of 9 classes matched by schema location renamed (0 only renumbered), 13 removed, 0 added, e.g.
+        Payment1 -> PaymentCard   at components/schemas/Payment > oneOf 0
+        Payment2 -> PaymentBank   at components/schemas/Payment > oneOf 1
+        Invoice -> BillingInvoice   at components/schemas/billing.Invoice
+
+    Notes
+      - Target Python is not set: the recommendation assumes 3.10, the default. Set
+        --target-python-version to start from the preset of the Python version the project runs.
+      - The rules were calibrated on the 20261017 presets.
+
+    Command
+      datamodel-codegen --collapse-reuse-models --enum-field-as-literal all --input api.yaml --input-file-type openapi --preset standard-py310-20261206 --reuse-model --no-treat-dot-as-module --use-tag-as-union-variant-name
+
+    pyproject.toml
+      [tool.datamodel-codegen]
+      collapse-reuse-models = true
+      enum-field-as-literal = "all"
+      input = "api.yaml"
+      input-file-type = "openapi"
+      preset = "standard-py310-20261206"
+      reuse-model = true
+      treat-dot-as-module = false
+      use-tag-as-union-variant-name = true
+    ```
+
+    <!-- fmt: on -->
+
+---
+
 ## `--shared-module-name` {#shared-module-name}
 
 Customize the name of the shared module for deduplicated models.
@@ -2446,7 +2884,7 @@ Note: This option only affects modular output with tree-level model reuse.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --shared-module-name my_shared # (1)!
+    datamodel-codegen --input pet_simple.json --shared-module-name my_shared # (1)!
     ```
 
     1. :material-arrow-left: `--shared-module-name` - the option documented here
@@ -2509,7 +2947,7 @@ generation instead. Existing empty schemas remain valid references.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --strict-refs # (1)!
+    datamodel-codegen --input empty_local_ref.json --strict-refs # (1)!
     ```
 
     1. :material-arrow-left: `--strict-refs` - the option documented here
@@ -2548,6 +2986,80 @@ generation instead. Existing empty schemas remain valid references.
 
     class Model(RootModel[Empty]):
         root: Empty
+    ```
+
+    <!-- fmt: on -->
+
+---
+
+## `--untrusted-input` {#untrusted-input}
+
+Treat the input as a schema from an untrusted source.
+
+Use it when the schema comes from a source the project does not control, such as an HTTP request or a tool schema of
+an LLM, and the generated module is imported or executed. dcg then reads no file or URL but the input: a `$ref` must
+name a location in the input (a JSON pointer, an anchor, an embedded `$id` resource or another file of a directory
+input), not another file or a URL, and an XML Schema includes or imports only files of the input. The schema
+keywords whose values the generated module imports or evaluates as Python code (`x-python-type`, `x-python-import`,
+`customTypePath`, `customBasePath`) are refused, as are Protocol Buffers input, whose imports protoc reads by itself,
+`--validation`, and a schema that nests objects and arrays more than 100 levels deep or holds more than 2,000,000 of
+them (a YAML alias counts at each use). The option implies `--no-allow-remote-refs`. A schema that does none of this
+generates the same models.
+
+**Option relationships:**
+
+- **Implies:** [`--allow-remote-refs`](general-options.md#allow-remote-refs) disabled
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input local_id_ref.json --untrusted-input # (1)!
+    ```
+
+    1. :material-arrow-left: `--untrusted-input` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "title": "LocalIdRef",
+      "type": "object",
+      "$defs": {
+        "Target": {
+          "$id": "https://example.test/target",
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"}
+          }
+        }
+      },
+      "properties": {
+        "target": {"$ref": "https://example.test/target"}
+      }
+    }
+    ```
+
+    **Output:**
+
+    <!-- fmt: off -->
+
+    ```python
+    # generated by datamodel-codegen:
+    #   filename:  local_id_ref.json
+
+    from __future__ import annotations
+
+    from pydantic import BaseModel
+
+
+    class Target(BaseModel):
+        name: str | None = None
+
+
+    class LocalIdRef(BaseModel):
+        target: Target | None = None
     ```
 
     <!-- fmt: on -->
@@ -2644,7 +3156,7 @@ Press Ctrl+C to stop watching.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --watch --check # (1)!
+    datamodel-codegen --input person.json --watch --check # (1)!
     ```
 
     1. :material-arrow-left: `--watch` - the option documented here
@@ -2730,7 +3242,7 @@ the generator waits the specified time before regenerating.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --watch --watch-delay 1.5 # (1)!
+    datamodel-codegen --input person.json --watch --watch-delay 1.5 # (1)!
     ```
 
     1. :material-arrow-left: `--watch-delay` - the option documented here
@@ -2774,6 +3286,230 @@ the generator waits the specified time before regenerating.
 
     ```
     Watching
+    ```
+
+    <!-- fmt: on -->
+
+---
+
+## `--write-pyproject-config` {#write-pyproject-config}
+
+Write the recommended or generated table into pyproject.toml (experimental).
+
+`--write-pyproject-config` writes the table that `--recommend-options` prints into the pyproject.toml that gives
+the table, else into ./pyproject.toml, and the table of `--generate-pyproject-config` into ./pyproject.toml; it
+creates a missing file with the table alone. It sets only the keys to add or change, keeps the rest of the file as
+written, and prints the keys it wrote, the notes, and the command that generates next. An edit it cannot prove
+with `tomllib`, such as one of an inline table or of dotted keys, writes nothing: the block is printed as before
+and the command exits with an error that says why.
+
+**Related:** [`--generate-pyproject-config`](#generate-pyproject-config), [`--recommend-options`](#recommend-options)
+
+**See also:** [pyproject.toml Configuration](../pyproject_toml.md)
+
+**Option relationships:**
+
+- **Conflicts:** [`--ignore-pyproject`](general-options.md#ignore-pyproject)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input api.yaml --input-file-type openapi --recommend-options quick --write-pyproject-config # (1)!
+    ```
+
+    1. :material-arrow-left: `--write-pyproject-config` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.1.0
+    info:
+      title: Store API
+      version: 1.0.0
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          responses:
+            '200':
+              description: Pets
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Pet'
+      /orders:
+        post:
+          operationId: createOrder
+          requestBody:
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/Order'
+          responses:
+            '201':
+              description: Created
+    components:
+      schemas:
+        Pet:
+          type: object
+          properties:
+            name:
+              type: string
+            status:
+              type: string
+              enum: [available, pending, sold]
+            size:
+              type: string
+              enum: [small, medium, large]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+        Order:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [placed, approved, delivered]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            total:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            payment:
+              $ref: '#/components/schemas/Payment'
+        Store:
+          type: object
+          properties:
+            status:
+              type: string
+              enum: [open, closed]
+            owner:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            revenue:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+        Payment:
+          oneOf:
+            - type: object
+              properties:
+                type:
+                  const: card
+                number:
+                  type: string
+            - type: object
+              properties:
+                type:
+                  const: bank
+                iban:
+                  type: string
+        billing.Invoice:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [draft, sent, paid]
+            payer:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            total:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            tax:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            shipment:
+              $ref: '#/components/schemas/shipping.Shipment'
+        shipping.Shipment:
+          type: object
+          properties:
+            state:
+              type: string
+              enum: [packed, shipped, delivered]
+            recipient:
+              title: User
+              type: object
+              properties:
+                name:
+                  type: string
+                email:
+                  type: string
+            cost:
+              type: object
+              properties:
+                amount:
+                  type: number
+                currency:
+                  type: string
+            invoice:
+              $ref: '#/components/schemas/billing.Invoice'
+    ```
+
+    **Output:**
+
+    <!-- fmt: off -->
+
+    ```
+    Created pyproject.toml:
+      [tool.datamodel-codegen]
+      collapse-reuse-models = true
+      enum-field-as-literal = "all"
+      input = "api.yaml"
+      input-file-type = "openapi"
+      naming-strategy = "enclosing-model"
+      preset = "standard-py310-20261206"
+      reuse-model = true
+      treat-dot-as-module = false
+      use-tag-as-union-variant-name = true
+
+    Notes
+      - Target Python is not set: the recommendation assumes 3.10, the default. Set
+        --target-python-version to start from the preset of the Python version the project runs.
+      - The rules were calibrated on the 20261017 presets.
+
+    Command
+      datamodel-codegen
     ```
 
     <!-- fmt: on -->

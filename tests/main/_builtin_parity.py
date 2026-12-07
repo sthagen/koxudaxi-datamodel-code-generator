@@ -91,7 +91,7 @@ def _extract_cli_formatters(extra_args: Sequence[str] | None) -> list[str] | Non
 def _uses_default_cli_formatters(extra_args: Sequence[str] | None) -> bool:
     if extra_args is None:
         return True
-    if "--custom-formatters" in extra_args or "--custom-formatters-kwargs" in extra_args:
+    if any(option in extra_args for option in ("--custom-formatters", "--custom-formatters-kwargs", "--no-formatters")):
         return False
     return (formatters := _extract_cli_formatters(extra_args)) is None or set(formatters) == _DEFAULT_CLI_FORMATTERS
 
@@ -102,9 +102,7 @@ def _uses_virtual_output_mode(extra_args: Sequence[str] | None) -> bool:
 
 
 def _uses_default_api_formatters(generate_options: dict[str, Any]) -> bool:
-    if generate_options.get("custom_formatters") or generate_options.get(
-        "custom_formatters_kwargs"
-    ):  # pragma: no cover
+    if generate_options.get("custom_formatters") or generate_options.get("custom_formatters_kwargs"):
         return False
     return (formatters := generate_options.get("formatters")) is None or set(formatters) == _DEFAULT_API_FORMATTERS
 
@@ -215,7 +213,7 @@ def _assert_builtin_cli_formatter_parity(
                 )
                 return_code = main(args)
         else:
-            if input_path is None:  # pragma: no cover
+            if input_path is None and "--input-model" not in (builtin_extra_args or ()):  # pragma: no cover
                 pytest.fail("input_path is required")
             return_code = context.run_main(
                 input_path,

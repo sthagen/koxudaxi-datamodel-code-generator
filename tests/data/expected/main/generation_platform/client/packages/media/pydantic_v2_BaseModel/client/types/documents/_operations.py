@@ -13,9 +13,9 @@ from ..._generated import model_bindings
 from ..._runtime.client.codecs import HeaderBranch, ResponseHeaders, optional_header
 from ..._runtime.model_codecs.media import FieldPlan
 from ..._runtime.model_codecs.parameters import ParameterPlan
-from ...model_codecs import JSONValue
 from ...options import UNSET
 from ...responses import ResponseInfo
+from ...types import JSONValue
 
 StoreDocumentResponse: TypeAlias = JSONValue | str | None | models.Draft
 
@@ -26,7 +26,31 @@ ReadDocumentResponse: TypeAlias = models.Draft
 _READ_DOCUMENT_HEADERS: Final[ResponseHeaders[models.Draft, UNSET]] = ResponseHeaders(
     'readDocument',
     frozenset({'200'}),
-    (('X-Draft', (('200', HeaderBranch(plan=ParameterPlan(location='header', name='X-Draft', style='simple', shape='object', fields=(FieldPlan('id', 'integer'), FieldPlan('title', 'string'), FieldPlan('secret', 'string')), additional=FieldPlan('', 'string')), codec=model_bindings.codec_17, missing=optional_header)),)),),
+    (
+        (
+            'X-Draft',
+            (
+                (
+                    '200',
+                    HeaderBranch(
+                        plan=ParameterPlan(
+                            location='header',
+                            name='X-Draft',
+                            style='simple',
+                            shape='object',
+                            fields=(
+                                FieldPlan('id', 'integer'),
+                                FieldPlan('title', 'string'),
+                                FieldPlan('secret', 'string'),
+                            ),
+                        ),
+                        codec=model_bindings.codec_17,
+                        missing=optional_header,
+                    ),
+                ),
+            ),
+        ),
+    ),
 )
 
 

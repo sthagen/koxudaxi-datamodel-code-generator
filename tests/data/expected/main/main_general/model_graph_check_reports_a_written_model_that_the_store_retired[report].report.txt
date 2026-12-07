@@ -1,0 +1,1 @@
+{"area": "MODEL_GRAPH", "message": "DATAMODEL_CODE_GENERATOR_CHECK_MODEL_GRAPH: the model Model (collapse_root_models_shared_reference.json#) is written but is not an emitted model: it was never registered or was retired", "path": "collapse_root_models_shared_reference.json#"}

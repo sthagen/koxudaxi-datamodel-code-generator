@@ -6,38 +6,51 @@ about appropriate CLI options for datamodel-code-generator.
 
 from __future__ import annotations
 
-import json
 import re
-from argparse import SUPPRESS, Action, ArgumentParser, BooleanOptionalAction
+from argparse import SUPPRESS, Action, ArgumentParser
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from datamodel_code_generator.cli_options import CLI_OPTION_META, MANUAL_DOCS, OptionCategory
+from datamodel_code_generator._json_output import JSON_SCHEMA_DRAFT_2020_12 as JSON_SCHEMA_DRAFT_2020_12
+from datamodel_code_generator._json_output import (
+    JSON_SCHEMA_NAMES,
+    OUTPUT_HEAD,
+    dump_json,
+    schema_document,
+)
+from datamodel_code_generator._message_text import english_list
+from datamodel_code_generator._option_names import (
+    mapping_argument,
+)
+from datamodel_code_generator._option_names import option_arguments as option_arguments
+from datamodel_code_generator._option_table import COMMAND_DESTS
+from datamodel_code_generator.cli_options import (
+    CLI_OPTION_META,
+    OptionCategory,
+    _actions_by_dest,
+    _canonical_option_key,
+    _option_arguments,
+)
 from datamodel_code_generator.prompt_data import OPTION_DESCRIPTIONS
 
 if TYPE_CHECKING:
     from argparse import Namespace
+    from collections.abc import Iterator
 
-# Options to exclude from prompt output
-PROMPT_EXCLUDED_OPTIONS: frozenset[str] = frozenset({
-    "generate_prompt",
-    "generate_pyproject_config",
-    "generate_cli_command",
-    "install_skill",
-    "skill_scope",
-    "overwrite_skill",
-    "version",
-    "help",
-    "no_color",
-    "output_format",
-    "output_format_json_schema",
-})
+PROMPT_EXCLUDED_OPTIONS: frozenset[str] = COMMAND_DESTS - {
+    "profile",
+    "job",
+    "all_jobs",
+    "ignore_pyproject",
+    "fail_on_multi_module_stdout",
+}
+"""The options the prompt leaves out of the current options: those of a command, except those that shape the run."""
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-JSON_SCHEMA_DRAFT_2020_12 = "https://json-schema.org/draft/2020-12/schema"
 
 PROMPT_GUIDANCE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
@@ -56,6 +69,11 @@ PROMPT_GUIDANCE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "Decision Checklist",
         (
+            (
+                "- Schema-specific options: when the input schema is available, add `--recommend-options` to this "
+                "command (experimental) to include the schema's facts and the options recommended for it on top of "
+                "the latest dated preset."
+            ),
             (
                 "- Input type: auto-detected schema/data, OpenAPI, AsyncAPI, JSON Schema, MCP tools, "
                 "XML Schema, Protocol Buffers, Avro, GraphQL, CSV, Python input model, or raw JSON/YAML/dict data."
@@ -119,16 +137,20 @@ PROMPT_GUIDANCE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             "- `--use-annotated` also enables `--field-constraints`; prefer it for constrained Pydantic v2 fields.",
             "- `--openapi-include-paths` only has an effect when `--openapi-scopes paths` is included.",
-            "- `--strict-types` requires one or more values: `str`, `int`, `float`, `bool`, or `bytes`.",
+            (
+                "- `--strict-types` requires one or more values: `str`, `int`, `float`, `bool`, `bytes`, `datetime`, "
+                "`date`, or `time`."
+            ),
             "- `--use-specialized-enum` requires `--target-python-version >= 3.11`.",
             (
-                "- `--output-format json` is supported for generation, `--generate-prompt`, `--check`, and "
-                "`--diff-against`; "
+                "- `--output-format json` is supported for generation, `--generate-prompt`, `--recommend-options`, "
+                "`--check`, and `--diff-against`; "
                 "not for `--watch`."
             ),
             (
-                "- `--output-format-json-schema` accepts `config`, `generate-prompt`, `generation`, "
-                "`model-metadata`, or `structured-output`; use `config` for JSON configuration schemas."
+                f"- `--output-format-json-schema` accepts "
+                f"{english_list((f'`{name}`' for name in JSON_SCHEMA_NAMES), 'or', 'serial')}; "
+                "use `config` for JSON configuration schemas."
             ),
             "- `--validation` is deprecated; use `--field-constraints` for generated Field constraints.",
         ),
@@ -136,10 +158,21 @@ PROMPT_GUIDANCE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-class CurrentOptionPayload(BaseModel):
-    """Machine-readable metadata for a CLI option currently set by the caller."""
+class _Payload(BaseModel):
+    """A structured JSON payload of the CLI, which allows no key its model lacks."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+class _Envelope(_Payload):
+    """A structured JSON output, whose first keys are its version and format."""
+
+    version: Literal[1]
+    format: Literal["json"]
+
+
+class CurrentOptionPayload(_Payload):
+    """Machine-readable metadata for a CLI option currently set by the caller."""
 
     name: str
     dest: str
@@ -147,10 +180,8 @@ class CurrentOptionPayload(BaseModel):
     flags: list[str]
 
 
-class OptionMetadataPayload(BaseModel):
+class OptionMetadataPayload(_Payload):
     """Machine-readable metadata for one argparse option."""
-
-    model_config = ConfigDict(extra="forbid")
 
     name: str
     flags: list[str]
@@ -168,13 +199,9 @@ class OptionMetadataPayload(BaseModel):
     deprecated_message: str | None
 
 
-class PromptPayload(BaseModel):
+class PromptPayload(_Envelope):
     """Structured JSON payload emitted by --generate-prompt --output-format json."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    version: Literal[1]
-    format: Literal["json"]
     kind: Literal["prompt"]
     question: str
     current_options: list[CurrentOptionPayload]
@@ -182,29 +209,28 @@ class PromptPayload(BaseModel):
     options_by_category: dict[str, list[OptionMetadataPayload]]
     options: list[OptionMetadataPayload]
     help_text: str
+    recommendation: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "The --recommend-options --output-format json payload for the input schema (experimental; its schema is "
+            "--output-format-json-schema recommend-options); absent unless the command has --recommend-options."
+        ),
+    )
 
 
-def _prompt_payload_json_schema() -> dict[str, Any]:
-    """Return the JSON Schema for structured prompt output."""
-    return {
-        "$schema": JSON_SCHEMA_DRAFT_2020_12,
-        **PromptPayload.model_json_schema(mode="serialization"),
-    }
-
-
-def _dump_json(value: Any) -> str:
-    """Serialize a JSON-compatible value with stable formatting."""
-    return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
-
-
-def _dump_payload(payload: BaseModel) -> str:
-    """Serialize a Pydantic payload with stable JSON formatting."""
-    return _dump_json(payload.model_dump(mode="json"))
+def _dump_payload(payload: PromptPayload) -> str:
+    """Serialize a prompt payload with stable JSON formatting, leaving out a recommendation it does not have."""
+    exclude = None if payload.recommendation else {"recommendation"}
+    return dump_json(payload.model_dump(mode="json", exclude=exclude), "sorted")
 
 
 def generate_prompt_json_schema() -> str:
-    """Generate the JSON Schema for --generate-prompt --output-format json."""
-    return _dump_json(_prompt_payload_json_schema())
+    """Generate the JSON Schema for --generate-prompt --output-format json.
+
+    The payload has no serializers, so it validates as it serializes; validation mode keeps a key the payload may leave
+    out optional on every Pydantic 2 release, which serialization mode marks required before Pydantic 2.4.
+    """
+    return schema_document(PromptPayload.model_json_schema(mode="validation"), "sorted")
 
 
 def _serialize_value(value: Any) -> Any:
@@ -223,84 +249,45 @@ def _serialize_value(value: Any) -> Any:
 
 
 def _canonical_option(action: Action) -> str:
-    """Return the canonical option name for an argparse action."""
     if long_options := [option for option in action.option_strings if option.startswith("--")]:
         positive_options = [option for option in long_options if not option.startswith("--no-")]
-        return max(positive_options or long_options, key=lambda option: (len(option), option))
-    return max(action.option_strings, key=lambda option: (len(option), option))
+        return max(positive_options or long_options, key=_canonical_option_key)
+    return max(action.option_strings, key=_canonical_option_key)
 
 
-def _positive_option(action: Action, fallback: str) -> str:
-    """Return the positive CLI flag for an action."""
-    for option in action.option_strings:
-        if option.startswith("--") and not option.startswith("--no-"):
-            return option
-    return fallback
+def _format_current_option(key: str, value: Any) -> str | None:
+    """Format a current CLI option as a shell-like line of the arguments that set it; none for an option left off.
+
+    A mapping is the JSON its option reads.
+    """
+    if (arguments := _option_arguments(key, value)) is None:
+        return None
+    return " ".join(
+        mapping_argument(key, argument) if isinstance(argument, Mapping) else str(argument) for argument in arguments
+    )
 
 
-def _negative_option(action: Action, fallback: str) -> str:
-    """Return the negative CLI flag for a BooleanOptionalAction."""
-    for option in action.option_strings:
-        if option.startswith("--no-"):
-            return option
-    return fallback
-
-
-def _actions_by_dest(parser: ArgumentParser | None) -> dict[str, Action]:
-    """Map argparse destination names to actions."""
-    if parser is None:
-        return {}
-    return {action.dest: action for action in parser._actions if action.option_strings}  # noqa: SLF001
-
-
-def _format_current_option(key: str, value: Any, action: Action | None) -> str | None:
-    """Format a current CLI option as a shell-like line."""
-    cli_key = key.replace("_", "-")
-    fallback = f"--{cli_key}"
-
-    if isinstance(value, bool):
-        match action:
-            case BooleanOptionalAction():
-                return _positive_option(action, fallback) if value else _negative_option(action, fallback)
-            case _:
-                return fallback if value else None
-
-    option = _positive_option(action, fallback) if action else fallback
-    if isinstance(value, list):
-        return f"{option} {' '.join(str(v) for v in value)}"
-    return f"{option} {value}"
+def _current_options(args: Namespace, parser: ArgumentParser | None) -> Iterator[tuple[str, Any, Action | None, str]]:
+    """Yield the key, value, argparse action and shell-like line of each CLI option currently set."""
+    actions = _actions_by_dest(parser)
+    for key, value in sorted(vars(args).items()):
+        if value is None or key in PROMPT_EXCLUDED_OPTIONS:
+            continue
+        action = actions.get(key)
+        if line := _format_current_option(key, value):
+            yield key, value, action, line
 
 
 def _format_current_options(args: Namespace, parser: ArgumentParser | None = None) -> str:
     """Format currently set CLI options."""
-    lines: list[str] = []
-    args_dict = vars(args)
-    actions = _actions_by_dest(parser)
-
-    for key, value in sorted(args_dict.items()):
-        if value is None:
-            continue
-        if key in PROMPT_EXCLUDED_OPTIONS:
-            continue
-
-        if line := _format_current_option(key, value, actions.get(key)):
-            lines.append(line)
-
-    return "\n".join(lines) if lines else "(No options specified)"
+    return "\n".join(line for *_, line in _current_options(args, parser)) or "(No options specified)"
 
 
 def _current_options_metadata(args: Namespace, parser: ArgumentParser) -> list[CurrentOptionPayload]:
     """Return machine-readable metadata for currently set CLI options."""
     current_options: list[CurrentOptionPayload] = []
-    actions = _actions_by_dest(parser)
-
-    for key, value in sorted(vars(args).items()):
-        if value is None or key in PROMPT_EXCLUDED_OPTIONS:
-            continue
-        action = actions.get(key)
-        if not (name := _format_current_option(key, value, action)):
-            continue
-        option_name = _canonical_option(action) if action else name.split(maxsplit=1)[0]
+    for key, value, action, line in _current_options(args, parser):
+        option_name = _canonical_option(action) if action else line.split(maxsplit=1)[0]
         current_options.append(
             CurrentOptionPayload(
                 name=option_name,
@@ -311,16 +298,6 @@ def _current_options_metadata(args: Namespace, parser: ArgumentParser) -> list[C
         )
 
     return current_options
-
-
-def _option_category(action: Action) -> OptionCategory:
-    """Resolve an argparse action to a documentation category."""
-    for option in action.option_strings:
-        if meta := CLI_OPTION_META.get(option):
-            return meta.category
-        if option in MANUAL_DOCS:
-            return OptionCategory.GENERAL
-    return OptionCategory.GENERAL
 
 
 def _option_description(action: Action, name: str) -> str:
@@ -359,7 +336,7 @@ def _option_metadata(action: Action) -> OptionMetadataPayload:
         name=name,
         flags=list(action.option_strings),
         dest=action.dest,
-        category=_option_category(action).value,
+        category=(meta.category if meta else OptionCategory.GENERAL).value,
         description=_option_description(action, name),
         choices=choices,
         nargs=_serialize_value(action.nargs),
@@ -374,7 +351,6 @@ def _option_metadata(action: Action) -> OptionMetadataPayload:
 
 
 def _all_options_metadata(parser: ArgumentParser) -> list[OptionMetadataPayload]:
-    """Return metadata for all argparse options."""
     options = [_option_metadata(action) for action in parser._actions if action.option_strings]  # noqa: SLF001
     return sorted(options, key=lambda option: (option.category, option.name))
 
@@ -388,7 +364,6 @@ def _options_by_category_metadata(parser: ArgumentParser) -> dict[str, list[Opti
 
 
 def _strip_ansi(text: str) -> str:
-    """Strip ANSI escape sequences from text."""
     return ANSI_ESCAPE_RE.sub("", text)
 
 
@@ -407,7 +382,7 @@ def _format_options_by_category() -> str:
         for opt, desc in sorted(options):
             if desc:
                 lines.append(f"- `{opt}`: {desc}")
-            else:  # pragma: no cover
+            else:
                 lines.append(f"- `{opt}`")
         lines.append("")
 
@@ -426,29 +401,60 @@ def _format_guidance_sections() -> str:
     return "\n".join(lines)
 
 
-def _generate_prompt_json(args: Namespace, help_text: str, parser: ArgumentParser) -> str:
+def _generate_prompt_json(
+    args: Namespace, question: str, help_text: str, parser: ArgumentParser, recommendation: dict[str, Any] | None
+) -> str:
     """Generate a machine-readable LLM consultation payload."""
     payload = PromptPayload(
-        version=1,
-        format="json",
+        **OUTPUT_HEAD,
         kind="prompt",
-        question=getattr(args, "generate_prompt", "") or "",
+        question=question,
         current_options=_current_options_metadata(args, parser),
         current_options_text=_format_current_options(args, parser),
         options_by_category=_options_by_category_metadata(parser),
         options=_all_options_metadata(parser),
         help_text=_strip_ansi(help_text),
+        recommendation=recommendation or {},
     )
     return _dump_payload(payload)
 
 
-def generate_prompt(args: Namespace, help_text: str, parser: ArgumentParser | None = None) -> str:
+def _recommendation_lines(recommendation: dict[str, Any] | None) -> tuple[str, ...]:
+    """Format the embedded --recommend-options report as a prompt section.
+
+    The report quotes names from the schema, so its fence is longer than any run of backticks in it.
+    """
+    if recommendation is None:
+        return ()
+    content = recommendation["content"].rstrip()
+    fence = "`" * max(3, max(map(len, re.findall(r"`+", content)), default=0) + 1)
+    return (
+        "## Schema analysis and recommended options",
+        "",
+        "The `--recommend-options` report for the input schema (experimental):",
+        "",
+        fence,
+        content,
+        fence,
+        "",
+    )
+
+
+def generate_prompt(
+    args: Namespace,
+    help_text: str,
+    parser: ArgumentParser | None = None,
+    *,
+    recommendation: dict[str, Any] | None = None,
+) -> str:
     """Generate LLM consultation prompt.
 
     Args:
         args: Parsed command-line arguments.
         help_text: Full help text from arg_parser.format_help().
         parser: Argument parser used to extract machine-readable option metadata.
+        recommendation: The --recommend-options JSON payload to embed: JSON output includes it as is, and text output
+            shows its report and asks to start from its command.
 
     Returns:
         Formatted prompt string suitable for LLM consultation.
@@ -458,20 +464,17 @@ def generate_prompt(args: Namespace, help_text: str, parser: ArgumentParser | No
 
         parser = arg_parser
 
+    question = getattr(args, "generate_prompt", "") or ""
     if getattr(args, "output_format", None) == "json":
-        return _generate_prompt_json(args, help_text, parser)
+        return _generate_prompt_json(args, question, help_text, parser, recommendation)
 
     lines: list[str] = []
 
-    # Header
     lines.extend(("# datamodel-code-generator CLI Options Consultation", ""))
 
-    # User's question (if provided)
-    question = getattr(args, "generate_prompt", "") or ""
     if question:
         lines.extend(("## Your Question", "", question, ""))
 
-    # Current configuration
     lines.extend((
         "## Current CLI Options",
         "",
@@ -479,11 +482,10 @@ def generate_prompt(args: Namespace, help_text: str, parser: ArgumentParser | No
         _format_current_options(args, parser),
         "```",
         "",
-        # Options by category with descriptions
+        *_recommendation_lines(recommendation),
         "## Options by Category",
         "",
         _format_options_by_category(),
-        # Full help text
         "## All Available Options (Full Help)",
         "",
         "```",
@@ -492,7 +494,6 @@ def generate_prompt(args: Namespace, help_text: str, parser: ArgumentParser | No
         "",
         # Concise guidance for LLM agents choosing option combinations
         _format_guidance_sections(),
-        # Instructions for LLM
         "## Instructions",
         "",
         "Based on the above information, propose the smallest datamodel-codegen",
@@ -505,5 +506,11 @@ def generate_prompt(args: Namespace, help_text: str, parser: ArgumentParser | No
         "4. Options considered but rejected, with a short reason",
         "5. Verification command that validates the generated CLI or output",
     ))
+    if recommendation is not None:
+        lines.extend((
+            "",
+            'Start from the command in "Schema analysis and recommended options" when it',
+            "has one, and give a reason for every option you add to it, change, or remove.",
+        ))
 
     return "\n".join(lines)

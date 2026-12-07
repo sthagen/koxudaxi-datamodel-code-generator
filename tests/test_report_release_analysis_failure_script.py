@@ -43,5 +43,5 @@ def test_failure_diagnostics(
         reporter.main(args)
         captured = capsys.readouterr()
         stdout, stderr = captured.out, captured.err
-    assert_output(stdout, DATA_PATH / f"{case['expected']}.txt")
-    assert_output(stderr, DATA_PATH / "empty.txt")
+    assert_output(stdout)
+    assert_output(stderr, name="stderr")

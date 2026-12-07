@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, cast
-from urllib.parse import unquote_plus, urlsplit
+from typing import TYPE_CHECKING, Final, TypeAlias, cast
+from urllib.parse import urlsplit
 
 import httpx2
+from typing_extensions import override
 
 from ..client.client import (
     AdapterT,
@@ -16,25 +17,25 @@ from ..client.client import (
     Core,
     HandleT,
     R,
-    ReceivedBody,
     T,
     build_request,
     decode_response,
-    delivery_state,
     request_body,
     strip_credentials,
 )
 from ..client.client import AsyncClientCore as NativeAsyncClientCore
 from ..client.client import ClientCore as NativeClientCore
-from ..client.logical import Delivery, LogicalCallContext, run_sync
+from ..client.logical import LogicalCallContext, run_sync
 from ..client.native import native_timeout, request_fields, wire_fields
 from ..client.positions import secret_names
-from ..client.raw import AsyncRawResponse, RawResponse, refuse, released
+from ..client.raw import AsyncRawResponse, RawResponse, ReceivedBody, refuse, released
 from ..client.responses import HeadersView, Response
-from ..client.retry import RetryTiming, retry_delay
-from ..client.timing import ResolvedTimeoutOptions
-from ..client.urls import absolute_target, request_origin, strip_query
+from ..client.retry import Delivery, RetryTiming, retry_delay
+from ..client.timing import earliest, every_phase
+from ..client.urls import absolute_target, query_field, request_origin, strip_query
+from ..model_codecs.media import NOT_MODIFIED, SWITCHING_PROTOCOLS
 from ..model_codecs.unset import UNSET
+from .options import checked_options
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -46,13 +47,13 @@ if TYPE_CHECKING:
     from ..client.positions import CredentialPosition
     from ..client.responses import ResponseInfo
     from ..client.retry import RetryDelay
-    from ..client.timing import Budget
+    from ..client.timing import Budget, ResolvedTimeoutOptions
     from ..client.urls import Origin
     from ..model_codecs.media import JSONValue
     from .options import HelperSettings
 
-_NOT_MODIFIED = 304
-_SWITCHING = 101
+_Written: TypeAlias = "tuple[Callable[[str], bool], Callable[[str], bool]]"
+_NOTHING: Final = frozenset[str]().__contains__
 
 
 def _secret(spec: ParameterSpec, value: JSONValue, headers: frozenset[str], queries: frozenset[str]) -> bool:
@@ -103,8 +104,20 @@ def _page(
 def stored_value(operation: OperationPlan[T], info: ResponseInfo, body: bytes) -> T:
     """Decode a stored success body as a call's decoder decodes a received one."""
     received = ReceivedBody(success=True)
-    received.add(body)
+    _ = received.add(body)
     return decode_response(operation.responses, info, received, operation.operation_id).data
+
+
+def _header_values(request: httpx2.Request) -> dict[str, tuple[str, ...]]:
+    """Return a request's header values by lowercase name in order, each byte read as its Latin-1 character.
+
+    An Auth or an event hook may add any bytes; read this way, values are equal only when their bytes are.
+    """
+    values: dict[str, tuple[str, ...]] = {}
+    for name, value in request.headers.raw:
+        key = name.lower().decode("latin-1")
+        values[key] = (*values.get(key, ()), value.decode("latin-1"))
+    return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,19 +152,22 @@ class CacheRequest:
     def identity(
         self, sent: httpx2.Request, base: httpx2.Request | None = None, *, authorized: bool = False
     ) -> CacheIdentity:
-        """Return the identity of a request as it is sent, against the one it was built from, by default this one."""
-        before, after = base or self.request, sent.headers
-        given = {name.lower() for name, _ in (*request_fields(before), *request_fields(sent))}
+        """Return the identity of a request as it is sent, against the one it was built from, by default this one.
+
+        Header values compare by their bytes, so no two identities share one whose bytes differ.
+        """
+        built = base or self.request
+        before, after = _header_values(built), _header_values(sent)
         names = self.credential_headers.union(
-            name for name in given if before.headers.get_list(name) != after.get_list(name)
+            name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
         )
-        headers = tuple((name, tuple(after.get_list(name))) for name in sorted(names))
+        headers = tuple((name, after.get(name, ())) for name in sorted(names))
         url = absolute_target(str(sent.url)).url
         queries = self.credential_queries
         authenticated = (
             any(values for _, values in headers)
-            or sent.url != before.url
-            or any(unquote_plus(pair.partition("=")[0]) in queries for pair in urlsplit(url).query.split("&") if pair)
+            or sent.url != built.url
+            or any(query_field(pair)[0] in queries for pair in urlsplit(url).query.split("&") if pair)
         )
         return CacheIdentity(url, headers, authenticated, authorized)
 
@@ -186,23 +202,14 @@ class _SessionCall(Call):
         super().__init__(settings, operation)
         self.session = session
         self.url = ""
-        for limit in (session.deadline, bound):
-            if limit is not None and ((deadline := self.deadline) is None or limit.at < deadline.at):
-                self.deadline = limit
+        self.deadline = earliest(self.deadline, session.deadline, bound)
 
+    @override
     def prepared(self, request: httpx2.Request) -> httpx2.Request:
         """Prepare the request as an ordinary call does, keeping its URL."""
         request = super().prepared(request)
         self.url = str(request.url)
         return request
-
-    @staticmethod
-    def followed_query(schemes: tuple[CredentialPosition, ...]) -> frozenset[str]:
-        """Return the query fields a followed URL is sent and saved without, whatever its origin.
-
-        They are the positions of the package's declared security schemes, where the call's credentials go again.
-        """
-        return secret_names(schemes)[1]
 
 
 class _SocketCall(_SessionCall):
@@ -227,6 +234,7 @@ class _SocketCall(_SessionCall):
         super().__init__(settings, operation, session)
         self.open_timeout = open_timeout
 
+    @override
     def timeout(self) -> ResolvedTimeoutOptions:
         configured = self.settings.timeout
         limits = [
@@ -241,13 +249,14 @@ class _SocketCall(_SessionCall):
             )
             if value is not None
         ]
-        cap = min(limits) if limits else None
-        return ResolvedTimeoutOptions(connect=cap, read=cap, write=cap, pool=cap)
+        return every_phase(min(limits) if limits else None)
 
-    def follow(self, outgoing: httpx2.Request, schemes: tuple[CredentialPosition, ...]) -> bool:  # noqa: ARG002, PLR6301
+    @override
+    def follow(self, outgoing: httpx2.Request, schemes: tuple[CredentialPosition, ...]) -> bool:
         """Never follow a redirect of the handshake: a refused upgrade is terminal."""
         return False
 
+    @override
     def retry(
         self,
         info: ResponseInfo | None,
@@ -271,8 +280,7 @@ class _SessionWait(LogicalCallContext):
         """Bind the wait to its session and the operation it comes before."""
         super().__init__(settings, operation_id)
         self.session = session
-        if (limit := session.deadline) is not None and ((deadline := self.deadline) is None or limit.at < deadline.at):
-            self.deadline = limit
+        self.deadline = earliest(self.deadline, session.deadline)
 
 
 class _ProtocolCore(Core[AdapterT, HandleT]):
@@ -299,23 +307,56 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
         names = {plan.idempotency.header_name.lower() for plan in operations if plan and plan.idempotency}
         return self.named(options, lambda name, value: value is not None and name.lower() in names) if names else None
 
+    def refuse_patched(
+        self,
+        helper_id: str,
+        options: RequestOptions | None,
+        operations: Iterable[OperationPlan[object] | None],
+        written: _Written,
+        own: _Written = (_NOTHING, _NOTHING),
+    ) -> None:
+        """Refuse a call that fixes an idempotency key of the operations or patches a field a helper writes.
+
+        `written` tells whether a header name, and whether a query name, names a field the helper writes, as
+        `written_fields` of its writes does. A patch is such a name among the call's own extra ones and the client's
+        and its views' default ones, each of which every request sends, then one `own` tells among the call's own
+        extra ones only.
+        """
+        header, query = written
+        own_header, own_query = own
+        path = (
+            self.fixed_key(options, operations)
+            or self.named(options, lambda name, _: header(name))
+            or self.named(options, lambda name, _: query(name), query=True)
+            or self.named(options, lambda name, _: own_header(name), defaults=False)
+            or self.named(options, lambda name, _: own_query(name), query=True, defaults=False)
+        )
+        if path is not None:
+            from .errors import configuration_error  # noqa: PLC0415 - Only a refused call loads the helper errors.
+
+            raise configuration_error(helper_id, path)
+
     def named(
-        self, options: RequestOptions | None, matches: Callable[[str, str | None], bool], *, query: bool = False
+        self,
+        options: RequestOptions | None,
+        matches: Callable[[str, str | None], bool],
+        *,
+        query: bool = False,
+        defaults: bool = True,
     ) -> tuple[str, ...] | None:
         """Return the field path of the first header, or query name, of a call's layers that matches, or None.
 
-        The call's own extra ones come first, then the default ones the client and its views merged, except those the
-        call's own replace or remove.
+        The call's own extra ones come first, then, unless `defaults` is False, the default ones the client and its
+        views merged, except those the call's own replace or remove.
         """
         call = None if options is None else options.extra_query if query else options.extra_headers
-        fold = str if query else str.lower
         replaced: set[str] = set()
         for name, value in () if call is None else call.items():
             if matches(name, value):
                 return ("options", "extra_query" if query else "extra_headers", name)
-            replaced.add(fold(name))
-        for name, value in self._settings.query if query else self._settings.headers:
-            if fold(name) not in replaced and matches(name, value):
+            replaced.add(name if query else name.lower())
+        for name, value in (self._settings.query if query else self._settings.headers) if defaults else ():
+            if (name if query else name.lower()) not in replaced and matches(name, value):
                 return ("default_query" if query else "default_headers", name)
         return None
 
@@ -362,6 +403,16 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
         """Return the options the client's `helper_defaults` give one helper, or None."""
         return self._helpers().defaults.get(name)
 
+    def helper_layers(
+        self, helper_id: str, name: str, value: object, kind: type, options: object
+    ) -> tuple[RequestOptions | None, tuple[object, object]]:
+        """Refuse a call's helper options, then its request options, of another type; return the request options.
+
+        The layers each limit of the call is merged from come with them: the call's helper options, then the client's
+        helper defaults of the helper.
+        """
+        return checked_options(helper_id, name, value, kind, options), (value, self.helper_defaults(helper_id))
+
     def cache_store(self, name: str, create: Callable[[], object]) -> object:
         """Return the store the client lends a cache helper, or else the one store its root creates with `create`.
 
@@ -394,7 +445,7 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
             accept=operation.responses.accept,
         )
         if operation.security is not None:
-            self._bind_auth(call)
+            self._bind_auth(call, request)
         headers, queries = self._secret_positions()
         return CacheRequest(settings, request, call, headers, queries)
 
@@ -463,7 +514,7 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
         if url is None:
             return prepared, deferred
         server = call.server_origin = request_origin(self._base(operation, call.settings))
-        url = strip_query(url, call.followed_query(self._shared.security_schemes))
+        url = strip_query(url, self.follow_query())
         headers = HeadersView(request_fields(prepared))
         if request_origin(url) != server:
             items, url = strip_credentials(headers.items(), url, self._shared.security_schemes)
@@ -501,7 +552,7 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
 
             data, wire, content = _page(decoder, info, received)
             url = str(response.url) if response.history else call.url
-            result = build(data, wire, content, info, url, call.followed_query(self._shared.security_schemes))
+            result = build(data, wire, content, info, url, self.follow_query())
 
             return Response(data=data, info=info), result
 
@@ -509,9 +560,9 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
             _, result = await self._run(call, body, prepare, receive)
 
         except BaseException as error:  # ruff: ignore[blind-except]
-            failure = call.stopped(error)
+            failure = call.failure(error)
             if failed is not None:
-                failed(failure, delivery_state(call))
+                failed(failure, call.furthest())
             raise failure from failure.__cause__
         else:
             return result
@@ -540,7 +591,7 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
             redirected = call.redirects_followed > 0
             return (
                 not_modified(info, redirected, response.request)
-                if info.status_code == _NOT_MODIFIED
+                if info.status_code == NOT_MODIFIED
                 else modified(
                     decode_response(decoder, info, received, call.operation_id),
                     received.content,
@@ -553,7 +604,7 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
             _, result = await self._run(call, UNSET, lambda: (request, UNSET), receive)
 
         except BaseException as error:  # ruff: ignore[blind-except]
-            failure = call.stopped(error)
+            failure = call.failure(error)
             raise failure from failure.__cause__
         else:
             return result
@@ -604,12 +655,12 @@ class _ProtocolCore(Core[AdapterT, HandleT]):
         try:
             result = await self._run(call, UNSET, prepare, receive)
 
-            if result.info.status_code != _SWITCHING:
+            if result.info.status_code != SWITCHING_PROTOCOLS:
                 await refuse(result)
             accept(result.info)
             call.handoff()
         except BaseException as error:  # ruff: ignore[blind-except]
-            failure = call.stopped(error)
+            failure = call.failure(error)
             if result is not None:
                 await released(result, failure)
             raise failure from failure.__cause__
@@ -682,14 +733,13 @@ class ClientCore(_ProtocolCore["httpx2.Client", "RawResponse"], NativeClientCore
                 flow.close()
         return prepared.identity(request, authorized=auth is not None)
 
-    def execute_cached(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    def execute_cached(
         self,
         operation: OperationPlan[T],
         request: httpx2.Request,
         settings: Settings,
         modified: Callable[[Response[T], bytes, bool, httpx2.Request], tuple[Response[T], R]],
         not_modified: Callable[[ResponseInfo, bool, httpx2.Request], tuple[Response[T], R]],
-        options: RequestOptions | None,  # ruff: ignore[unused-method-argument]
     ) -> R:
         """Send a cache fetch's prepared request as one logical call, building what its response gives."""
         return run_sync(self._execute_cached(operation, request, settings, modified, not_modified))
@@ -775,14 +825,13 @@ class AsyncClientCore(_ProtocolCore["httpx2.AsyncClient", "AsyncRawResponse"], N
                 await flow.aclose()
         return prepared.identity(request, authorized=auth is not None)
 
-    async def execute_cached(  # ruff: ignore[too-many-arguments, too-many-positional-arguments]
+    async def execute_cached(
         self,
         operation: OperationPlan[T],
         request: httpx2.Request,
         settings: Settings,
         modified: Callable[[Response[T], bytes, bool, httpx2.Request], tuple[Response[T], R]],
         not_modified: Callable[[ResponseInfo, bool, httpx2.Request], tuple[Response[T], R]],
-        options: RequestOptions | None,  # ruff: ignore[unused-method-argument]
     ) -> R:
         """Send a cache fetch's prepared request as one logical asyncio call, building what its response gives."""
         return await self._execute_cached(operation, request, settings, modified, not_modified)

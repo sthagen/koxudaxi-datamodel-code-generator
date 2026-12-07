@@ -1,4 +1,4 @@
-<!-- related-cli-options: --all-jobs, --ignore-pyproject, --generate-pyproject-config, --generate-cli-command, --job, --profile, --preset, --watch -->
+<!-- related-cli-options: --all-jobs, --ignore-pyproject, --generate-pyproject-config, --write-pyproject-config, --generate-cli-command, --job, --profile, --preset, --watch -->
 
 # ⚙️ pyproject.toml Configuration
 
@@ -27,6 +27,22 @@ field-constraints = true
 ```
 
 All CLI options can be used in `pyproject.toml` by converting them to kebab-case (e.g., `--snake-case-field` becomes `snake-case-field`).
+
+On the command line, relative paths in `pyproject.toml` resolve as follows:
+
+- Relative to the `pyproject.toml` directory: `input`, `output`, `custom-template-dir`, `custom-file-header-path`,
+  `diff-against`, `emit-model-metadata`, `http-local-ref-path`, `lockfile`, `server-output`, `client-output`, and the
+  JSON files of the server and client settings.
+- Relative to the working directory: the file of `input-model`, and the JSON files of `aliases`,
+  `serialization-aliases`, `extra-template-data`, `custom-formatters-kwargs`, `default-values`, `base-class-map`,
+  `model-name-map`, `enum-field-as-literal-map`, `open-enum-base-class-map`, `duplicate-name-suffix`,
+  `import-overrides`, `type-overrides`, and `validators`.
+
+`load_pyproject_config()` reads those JSON files from the `pyproject.toml` directory instead; see
+[Using as Module](using_as_module.md).
+
+To use the same table from Python, pass `config=load_pyproject_config()` to `generate()`: it translates the keys as
+the command line does (see [Loading Project Configuration](using_as_module.md#loading-project-configuration)).
 
 ## Formatter settings
 
@@ -189,6 +205,12 @@ output = "models.py"
 snake-case-field = true
 ```
 
+Add `--write-pyproject-config` (experimental) to write the section into `./pyproject.toml` instead of printing it.
+It creates the file when there is none and sets only the keys to add or change in an existing table, leaving the
+rest of the file as it is. HTTP headers and query parameters are not written, and a URL is written without its user
+information, query, and fragment. `--recommend-options` takes the option too; see
+[Option recommendations](recommend-options.md#apply-it).
+
 Generate CLI command from existing `pyproject.toml`:
 
 ```bash
@@ -201,6 +223,10 @@ With a specific profile:
 datamodel-codegen --profile api --generate-cli-command
 ```
 
+The printed command quotes each value as a POSIX shell reads it, so it runs again as printed: a list of
+`additional-imports`, `class-decorators` or `custom-formatters` is one comma-delimited value, `input-model` repeats
+its option per item, and a value that starts with `-` is joined to its option by `=`.
+
 ---
 
 ## 📖 See Also
@@ -208,4 +234,5 @@ datamodel-codegen --profile api --generate-cli-command
 - 🧰 [Presets](presets.md) - Recommended immutable option bundles for modern output
 - 🖥️ [CLI Reference: `--ignore-pyproject`](cli-reference/general-options.md#ignore-pyproject) - Ignore pyproject.toml configuration
 - 🔧 [CLI Reference: `--generate-pyproject-config`](cli-reference/general-options.md#generate-pyproject-config) - Generate pyproject.toml from CLI arguments
+- 🔧 [CLI Reference: `--write-pyproject-config`](cli-reference/general-options.md#write-pyproject-config) - Write the generated or recommended table into pyproject.toml
 - 🖥️ [CLI Reference: `--generate-cli-command`](cli-reference/general-options.md#generate-cli-command) - Generate CLI command from pyproject.toml

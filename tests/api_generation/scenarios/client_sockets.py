@@ -29,7 +29,7 @@ from tests.api_generation.support.client_runtime import argument, describe, run
 from tests.api_generation.support.fixture_websocket import Play, RawPeer, SocketServer, TunnelProxy, client_context
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
     from types import ModuleType
 
     from websockets.sync.server import ServerConnection
@@ -39,7 +39,10 @@ _UPGRADE: Final = (
     b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     b"Sec-WebSocket-Accept: {accept}\r\n\r\n"
 )
-_LARGE: Final = "x" * (32 * 1024 * 1024)
+_LARGE_SIZE: Final = 32 * 1024 * 1024
+"""The length of a message too large for one send: built where it is sent, not by every process that imports this."""
+_OVER_DEFAULT: Final = json.dumps({"kind": "said", "text": "x" * (128 * 1024)})
+_RAISED: Final = 1024 * 1024
 _PROBLEM: Final = (("Content-Type", "application/json"),)
 _INVALID: Final = (("WWW-Authenticate", 'Bearer error="invalid_token"'),)
 
@@ -168,7 +171,7 @@ class _Harness:
         return {"base_url": url or self.server.url, "retry": retry, **settings}
 
     @contextmanager
-    def api(self, url: str | None = None, *, native: Any = None, **settings: Any) -> Iterator[Any]:
+    def api(self, url: str | None = None, *, native: Any = None, **settings: Any) -> Generator[Any, None, None]:
         """Yield a client reaching a server without retry delays over an HTTP client trusting the fixture's TLS."""
         with (
             httpx2.Client(verify=client_context(), **native or {}) as http,
@@ -177,7 +180,7 @@ class _Harness:
             yield api
 
     @asynccontextmanager
-    async def async_api(self, url: str | None = None, **settings: Any) -> AsyncIterator[Any]:
+    async def async_api(self, url: str | None = None, **settings: Any) -> AsyncGenerator[Any, None]:
         """Yield an asyncio client reaching a server over an HTTP client trusting the fixture's TLS."""
         async with (
             httpx2.AsyncClient(verify=client_context()) as http,
@@ -349,18 +352,23 @@ def _refusals(harness: _Harness, api: Any) -> None:
 def _decoding(harness: _Harness, api: Any) -> None:
     """Refuse messages that do not decode as declared, closing with 1002, and values that do not encode."""
     lines, server = harness.lines, harness.server
-    for label, talk, helper in (
-        ("not JSON", _sending("{broken"), "chat"),
-        ("refused by its schema", _sending('{"kind": "said"}'), "chat"),
-        ("binary frame for text", _sending(_JOINED.encode()), "chat"),
-        ("text frame for bytes", _sending("text"), "feed"),
-        ("large undecodable", _sending(json_error_body("large syntax").decode()), "chat"),
+    for label, talk, helper, limits in (
+        ("not JSON", _sending("{broken"), "chat", None),
+        ("refused by its schema", _sending('{"kind": "said"}'), "chat", None),
+        ("binary frame for text", _sending(_JOINED.encode()), "chat", None),
+        ("text frame for bytes", _sending("text"), "feed", None),
+        (
+            "large undecodable",
+            _sending(json_error_body("large syntax").decode()),
+            "chat",
+            harness.ws(max_message_bytes=_RAISED),
+        ),
     ):
         (play,) = server.play(Play(talk=talk))
         session = (
-            api.protocols.rooms.chat.connect(room=harness.room())
+            api.protocols.rooms.chat.connect(room=harness.room(), ws_options=limits)
             if helper == "chat"
-            else api.protocols.feed.text.connect()
+            else api.protocols.feed.text.connect(ws_options=limits)
         )
         try:
             session.receive()
@@ -380,7 +388,10 @@ def _decoding(harness: _Harness, api: Any) -> None:
 
 
 def _limits(harness: _Harness, api: Any) -> None:
-    """Refuse a message over its limit with 1009, end an idle wait with 1001, and report an abnormal closure."""
+    """Refuse a message over its limit with 1009, end an idle wait with 1001, and report an abnormal closure.
+
+    A message over HTTPX2's default limit is refused while the option is unset, and received under a raised one.
+    """
     lines, server, options = harness.lines, harness.server, harness.options
     chat = api.protocols.rooms.chat
     for label, play, arguments in (
@@ -389,6 +400,7 @@ def _limits(harness: _Harness, api: Any) -> None:
             Play(talk=_sending(json.dumps({"kind": "said", "text": "x" * 64}))),
             {"ws_options": harness.ws(max_message_bytes=32)},
         ),
+        ("message over HTTPX2's default limit", Play(talk=_sending(_OVER_DEFAULT)), {}),
         ("idle", Play(), {"ws_options": harness.ws(idle_timeout=0.05)}),
         ("idle inherited", Play(), {"options": options.RequestOptions(timeout=httpx2.Timeout(None, read=0.05))}),
         (
@@ -404,6 +416,11 @@ def _limits(harness: _Harness, api: Any) -> None:
         record(lines, label, session.receive)
         record(lines, f"{label} again", session.receive)
         harness.report(play)
+    (play,) = server.play(Play(talk=_sending(_OVER_DEFAULT)))
+    with chat.connect(room=harness.room(), ws_options=harness.ws(max_message_bytes=_RAISED)) as session:
+        message = session.receive()
+        lines.append(f"  under a raised limit = {type(message.data).__name__} of {len(message.raw)} bytes")
+    harness.report(play)
     (play,) = server.play(Play(talk=_sending(_JOINED, code=4001, reason="kicked")))
     session = chat.connect(room=harness.room())
     try:
@@ -554,10 +571,10 @@ class _Seen:
 
 
 class _AsyncSeen(_Seen):
-    async def request(self, request: httpx2.Request) -> None:  # ty: ignore[invalid-method-override]
+    async def request(self, request: httpx2.Request) -> None:  # ty: ignore[incompatible-method-override]
         _Seen.request(self, request)
 
-    async def response(self, response: httpx2.Response) -> None:  # ty: ignore[invalid-method-override]
+    async def response(self, response: httpx2.Response) -> None:  # ty: ignore[incompatible-method-override]
         _Seen.response(self, response)
 
 
@@ -703,7 +720,7 @@ def _logged(harness: _Harness) -> None:
 
 
 @contextmanager
-def _trusted() -> Iterator[None]:
+def _trusted() -> Generator[None, None, None]:
     """Let an HTTP client the SDK creates trust the fixture through the environment HTTPX2 reads, without proxies."""
     with pytest.MonkeyPatch.context() as environment, TemporaryDirectory() as directory:
         for key in tuple(os.environ):
@@ -717,6 +734,19 @@ def _trusted() -> Iterator[None]:
         )
         environment.setenv("SSL_CERT_FILE", str(authority))
         yield
+
+
+@contextmanager
+def _refusing_url() -> Generator[str, None, None]:
+    """Yield a URL whose port no socket listens on, held by a connected socket so no other server takes it meanwhile.
+
+    A port held by a socket bound without listening is no refusal on macOS, which drops the SYN until the connect
+    times out; with no listening socket and no unconnected one bound to the port, every platform refuses at once.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as listener, socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.connect(listener.getsockname())
+        yield f"https://127.0.0.1:{holder.getsockname()[1]}"
 
 
 def _client_close(harness: _Harness) -> None:
@@ -809,9 +839,7 @@ def _handshakes(harness: _Harness) -> None:
         finally:
             peer.stop()
     _deadline_open(harness, once)
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        url = f"https://127.0.0.1:{probe.getsockname()[1]}"
+    with _refusing_url() as url:
         for retry in (1, 0):
             with harness.api(url) as api:
                 record(
@@ -849,7 +877,7 @@ def _peers(harness: _Harness) -> None:
             session = api.protocols.feed.text.connect(ws_options=harness.ws(ping_interval=None, pong_timeout=0.1))
             record(lines, "peer hanging up during a ping", session.ping)
             session = api.protocols.feed.text.connect(ws_options=harness.ws(ping_interval=None))
-            record(lines, "peer hanging up during a whole send", lambda: session.send(_LARGE))
+            record(lines, "peer hanging up during a whole send", lambda: session.send("x" * _LARGE_SIZE))
         with harness.api(peer.url) as api:
             feed = api.protocols.feed.text
             session = feed.connect(ws_options=harness.ws(pong_timeout=0.1, ping_interval=None))
@@ -898,9 +926,7 @@ async def _messages(session: Any) -> list[object]:
 async def _async_refused(harness: _Harness) -> None:
     """Retry an asyncio handshake refused before sending, within its session budget."""
     lines = harness.lines
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        url = f"https://127.0.0.1:{probe.getsockname()[1]}"
+    with _refusing_url() as url:
         async with harness.async_api(url) as api:
             await aconnected(lines, "async refused connection", api.protocols.feed.text.connect)
 
@@ -958,6 +984,7 @@ async def _async_failures(harness: _Harness, api: Any) -> None:
             Play(),
             {"ws_options": harness.ws(idle_timeout=None, total_timeout=1.0)},
         ),
+        ("async message over HTTPX2's default limit", Play(talk=_sending(_OVER_DEFAULT)), {}),
         ("async abnormal closure", Play(talk=_sending(code=1011, reason="boom")), {}),
         ("async server's own message limit", Play(talk=_sending(code=1009, reason="peer limit")), {}),
     ):
@@ -969,10 +996,13 @@ async def _async_failures(harness: _Harness, api: Any) -> None:
             lambda session, label=label: arecord(lines, label, session.receive),
         )
         await harness.areport(play)
-    for label, text in (("async decode failure", "syntax"), ("async large decode failure", "large syntax")):
+    for label, text, limits in (
+        ("async decode failure", "syntax", None),
+        ("async large decode failure", "large syntax", harness.ws(max_message_bytes=_RAISED)),
+    ):
         (play,) = server.play(Play(talk=_sending(json_error_body(text).decode())))
         try:
-            async with chat.connect(room=harness.room()) as session:
+            async with chat.connect(room=harness.room(), ws_options=limits) as session:
                 await session.receive()
         except harness.errors.DecodeError as failure:
             lines.append(_decode_failure(f"{label} left the block", failure))
@@ -1078,7 +1108,7 @@ async def _async_peers(harness: _Harness) -> None:
                 cancelled = (await asyncio.gather(pinging, return_exceptions=True))[0]
                 lines.append(f"  async ping cancelled by its task {type(cancelled).__name__} {session!r}")
             async with api.protocols.feed.text.connect(ws_options=harness.ws(ping_interval=None)) as session:
-                sending = asyncio.create_task(session.send(_LARGE))
+                sending = asyncio.create_task(session.send("x" * _LARGE_SIZE))
                 await asyncio.sleep(0)
                 sending.cancel()
                 cancelled = (await asyncio.gather(sending, return_exceptions=True))[0]

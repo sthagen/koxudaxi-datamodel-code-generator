@@ -1,4 +1,4 @@
-"""Decode webhook events and share argument, size, and timestamp checks.
+"""Decode webhook events and share argument, count, and timestamp checks.
 
 Builtin signatures and application verifiers authenticate a delivery in their own modules, so a package whose helpers
 use only one of them never loads the other's dependencies. Errors keep no key, signature, header, or body.
@@ -6,26 +6,25 @@ use only one of them never loads the other's dependencies. Errors keep no key, s
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import TYPE_CHECKING, Final, Generic, Literal, NoReturn, TypeGuard
+from typing import TYPE_CHECKING, Final, Generic, Literal, NoReturn
 
 from typing_extensions import TypeIs, TypeVar
 
-from ..client.errors import (
-    ConfigurationError,
-    is_sequence,
-)
+from ..client.errors import is_sequence
+from ..client.operations import codec_condition
+from ..client.timing import is_aware
+from ..model_codecs.media import json_value
 from ..model_codecs.unset import UNSET
-from .errors import ProtocolDataError
+from .errors import ProtocolDataError, configuration_error
 from .records import BodySelector
-from .values import MISSING, resolve
-from .webhooks import KeySet, ResolvedWebhookOptions, VerifiedWebhook, WebhookOptions
+from .values import resolve, unfit
+from .webhooks import KeySet, ResolvedWebhookOptions, VerifiedSignature, VerifiedWebhook, WebhookOptions
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from ..client.operations import InboundModelCodec
     from ..model_codecs.media import JSONValue
@@ -33,9 +32,7 @@ if TYPE_CHECKING:
 __all__ = (
     "EventDecoder",
     "EventPlan",
-    "Facts",
     "MappedEventDecoder",
-    "configuration_error",
     "decode_unsigned",
     "epoch_microseconds",
     "instant",
@@ -43,7 +40,6 @@ __all__ = (
     "received",
     "reject",
     "size",
-    "sizes",
     "within",
 )
 
@@ -52,8 +48,6 @@ T_co = TypeVar("T_co", covariant=True)
 
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _DEFAULTS: Final = ResolvedWebhookOptions(
-    max_body_bytes=8388608,
-    max_header_bytes=16384,
     max_keys=8,
     max_signatures=8,
     past_tolerance=300.0,
@@ -70,8 +64,8 @@ class _Failed(Enum):
 def _parsed(raw_body: bytes, helper_id: str) -> JSONValue:
     """Return a body's JSON value, raising ProtocolDataError with no trace of the body when it does not parse."""
     try:
-        wire: JSONValue | _Failed = json.loads(raw_body)
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        wire: JSONValue | _Failed = json_value(raw_body)
+    except (ValueError, RecursionError):
         wire = _Failed.MALFORMED
     if isinstance(wire, _Failed):
         raise ProtocolDataError(reason="malformed", helper_id=helper_id)
@@ -85,6 +79,7 @@ class EventDecoder(Generic[T_co]):
 
     def __init__(self, codec: InboundModelCodec[T_co]) -> None:
         """Keep the codec of the event's use."""
+        super().__init__()
         self._codec = codec
 
     def decode(self, raw_body: bytes, helper_id: str) -> T_co:
@@ -97,10 +92,9 @@ class EventDecoder(Generic[T_co]):
         try:
             event: T_co | _Failed = codec.decode(raw_body)
         except codec.errors as error:
-            event = _Failed.MALFORMED if codec.malformed(error) else _Failed.VALUE
+            event = _Failed(codec_condition(codec, error))
         if isinstance(event, _Failed):
-            condition: Literal["malformed", "value"] = "malformed" if event is _Failed.MALFORMED else "value"
-            raise ProtocolDataError(reason=condition, helper_id=helper_id)
+            raise ProtocolDataError(reason=event.value, helper_id=helper_id)
         return event
 
 
@@ -115,6 +109,7 @@ class MappedEventDecoder(Generic[T_co]):
 
     def __init__(self, pointer: str, events: Mapping[str, EventDecoder[T_co]]) -> None:
         """Keep the RFC 6901 pointer of the member naming the type, and the decoder of each type name."""
+        super().__init__()
         self._location = BodySelector(pointer=pointer)
         self._events = dict(events)
 
@@ -123,13 +118,7 @@ class MappedEventDecoder(Generic[T_co]):
         name = resolve(_parsed(raw_body, helper_id), self._location.pointer)
         if isinstance(name, str) and (decoder := self._events.get(name)) is not None:
             return decoder.decode(raw_body, helper_id)
-        condition: Literal["missing", "null", "type", "value"] = "type"
-        if isinstance(name, str):
-            condition = "value"
-        elif name is MISSING:
-            condition = "missing"
-        elif name is None:
-            condition = "null"
+        condition = "value" if isinstance(name, str) else unfit(name)
         raise ProtocolDataError(reason=condition, location=self._location, helper_id=helper_id)
 
 
@@ -139,22 +128,6 @@ class EventPlan(Generic[T]):
 
     helper_id: str
     event: EventDecoder[T] | MappedEventDecoder[T]
-
-
-@dataclass(frozen=True, slots=True)
-class Facts:
-    """The authenticated facts of a delivery."""
-
-    delivery_id: str | None
-    timestamp: datetime | None
-    matched_key_id: str
-
-
-def configuration_error(
-    field_path: tuple[str, ...], condition: Literal["invalid_value", "wrong_capability"], helper_id: str
-) -> ConfigurationError:
-    """Return the error of a wrong argument, by its field path."""
-    return ConfigurationError(field_path=field_path, reason=condition, helper_id=helper_id)
 
 
 def reject(
@@ -188,15 +161,11 @@ def epoch_microseconds(moment: datetime) -> int:
     return (offset.days * 86400 + offset.seconds) * 1_000_000 + offset.microseconds
 
 
-def _aware(moment: object) -> TypeGuard[datetime]:
-    return isinstance(moment, datetime) and moment.utcoffset() is not None
-
-
 def _limits(options: object, helper_id: str) -> ResolvedWebhookOptions:
     if options is None:
         return _DEFAULTS
     if not isinstance(options, WebhookOptions):
-        raise configuration_error(("options",), "invalid_value", helper_id)
+        raise configuration_error(helper_id, ("options",))
     given = {name: value for name in _OPTIONS if (value := getattr(options, name)) is not UNSET}
     return replace(_DEFAULTS, **given)
 
@@ -213,28 +182,19 @@ def local_arguments(  # ruff: ignore[too-many-arguments]
     """Refuse the first wrong argument by its field path; return now in microseconds and the resolved limits."""
     for name, valid in (("raw_body", _instance(raw_body, bytes)), ("headers", _is_pairs(headers))):
         if not valid:
-            raise configuration_error((name,), "invalid_value", helper_id)
+            raise configuration_error(helper_id, (name,))
     if not _instance(keys, KeySet):
-        raise configuration_error(("keys",), "invalid_value", helper_id)
-    if not _aware(now):
-        raise configuration_error(("now",), "invalid_value", helper_id)
+        raise configuration_error(helper_id, ("keys",))
+    if not is_aware(now):
+        raise configuration_error(helper_id, ("now",))
     limits = _limits(options, helper_id)
     return epoch_microseconds(now), limits
 
 
 def size(limit: int, observed: int, helper_id: str) -> None:
-    """Refuse an observed size or count over its limit."""
+    """Refuse an observed count over its limit."""
     if observed > limit:
         raise ProtocolDataError(reason="too_large", helper_id=helper_id)
-
-
-def sizes(
-    limits: ResolvedWebhookOptions, raw_body: bytes, headers: Sequence[tuple[str, str]], keys: int, helper_id: str
-) -> None:
-    """Refuse a body, headers, or key count over its limit, in that order."""
-    size(limits.max_body_bytes, len(raw_body), helper_id)
-    size(limits.max_header_bytes, sum(len(name) + len(value) for name, value in headers), helper_id)
-    size(limits.max_keys, keys, helper_id)
 
 
 def instant(microseconds: int) -> datetime | None:
@@ -252,7 +212,7 @@ def within(now: int, timestamp: int, limits: ResolvedWebhookOptions) -> bool:
     return (now - timestamp) * past_scale <= past * 1_000_000 and (timestamp - now) * future_scale <= future * 1_000_000
 
 
-def received(plan: EventPlan[T], raw_body: bytes, facts: Facts) -> VerifiedWebhook[T]:
+def received(plan: EventPlan[T], raw_body: bytes, facts: VerifiedSignature) -> VerifiedWebhook[T]:
     """Decode an authenticated event and return its facts without retaining delivery state."""
     return VerifiedWebhook(
         data=plan.event.decode(raw_body, plan.helper_id),
@@ -262,13 +222,12 @@ def received(plan: EventPlan[T], raw_body: bytes, facts: Facts) -> VerifiedWebho
     )
 
 
-def decode_unsigned(plan: EventPlan[T], raw_body: bytes, *, options: WebhookOptions | None = None) -> T:
-    """Decode a delivery's event without authenticating it, refusing only a body over max_body_bytes first.
+def decode_unsigned(plan: EventPlan[T], raw_body: bytes) -> T:
+    """Decode a delivery's event without authenticating it.
 
     Nothing about the delivery is verified, so the event is whatever its sender chose.
     """
     helper_id = plan.helper_id
     if not _instance(raw_body, bytes):
-        raise configuration_error(("raw_body",), "invalid_value", helper_id)
-    size(_limits(options, helper_id).max_body_bytes, len(raw_body), helper_id)
+        raise configuration_error(helper_id, ("raw_body",))
     return plan.event.decode(raw_body, helper_id)

@@ -8,6 +8,8 @@ from shutil import copyfileobj, rmtree
 from tempfile import mkdtemp
 from typing import TYPE_CHECKING, Literal
 
+from datamodel_code_generator._paths import expand_user, working_directory
+
 if TYPE_CHECKING:
     from importlib.abc import Traversable
 
@@ -23,10 +25,10 @@ class AgentSkillError(Exception):
 
 def _bundled_skill() -> Traversable:
     """Return the package resource, or the repository skill during source development."""
-    if (skill := files("datamodel_code_generator.resources").joinpath(SKILL_NAME)).is_dir():  # pragma: no cover
+    if (skill := files("datamodel_code_generator.resources").joinpath(SKILL_NAME)).is_dir():
         # The wheel E2E exercises this branch; editable/source test runs use the repository fallback.
         return skill
-    return Path(__file__).parents[2] / "skills" / SKILL_NAME  # pragma: no cover
+    return Path(__file__).parents[2] / "skills" / SKILL_NAME  # pragma: no cover - the source checkout, not the wheel
 
 
 def _skill_destination(agent: AgentName, scope: SkillScope, cwd: Path) -> Path:
@@ -44,7 +46,7 @@ def _skill_destination(agent: AgentName, scope: SkillScope, cwd: Path) -> Path:
         case "project":
             root = cwd
         case "user":
-            root = Path.home()
+            root = expand_user(Path("~"))
         case _:
             msg = f"Unsupported skill scope: {scope}"
             raise AgentSkillError(msg)
@@ -71,7 +73,7 @@ def install_agent_skill(
     cwd: Path | None = None,
 ) -> Path:
     """Install the bundled skill, replacing an existing regular directory only on request."""
-    destination = _skill_destination(agent, scope, Path.cwd() if cwd is None else cwd)
+    destination = _skill_destination(agent, scope, working_directory() if cwd is None else cwd)
     destination_exists = destination.exists() or destination.is_symlink()
     if destination_exists and not overwrite:
         msg = f"Agent skill already exists at {destination}. Re-run with --overwrite-skill to replace it."

@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import ValidationError
 
 from datamodel_code_generator.http import join_url
 from datamodel_code_generator.reference import (
     ModelResolver,
+    Reference,
     get_relative_path,
     get_singular_name,
     is_url,
     snake_to_upper_camel,
 )
+from datamodel_code_generator.types import DataType
+from tests.capabilities import needs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -38,7 +41,6 @@ if TYPE_CHECKING:
     ],
 )
 def test_get_relative_path_posix(base_path: str, target_path: str, expected: str) -> None:
-    """Test get_relative_path function on POSIX paths."""
     assert PurePosixPath(get_relative_path(PurePosixPath(base_path), PurePosixPath(target_path))) == PurePosixPath(
         expected
     )
@@ -59,10 +61,45 @@ def test_get_relative_path_posix(base_path: str, target_path: str, expected: str
     ],
 )
 def test_get_relative_path_windows(base_path: str, target_path: str, expected: str) -> None:
-    """Test get_relative_path function on Windows paths."""
     assert PureWindowsPath(
         get_relative_path(PureWindowsPath(base_path), PureWindowsPath(target_path))
     ) == PureWindowsPath(expected)
+
+
+def test_model_resolver_add_takes_the_singular_of_a_field_name() -> None:
+    """A reference added with ``singular_name`` and no ``class_name`` takes the singular of its name."""
+    assert ModelResolver().add(["#", "definitions", "pets"], "pets", singular_name=True).name == "pet"
+
+
+def test_reference_validation_refuses_a_value_that_is_no_mapping() -> None:
+    """``Reference`` leaves a value that is no mapping to Pydantic, which refuses it."""
+    with pytest.raises(ValidationError, match="Input should be a valid dictionary or instance of Reference"):
+        Reference.model_validate("Model")
+
+
+def test_reference_dict_leaves_out_the_children() -> None:
+    """Return the fields of a reference as ``dict()``, without the types that hold it."""
+    reference = Reference(path="Model", original_name="Model", name="Model")
+    DataType(reference=reference)
+
+    assert reference.dict() == {
+        "path": "Model",
+        "original_name": "Model",
+        "name": "Model",
+        "duplicate_name": None,
+        "loaded": True,
+        "source": None,
+    }
+    assert reference.dict(exclude={"path"}, exclude_none=True) == {
+        "original_name": "Model",
+        "name": "Model",
+        "loaded": True,
+    }
+
+
+def test_model_resolver_is_after_load_is_false_for_a_local_reference() -> None:
+    """A reference into the current document points to no file loaded after it."""
+    assert ModelResolver().is_after_load("#/definitions/Pet") is False
 
 
 def test_model_resolver_add_ref_with_hash() -> None:
@@ -80,7 +117,6 @@ def test_model_resolver_add_ref_without_hash() -> None:
 
 
 def test_model_resolver_add_ref_unevaluated() -> None:
-    """Test adding reference for unevaluated schema."""
     model_resolver = ModelResolver()
     reference = model_resolver.add_ref("meta/unevaluated")
     assert reference.original_name == "unevaluated"
@@ -204,7 +240,6 @@ def test_resolve_ref_with_base_url_does_not_prepend_root_id_base_path() -> None:
     resolver = ModelResolver(base_url="https://example.com/schemas/main.json")
     resolver.set_root_id("https://example.com/schemas/main.json")
 
-    # Resolve a relative ref
     result = resolver.resolve_ref("../other/schema.json")
 
     # Should resolve via join_url, not prepend root_id_base_path
@@ -216,7 +251,6 @@ def test_resolve_ref_with_base_url_nested_relative_refs() -> None:
     """Nested relative refs should resolve correctly when base_url is set."""
     resolver = ModelResolver(base_url="https://example.com/a/b/c/main.json")
 
-    # Resolve a deeply nested relative ref
     result = resolver.resolve_ref("../../other/schema.json")
 
     assert result == "https://example.com/a/other/schema.json#"
@@ -226,9 +260,7 @@ def test_resolve_ref_with_base_url_context_switch() -> None:
     """Relative refs should resolve correctly after base_url context switch."""
     resolver = ModelResolver(base_url="https://example.com/schemas/person.json")
 
-    # Switch context to a different file
     with resolver.base_url_context("https://example.com/schemas/definitions/pet.json"):
-        # Resolve a relative ref from the new context
         result = resolver.resolve_ref("../common/types.json")
 
         assert result == "https://example.com/schemas/common/types.json#"
@@ -247,7 +279,6 @@ def test_resolve_ref_local_fragment_with_base_url() -> None:
 @pytest.mark.parametrize(
     ("ref", "expected"),
     [
-        # HTTP/HTTPS URLs
         ("https://example.com/schema.json", True),
         ("http://example.com/schema.json", True),
         ("https://example.com/path/to/schema.json", True),
@@ -298,6 +329,23 @@ def test_resolve_ref_with_relative_root_id_and_base_url() -> None:
     assert result == "http://localhost:8888/schemas/v1/sub.schema.json#"
 
 
+def test_current_base_path_context_without_a_path_resolves_from_the_base_path(tmp_path: Path) -> None:
+    """Resolve from the base path inside a context entered with no path, and restore the outer path on exit."""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    (tmp_path / "shared.json").touch()
+    (nested / "shared.json").touch()
+
+    resolver = ModelResolver(base_path=tmp_path)
+    with resolver.current_base_path_context(nested):
+        assert resolver.resolve_ref("shared.json#/$defs/A") == "nested/shared.json#/$defs/A"
+        with resolver.current_base_path_context(None):
+            assert resolver.current_base_path is None
+            assert resolver.resolve_ref("shared.json#/$defs/A") == "shared.json#/$defs/A"
+        assert resolver.current_base_path == nested
+        assert resolver.resolve_ref("shared.json#/$defs/A") == "nested/shared.json#/$defs/A"
+
+
 def test_resolve_ref_caches_local_file_parts_by_base_path(tmp_path: Path) -> None:
     """Keep fragment handling separate while caching each local file path per base path."""
     first_base_path = tmp_path / "first"
@@ -340,7 +388,7 @@ def test_resolve_ref_normalizes_empty_path_as_root_fragment() -> None:
         assert resolver.resolve_ref("") == "root#"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX symlinks")
+@needs("symlinks")
 @pytest.mark.parametrize("symlink_kind", ["file", "parent"])
 def test_resolve_ref_local_file_cache_tracks_retargeted_symlinks(
     tmp_path: Path, symlink_kind: Literal["file", "parent"]
@@ -560,16 +608,12 @@ def test_resolve_path_absolute_local_ref_falls_back(
 @pytest.mark.parametrize(
     ("base_url", "ref", "expected"),
     [
-        # file:// URL joining - relative refs
         ("file:///home/user/schemas/main.json", "../common/types.json", "file:///home/user/common/types.json"),
         ("file:///home/user/schemas/main.json", "other.json", "file:///home/user/schemas/other.json"),
         ("file:///home/user/schemas/main.json", "./sub/schema.json", "file:///home/user/schemas/sub/schema.json"),
-        # file:// URL joining - absolute file:// refs
         ("file:///home/user/schemas/main.json", "file:///other/schema.json", "file:///other/schema.json"),
-        # file:// URL joining - absolute path refs (starts with /)
         ("file:///home/user/schemas/main.json", "/absolute/path.json", "file:///absolute/path.json"),
         ("file://server/share/main.json", "/absolute/path.json", "file://server/absolute/path.json"),
-        # Windows-style file:// URLs
         ("file:///C:/schemas/main.json", "../common/types.json", "file:///C:/common/types.json"),
         # UNC file:// URLs
         ("file://server/share/main.json", "../common/types.json", "file://server/share/common/types.json"),
@@ -589,7 +633,6 @@ def test_resolve_path_absolute_local_ref_falls_back(
         ("file:///a/b/main.json", "../../../other.json", "file:///other.json"),
         # Multiple .. traversal - stops at share level for UNC (min_depth=1)
         ("file://server/share/a/b/main.json", "../../../../other.json", "file://server/share/other.json"),
-        # Empty and dot segments
         ("file:///home/user/schemas/main.json", "./", "file:///home/user/schemas/"),
         ("file:///home/user/schemas/main.json", "a//b/./c.json", "file:///home/user/schemas/a/b/c.json"),
         # Fragment-only ref without fragment content (just #)

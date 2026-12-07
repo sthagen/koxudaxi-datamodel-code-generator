@@ -14,14 +14,13 @@ import yaml
 from yaml.constructor import BaseConstructor
 
 from datamodel_code_generator._source import load_yaml
-from datamodel_code_generator.util import _fast_construct_document, get_safe_loader
+from datamodel_code_generator.util import _fast_construct_document, get_pure_safe_loader, get_safe_loader
 from tests.conftest import assert_output
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _DATA_PATH = Path(__file__).parent / "data" / "yaml_fast_constructor"
-_PARITY_OUTPUT = _DATA_PATH / "parity.txt"
 _CASES: dict[str, str] = json.loads((_DATA_PATH / "cases.json").read_text(encoding="utf-8"))
 _SCHEMA_PATHS = tuple(sorted((Path(__file__).parent / "data" / "openapi").rglob("*.yaml"))) + tuple(
     sorted((Path(__file__).parent / "data" / "asyncapi").rglob("*.yaml"))
@@ -72,6 +71,19 @@ class _CustomSequence(list[Any]):  # noqa: FURB189
     """Make custom sequence construction observable in parity coverage."""
 
 
+def _without_snippet(mark: yaml.Mark | None) -> yaml.Mark | None:
+    return mark and yaml.Mark(mark.name, mark.index, mark.line, mark.column, None, None)
+
+
+def _error_message(exc: Exception) -> str:
+    """Render an error without the source snippet that only the pure-Python reader attaches to marks."""
+    if isinstance(exc, yaml.MarkedYAMLError):
+        exc = type(exc)(
+            exc.context, _without_snippet(exc.context_mark), exc.problem, _without_snippet(exc.problem_mark), exc.note
+        )
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _construct(text: str, loader_class: type, *, standard: bool) -> tuple[Any, str | None, list[tuple[str, str]]]:
     loader = loader_class(text)
     with warnings.catch_warnings(record=True) as caught:
@@ -85,7 +97,7 @@ def _construct(text: str, loader_class: type, *, standard: bool) -> tuple[Any, s
             else:
                 data, error = loader.construct_document(node), None
         except Exception as exc:  # noqa: BLE001
-            data, error = None, f"{type(exc).__name__}: {exc}"
+            data, error = None, _error_message(exc)
         finally:
             loader.dispose()
     return data, error, [(str(item.message), item.category.__name__) for item in caught]
@@ -136,7 +148,7 @@ def _parity_report(
 def _assert_parity(text: str, loader_class: type) -> None:
     standard = _construct(text, loader_class, standard=True)
     fast = _construct(text, loader_class, standard=False)
-    assert_output(_parity_report(standard, fast), _PARITY_OUTPUT)
+    assert_output(_parity_report(standard, fast))
 
 
 def test_strict_equal_handles_non_equivalent_values() -> None:
@@ -148,7 +160,6 @@ def test_strict_equal_handles_non_equivalent_values() -> None:
             f"nan_equal={_strict_equal(float('nan'), float('nan'))}",
             "",
         )),
-        _DATA_PATH / "strict_equal.txt",
     )
 
 
@@ -176,7 +187,7 @@ def test_yaml_loader_rejects_unknown_implementation() -> None:
     with pytest.raises(AssertionError) as exception_info:
         _select_yaml_loader("unknown")
 
-    assert_output(f"{type(exception_info.value).__name__}\n", _DATA_PATH / "invalid_loader.txt")
+    assert_output(f"{type(exception_info.value).__name__}\n")
 
 
 @pytest.mark.parametrize("text", _CASES.values(), ids=_CASES)
@@ -191,13 +202,12 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
 
 
 @pytest.mark.parametrize(
-    ("constructor_form", "custom_tags", "input_path", "expected_path", "error_path"),
+    ("constructor_form", "custom_tags", "input_path", "error_path"),
     [
         pytest.param(
             "return",
             ("map",),
             _DATA_PATH / "custom_return.yaml",
-            _DATA_PATH / "custom_return_map.txt",
             _DATA_PATH / "custom_error.yaml",
             id="return-map",
         ),
@@ -205,7 +215,6 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
             "return",
             ("seq",),
             _DATA_PATH / "custom_return.yaml",
-            _DATA_PATH / "custom_return_seq.txt",
             _DATA_PATH / "custom_error.yaml",
             id="return-seq",
         ),
@@ -213,7 +222,6 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
             "return",
             ("map", "seq"),
             _DATA_PATH / "custom_return.yaml",
-            _DATA_PATH / "custom_return_map_seq.txt",
             _DATA_PATH / "custom_error.yaml",
             id="return-map-seq",
         ),
@@ -221,7 +229,6 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
             "generator",
             ("map",),
             _DATA_PATH / "custom_generator.yaml",
-            _DATA_PATH / "custom_generator_map.txt",
             _DATA_PATH / "custom_error.yaml",
             id="generator-map",
         ),
@@ -229,7 +236,6 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
             "generator",
             ("seq",),
             _DATA_PATH / "custom_generator.yaml",
-            _DATA_PATH / "custom_generator_seq.txt",
             _DATA_PATH / "custom_error.yaml",
             id="generator-seq",
         ),
@@ -237,7 +243,6 @@ def test_fast_constructor_drains_nested_deferred_generators() -> None:
             "generator",
             ("map", "seq"),
             _DATA_PATH / "custom_generator.yaml",
-            _DATA_PATH / "custom_generator_map_seq.txt",
             _DATA_PATH / "custom_error.yaml",
             id="generator-map-seq",
         ),
@@ -247,7 +252,6 @@ def test_fast_constructor_preserves_custom_map_seq_constructors(  # noqa: PLR091
     constructor_form: str,
     custom_tags: tuple[str, ...],
     input_path: Path,
-    expected_path: Path,
     error_path: Path,
 ) -> None:
     """Delegate map and sequence extensions to PyYAML without changing their behavior."""
@@ -365,7 +369,7 @@ def test_fast_constructor_preserves_custom_map_seq_constructors(  # noqa: PLR091
         try:
             public_error_data, public_error_message = yaml.load(error_text, Loader=CustomMapSeqFastSafeLoader), None
         except Exception as exc:  # noqa: BLE001
-            public_error_data, public_error_message = None, f"{type(exc).__name__}: {exc}"
+            public_error_data, public_error_message = None, _error_message(exc)
     public_error = (
         public_error_data,
         public_error_message,
@@ -400,14 +404,47 @@ def test_fast_constructor_preserves_custom_map_seq_constructors(  # noqa: PLR091
             f"error_public_callback_order={standard_error_callbacks == public_error_callbacks}",
             "",
         )),
-        expected_path,
     )
 
 
-@pytest.mark.parametrize("path", _SCHEMA_PATHS, ids=lambda path: str(path.relative_to(Path(__file__).parent / "data")))
+@pytest.mark.parametrize(
+    "path", _SCHEMA_PATHS, ids=lambda path: path.relative_to(Path(__file__).parent / "data").as_posix()
+)
 def test_fast_constructor_matches_schema_fixtures(path: Path) -> None:
     """Keep the optimized C-loader path identical for every OpenAPI and AsyncAPI YAML fixture."""
     _assert_parity(path.read_text(encoding="utf-8"), get_safe_loader())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a: x\ty\n", id="plain_words"),
+        pytest.param("\ufeffa: x\ty\n", id="byte_order_mark"),
+        pytest.param("a: x\t\n", id="plain_trailing"),
+        pytest.param("a: x\t# c\n", id="plain_comment"),
+        pytest.param("a: x\n  \ty\n", id="continuation"),
+        pytest.param("a:\n    x\n  \ty\n", id="continuation_left_of_text"),
+        pytest.param("a: x\n \t\n  y\n", id="blank_line"),
+        pytest.param("a: x\u2029  y\n", id="paragraph_separator"),
+        pytest.param("a: x\n...\n", id="document_end"),
+        pytest.param("a: x\n\n---\nb: y\n", id="document_start_after_blank_line"),
+        pytest.param("a:\n  b: c\n  \td: e\n", id="tab_left_of_indentation"),
+        pytest.param("a: [x\ty, z\t]\n", id="flow"),
+        pytest.param("a:\tb\n", id="value_separator"),
+        pytest.param('a: "x"\t\n', id="quoted_trailing"),
+        pytest.param("a: &x\tb\nc: *x\t\n", id="anchor_alias"),
+        pytest.param("? x\ty\n: 1\n", id="explicit_key"),
+        pytest.param("- x\ty\n", id="sequence"),
+    ],
+)
+def test_pure_loader_reads_tabs_as_libyaml(text: str) -> None:
+    """PyYAML's own scanner reads tabs as libyaml does, so an install without libyaml reads the same data (#6592)."""
+    pure = _construct(text, get_pure_safe_loader(), standard=False)
+    data, error, _ = pure
+    assert_output(
+        _parity_report(_construct(text, get_safe_loader(), standard=False), pure)
+        + (f"error={error}\n" if error is not None else f"data={data!r}\n")
+    )
 
 
 def _fuzz_value(random_: random.Random, depth: int = 0) -> Any:
@@ -495,11 +532,9 @@ def _fuzz_documents() -> Iterator[str]:
         yield _render_fuzz_document(random_, value)
 
 
-def test_fast_constructor_fuzz_parity(tmp_path: Path) -> None:
+def test_fast_constructor_fuzz_parity() -> None:
     """Exercise generated scalars, aliases, cycles, and explicit tags with a fixed seed."""
-    expected = tmp_path / "parity.txt"
     documents = tuple(_fuzz_documents())
-    expected.write_text(_PARITY_OUTPUT.read_text(encoding="utf-8") * len(documents), encoding="utf-8")
     result = "".join(
         _parity_report(
             _construct(text, get_safe_loader(), standard=True),
@@ -507,7 +542,8 @@ def test_fast_constructor_fuzz_parity(tmp_path: Path) -> None:
         )
         for text in documents
     )
-    assert_output(result, expected)
+    assert_output(result, name="parity")
+    assert_output((_DATA_PATH / "parity.txt").read_text(encoding="utf-8") * len(documents), name="parity")
 
 
 def test_load_yaml_uses_fast_constructor() -> None:
@@ -515,4 +551,4 @@ def test_load_yaml_uses_fast_constructor() -> None:
     text = (_DATA_PATH / "load_yaml.yaml").read_text(encoding="utf-8")
     standard = _construct(text, get_safe_loader(), standard=True)
     fast = (load_yaml(text), None, [])
-    assert_output(_parity_report(standard, fast), _PARITY_OUTPUT)
+    assert_output(_parity_report(standard, fast))

@@ -14,13 +14,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.api_generation.support.backends import backend_arguments
 from tests.conftest import assert_output
 from tests.main.conftest import run_main_and_assert
 
 DATA = Path(__file__).parents[1] / "data"
 SOURCE = DATA / "generation_platform" / "client"
 PUBLICATION = SOURCE / "publication"
-EXPECTED = DATA / "expected/main/generation_platform/client/install"
 BACKENDS = (
     "pydantic_v2.BaseModel",
     "pydantic_v2.dataclass",
@@ -28,10 +28,14 @@ BACKENDS = (
     "typing.TypedDict",
     "msgspec.Struct",
 )
-CASES = [("minimal", backend) for backend in BACKENDS] + [
-    (profile, backend)
-    for profile in ("api-key", "oauth2-client-credentials", "all")
-    for backend in ("pydantic_v2.BaseModel", "dataclasses.dataclass", "msgspec.Struct")
+CASES = [
+    *(("minimal", backend) for backend in BACKENDS),
+    *(
+        (profile, backend)
+        for profile in ("api-key", "oauth2-client-credentials", "all")
+        for backend in ("pydantic_v2.BaseModel", "dataclasses.dataclass", "msgspec.Struct")
+    ),
+    ("tools-mcp", "pydantic_v2.BaseModel"),
 ]
 
 
@@ -75,9 +79,12 @@ def test_client_install(
         "--formatters",
         "builtin",
         "--disable-timestamp",
+        *backend_arguments(backend),
     ]
     if protocols := case.get("config", {}).get("protocols"):
         arguments.extend(("--client-protocols", str(tmp_path / protocols)))
+    if tools := case.get("config", {}).get("tools"):
+        arguments.extend(("--client-tools", tools))
     if operations := case.get("config", {}).get("operations"):
         arguments.extend((
             "--client-operations",
@@ -86,19 +93,16 @@ def test_client_install(
             }),
         ))
     monkeypatch.chdir(tmp_path)
-    dependency_kind = (
-        "pydantic" if backend.startswith("pydantic") else "msgspec" if backend.startswith("msgspec") else "stdlib"
-    )
-    notice = (EXPECTED / f"{profile}-{dependency_kind}-dependencies.txt").read_text(encoding="utf-8")
     run_main_and_assert(
         input_path=source,
         output_path=Path("publication_client_models.py"),
         input_file_type="openapi",
         extra_args=arguments,
         capsys=capsys,
-        expected_stderr=notice,
     )
-    command = shlex.split(notice.splitlines()[-1])
+    notice = capsys.readouterr().err
+    assert_output(notice, name="notice")
+    command = shlex.split(notice.splitlines()[1])
     subprocess.run(
         [*command, "--no-sync", "--resolution", "lowest-direct", "--python", sys.executable],
         cwd=tmp_path,
@@ -178,4 +182,4 @@ def test_client_install(
         lines.append(f"server failures {server.failures}")
     finally:
         stop_servers()
-    assert_output("\n".join(lines) + "\n", EXPECTED / f"{profile}-{dependency_kind}-served.txt")
+    assert_output("\n".join(lines) + "\n", name="served")

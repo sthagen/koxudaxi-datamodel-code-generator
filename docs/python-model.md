@@ -332,6 +332,12 @@ class Config(TypedDict):
 
 !!! tip "Fully Qualified Paths"
     You can also use fully qualified paths in `x-python-type` (e.g., `collections.defaultdict`), which are always resolved correctly regardless of the static mapping.
+    A dotted value of a `Literal` of three names or more, such as `Literal[http.HTTPStatus.OK]`, is a member, such as an
+    enum member, of what the names before it import: `from http import HTTPStatus` and `HTTPStatus.OK`, or the
+    submodule `client` of `Literal[http.client.OK]`. A msgspec `Literal` holds only None, bool, int and str values, so
+    msgspec cannot decode an enum member there, an `IntEnum` member included, while it decodes a plain constant such as
+    `Literal[http.client.HTTP_PORT]`. `msgspec.Struct` output warns about an enum member that `--input-model` or
+    `x-python-import` symbols transport, and conditionally about a dotted value, which may be either.
 
 ---
 
@@ -352,6 +358,13 @@ class Config(TypedDict):
 | Pydantic dataclasses | Uses Pydantic schema support |
 | TypedDict | Uses Pydantic TypeAdapter to derive schema |
 | Dict schemas | Treated as JSON Schema or OpenAPI based on `--input-file-type` |
+
+A field typed by a plain class that Pydantic builds only with `arbitrary_types_allowed=True` keeps that class, and
+each Pydantic v2 model that holds it, or names a type alias that holds it, gets `arbitrary_types_allowed=True` in its
+config. A root model of such a type is written `RootModel[Any]` with the class in its `root` field, since Pydantic
+builds the subscript before the config applies. A model whose `--base-class` the generator does not write takes the
+config of that base, so the base must allow arbitrary types itself. An `x-python-type` in a JSON Schema names a class
+by text only and gets no config; use `customTypePath` there.
 
 ## Limitations {#limitations}
 

@@ -2,19 +2,25 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import inspect
 import json
 import re
 import shutil
 import warnings
 from functools import partial
 from importlib.resources import files
+from operator import attrgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from datamodel_code_generator import DataModelType, Error, GenerateConfig, InvalidFileFormatError, chdir, generate
+from datamodel_code_generator.deprecations import DEPRECATIONS
 from datamodel_code_generator.enums import OpenAPIScope
 from datamodel_code_generator.format import Formatter
+from tests.api_generation.support.backends import backend_settings
+from tests.api_generation.support.generated_packages import generated_root, import_generated
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -27,6 +33,24 @@ Modules: TypeAlias = dict[tuple[str, ...], str]
 
 
 FORMATTER_FAILURE = "Ruff command failed"
+GENERATOR = Path(str(files("datamodel_code_generator")))
+NOTICES = tuple(item.message for item in DEPRECATIONS.values())
+"""The registry's notices, which name the code that called the generator rather than a file of it."""
+
+
+def generator_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    """Return the generator's own warnings and notices as report lines, and warn again of any other warning."""
+    lines: list[str] = []
+    for item in caught:
+        if (
+            item.category.__module__.startswith(GENERATOR.name)
+            or Path(item.filename).is_relative_to(GENERATOR)
+            or str(item.message).startswith(NOTICES)
+        ):
+            lines.append(f"warning {item.category.__name__}: {item.message}")
+        else:
+            warnings.warn_explicit(item.message, item.category, item.filename, item.lineno, source=item.source)
+    return lines
 
 
 def formatter_refusal(error: RuntimeError) -> str:
@@ -66,7 +90,7 @@ def model_config(output: Path | None, backend: str, options: Mapping[str, Any]) 
         "input_file_type": "openapi",
         "target_python_version": "3.11",
         "openapi_scopes": [OpenAPIScope.Schemas, OpenAPIScope.Api],
-        "output_model_type": DataModelType(backend),
+        **backend_settings(backend),
         "disable_timestamp": True,
         "formatters": [Formatter.BUILTIN],
         **options,
@@ -125,14 +149,12 @@ def generate_client(
 ) -> None:
     """Generate a client package and its `<package>_models` module under a root through generate().
 
-    The model and client settings are fixture option values.
+    The model and client settings are fixture option values. Models a fixture writes as a package (it names an
+    `output` directory, as modular references need) go to the `<package>_models` directory.
     """
-    generate(
-        source,
-        config=model_config(
-            root / f"{package}_models.py", backend, {**(model or {}), **client_options(config or {}, root, package)}
-        ),
-    )
+    options = dict(model or {})
+    output = root / (f"{package}_models" if options.pop("output", None) else f"{package}_models.py")
+    generate(source, config=model_config(output, backend, {**options, **client_options(config or {}, root, package)}))
 
 
 def client_render_call(
@@ -232,14 +254,19 @@ def _render(
         shutil.copytree(TEMPLATES, root / "builtin-sources" / "client")
         model = {**model, "custom_template_dir": root / "builtin-sources"}
     before = _files(root)
-    try:
-        _run(case, backend, root, model)
-    except Error as error:
-        written = sorted(path.as_posix() for path in _files(root) - before)
-        return [f"  Error: {error}", *([f"  files {written}"] if case.get("publish") else [])]
-    except RuntimeError as error:
-        return [f"  {formatter_refusal(error)}"]
-    lines: list[str] = []
+    refusal: list[str] | None = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        try:
+            _run(case, backend, root, model)
+        except Error as error:
+            written = sorted(path.as_posix() for path in _files(root) - before)
+            refusal = [f"  Error: {error}", *([f"  files {written}"] if case.get("publish") else [])]
+        except RuntimeError as error:
+            refusal = [f"  {formatter_refusal(error)}"]
+    lines = [f"  {line}" for line in generator_warnings(caught)]
+    if refusal is not None:
+        return [*lines, *refusal]
     for path in sorted(_outputs(root, before), key=Path.as_posix):
         if "_runtime" in path.parts:
             continue
@@ -474,29 +501,16 @@ def client_ordinary_models(case_name: str, root: Path) -> dict[str, Path]:
     return directories
 
 
-def cyclic_input_failure(error: Exception, *, source: str, pointer: str, location: tuple[int, int]) -> str:
-    """Report only the two handled cyclic-input refusals for the seven retained YAML cases.
+def cyclic_input_failure(error: Exception, *, source: str, pointer: str) -> str:
+    """Report only the handled cyclic-input refusal of the retained cyclic metadata cases.
 
-    A loader may reject the fixed anchor before the target reports the cycle, naming a document other than the
-    root input. Raw recursion errors, other parse errors, model errors, and the removed BindingCaptureError remain
-    failures.
+    Raw recursion errors, parse errors, model errors, and the removed BindingCaptureError remain failures.
     """
     refusal = f"{pointer}: The input document contains a cyclic mapping or sequence"
     if not isinstance(error, InvalidFileFormatError) and (
         str(error) == refusal or re.fullmatch(rf"{re.escape(refusal)} in '.*/{re.escape(source)}'", str(error))
     ):
         return "cyclic YAML input rejected"
-    if isinstance(error, InvalidFileFormatError):
-        original = error.original_error
-        if type(original) is Error:
-            original = original.__cause__
-        if (
-            type(original).__module__ == "_ryaml"
-            and type(original).__name__ == "InvalidYamlError"
-            and str(original) == f"recursion limit exceeded at line {location[0]} column {location[1]}"
-            and (error.source is None or Path(error.source).name == source)
-        ):
-            return "cyclic YAML input rejected"
     raise error
 
 
@@ -518,13 +532,7 @@ def client_cyclic_metadata_report(source: Path, root: Path, model: Mapping[str, 
             )
     except Error as error:
         lines.append(
-            "  "
-            + cyclic_input_failure(
-                error,
-                source=source.name,
-                pointer="/paths/~1items/get/externalDocs/extra",
-                location=(8, 21),
-            )
+            "  " + cyclic_input_failure(error, source=source.name, pointer="/paths/~1items/get/externalDocs/extra")
         )
     else:
         lines.append(f"  render returned {len(returned)} files")
@@ -537,39 +545,10 @@ def client_cyclic_metadata_report(source: Path, root: Path, model: Mapping[str, 
     return "\n".join(lines) + "\n"
 
 
-def _cyclic_reference_models(source: Path, output: Path, backend: str, case: dict[str, Any]) -> list[str]:
-    """Keep ordinary model output or the exact loader refusal of the retained cyclic reference."""
-    lines = [f"model-only {backend}"]
-    try:
-        generate(source, config=model_config(output, backend, case.get("model", {})))
-    except InvalidFileFormatError as error:
-        lines.append(
-            "  InvalidFileFormatError: "
-            + cyclic_input_failure(
-                error, source="input-cycle-reference-model.yaml", pointer="/x-cycle/self", location=(6, 10)
-            )
-        )
-        files = sorted(
-            path.relative_to(output.parent).as_posix()
-            for path in output.parent.rglob("*")
-            if path.is_file() and path.name not in {case["input"], *case.get("references", ())}
-        )
-        lines.append(f"  files {files}")
-    else:
-        lines.extend(f"  | {line}" for line in output.read_text(encoding="utf-8").splitlines())
-    return lines
-
-
 def client_input_report(case_name: str, root: Path) -> str:
     """Generate an input for each backend without and with an output, reporting diagnostics and the files left."""
     case = _case(case_name)
     lines = [f"# {case_name}"]
-    cycles = {
-        "input-cycle-dict": ("input-cycle-dict.yaml", "/x-cycle/self", (14, 10)),
-        "input-cycle-list": ("input-cycle-list.yaml", "/x-cycle/0", (14, 10)),
-        "input-cycle-mutual": ("input-cycle-mutual.yaml", "/x-outer/nested/child/back~1to~0outer/0", (15, 11)),
-        "input-cycle-reference": ("input-cycle-reference-model.yaml", "/x-cycle/self", (6, 10)),
-    }
     for backend in case["backends"]:
         for name in ("render", "generate"):
             attempt = root / backend.replace(".", "_") / name
@@ -585,14 +564,9 @@ def client_input_report(case_name: str, root: Path) -> str:
                         config=model_config(attempt / "models.py" if name == "generate" else None, backend, options),
                     )
             except Error as error:
-                if case_name in cycles:
-                    filename, pointer, location = cycles[case_name]
-                    failure = cyclic_input_failure(error, source=filename, pointer=pointer, location=location)
-                    lines.extend(("  " + failure, f"  source ../{filename}"))
-                elif not isinstance(error, InvalidFileFormatError):
-                    lines.append(f"  Error: {error}")
-                else:
+                if isinstance(error, InvalidFileFormatError):
                     raise
+                lines.append(f"  Error: {error}")
             else:
                 lines.append("  accepted")
             files = sorted(
@@ -611,12 +585,9 @@ def client_input_report(case_name: str, root: Path) -> str:
             source = shutil.copy2(SOURCE / case["input"], attempt / case["input"])
             copy_references(case, attempt)
             output = attempt / "models.py"
-            if case_name == "input-cycle-reference":
-                lines.extend(_cyclic_reference_models(source, output, backend, case))
-            else:
-                generate(source, config=model_config(output, backend, case.get("model", {})))
-                lines.append(f"model-only {backend}")
-                lines.extend(f"  | {line}" for line in output.read_text(encoding="utf-8").splitlines())
+            generate(source, config=model_config(output, backend, case.get("model", {})))
+            lines.append(f"model-only {backend}")
+            lines.extend(f"  | {line}" for line in output.read_text(encoding="utf-8").splitlines())
     return "\n".join(lines) + "\n"
 
 
@@ -665,7 +636,6 @@ def client_metadata_cycle_diagnostic_report(backend: str, root: Path, *, externa
                         error,
                         source="session-cyclic-sequence-library.yaml",
                         pointer="/path-item/get/externalDocs/extra/0",
-                        location=(5, 14),
                     )
                 )
             elif not isinstance(error, InvalidFileFormatError):
@@ -689,7 +659,7 @@ def _regenerate(source: Path, root: Path) -> list[str]:
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always", UserWarning)
         generate_client(root / "api.yaml", root, "pets", "pydantic_v2.BaseModel")
-    paths = sorted(path.relative_to(root) for path in root.rglob("*") if path.is_file())
+    paths = sorted((path.relative_to(root) for path in root.rglob("*") if path.is_file()), key=Path.as_posix)
     return [
         *(f"  file {path.as_posix()}" for path in paths if "_runtime" not in path.parts),
         f"  runtime files {sum('_runtime' in path.parts for path in paths)}",
@@ -737,3 +707,53 @@ def client_regeneration_report(root: Path) -> str:
         f"{all(_written_as_text(path, scratch) for path in files if path != extensions)}"
     )
     return "\n".join(lines).replace(root.resolve().as_posix(), "<root>") + "\n"
+
+
+def client_readme_report(case_name: str, root: Path) -> str:
+    """Run the examples a generated client's README shows before its operations as far as they run without an API.
+
+    Each example parses and imports what it imports from the generated package. A client is created with the first URL
+    the example gives, and each call the example makes of a method it reaches from the client, such as a resource's
+    method or a protocol helper's `connect` or `open`, is looked up on that client in source order, with its arguments
+    bound to the method's signature, `...` standing for each value, so that an unknown or a missing keyword fails.
+    """
+    case = _case(case_name)
+    _prepare_input(case, root)
+    _run(case, "pydantic_v2.BaseModel", root, case.get("model", {}))
+    readme = (root / PACKAGE / "README.md").read_text(encoding="utf-8").partition("\n## Operations\n")[0]
+    lines = [f"# {case_name}"]
+    with generated_root(root, PACKAGE, "models"):
+        client_class = import_generated(PACKAGE).Client
+        for index, block in enumerate(re.findall(r"^```python\n(.*?)^```$", readme, re.MULTILINE | re.DOTALL), 1):
+            tree = ast.parse(block)
+            imports = [node for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom)]
+            namespace: dict[str, Any] = {}
+            exec(compile(ast.Module(imports, []), "README.md", "exec"), namespace)
+            nodes = sorted(
+                (node for node in ast.walk(tree) if isinstance(node, ast.Constant | ast.Call)),
+                key=lambda node: (node.lineno, node.col_offset),
+            )
+            url = next(node.value for node in nodes if isinstance(node, ast.Constant) and "://" in str(node.value))
+            calls = [
+                (path, node)
+                for node in nodes
+                if isinstance(node, ast.Call) and (path := _client_attribute(node.func)) is not None
+            ]
+            found = []
+            with client_class(base_url=url) as client:
+                for path, node in calls:
+                    method = attrgetter(path)(client)
+                    keywords = [item.arg for item in node.keywords]
+                    inspect.signature(method).bind(*[...] * len(node.args), **dict.fromkeys(keywords, ...))
+                    found.append(f"client.{path}({', '.join(f'{keyword}=...' for keyword in keywords)})")
+            lines.append(f"example {index}: imports {sorted(set(namespace) - {'__builtins__'})}, calls {found}")
+    return "\n".join(lines) + "\n"
+
+
+def _client_attribute(node: ast.expr) -> str | None:
+    """Return the dotted attribute an expression reaches from the name `client`, or None for any other expression."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return ".".join(reversed(parts)) if parts and isinstance(node, ast.Name) and node.id == "client" else None

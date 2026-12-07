@@ -17,23 +17,50 @@ import httpx2
 
 from datamodel_code_generator import Error
 from tests.api_generation.scenarios.client_allowreserved import reserved_paths
+from tests.api_generation.scenarios.client_asyncapi_sockets import (
+    asyncapi_connections,
+    asyncapi_enum_tag_sends,
+    asyncapi_handshake,
+    asyncapi_handshake_models,
+    asyncapi_message_codecs,
+    asyncapi_messages,
+    asyncapi_optional_tags,
+    asyncapi_perspective,
+    asyncapi_schema_formats,
+    asyncapi_serverless,
+    asyncapi_sockets,
+    asyncapi_subclass_sends,
+    asyncapi_union_sends,
+)
+from tests.api_generation.scenarios.client_asyncapi_streams import asyncapi_event_unions, asyncapi_events
 from tests.api_generation.scenarios.client_auth_errors import auth_errors
 from tests.api_generation.scenarios.client_auth_flows import auth_flows
-from tests.api_generation.scenarios.client_auth_values import auth_values
+from tests.api_generation.scenarios.client_auth_values import auth_parameters, auth_shared_wire, auth_values
 from tests.api_generation.scenarios.client_bodies import bodies
 from tests.api_generation.scenarios.client_body_replay import body_replay, multipart_replay
 from tests.api_generation.scenarios.client_body_replay_faults import body_replay_faults
 from tests.api_generation.scenarios.client_caching import cache_backends, cache_stores, caching
+from tests.api_generation.scenarios.client_call_layers import call_layers
 from tests.api_generation.scenarios.client_compression import compression
 from tests.api_generation.scenarios.client_deadline_cleanup import deadline_cleanup
 from tests.api_generation.scenarios.client_deadline_options import deadline_options
 from tests.api_generation.scenarios.client_deadline_races import deadline_races
 from tests.api_generation.scenarios.client_deadline_streams import deadline_streams
-from tests.api_generation.scenarios.client_fields import fields, optional_models
+from tests.api_generation.scenarios.client_error_copies import error_copies
+from tests.api_generation.scenarios.client_fields import fields, optional_models, stripped_fields, stripped_nullable
 from tests.api_generation.scenarios.client_headers import headers, native_boundaries
+from tests.api_generation.scenarios.client_held_extras import held_extras
 from tests.api_generation.scenarios.client_hooks import hooks
+from tests.api_generation.scenarios.client_item_streams import item_streams
+from tests.api_generation.scenarios.client_missing_sentinel import missing_members
 from tests.api_generation.scenarios.client_mock_transport import mock_transport
-from tests.api_generation.scenarios.client_multipart import multipart, split_parts
+from tests.api_generation.scenarios.client_multipart import (
+    kinded_parts,
+    media_text_parts,
+    multipart,
+    split_parts,
+    text_files,
+)
 from tests.api_generation.scenarios.client_naming import (
     naming,
     naming_full_path,
@@ -42,12 +69,15 @@ from tests.api_generation.scenarios.client_naming import (
     naming_snake,
 )
 from tests.api_generation.scenarios.client_native import native_codec_backends, native_faults, native_wire
+from tests.api_generation.scenarios.client_nullable_enums import nullable_enums
+from tests.api_generation.scenarios.client_nullable_parameters import nullable_bodies, nullable_parameters
 from tests.api_generation.scenarios.client_oauth_client_credentials import oauth_client_credentials
 from tests.api_generation.scenarios.client_oauth_refresh import oauth_refresh
 from tests.api_generation.scenarios.client_pagination import pagination, pagination_backends, pagination_limits
 from tests.api_generation.scenarios.client_pagination_count_values import (
     pagination_count_defaults,
     pagination_count_values,
+    pagination_exact_totals,
 )
 from tests.api_generation.scenarios.client_pagination_counts import pagination_counts
 from tests.api_generation.scenarios.client_pagination_links import pagination_links
@@ -64,10 +94,17 @@ from tests.api_generation.scenarios.client_polling import polling
 from tests.api_generation.scenarios.client_polling_resume import polling_resume
 from tests.api_generation.scenarios.client_protocol_contracts import protocol_contracts
 from tests.api_generation.scenarios.client_protocol_errors import protocol_errors
-from tests.api_generation.scenarios.client_query import query
+from tests.api_generation.scenarios.client_query import bracketed, free_objects, item_or_array, query
+from tests.api_generation.scenarios.client_quoted_aliases import quoted_aliases
 from tests.api_generation.scenarios.client_raw import raw
 from tests.api_generation.scenarios.client_redirects import head_redirects, redirects
-from tests.api_generation.scenarios.client_regressions import json_decode_errors, no_success
+from tests.api_generation.scenarios.client_regressions import (
+    json_decode_errors,
+    modelless_bodies,
+    no_success,
+    route_text,
+)
+from tests.api_generation.scenarios.client_response_keys import response_keys
 from tests.api_generation.scenarios.client_retry_boundaries import retry_boundaries
 from tests.api_generation.scenarios.client_retry_calls import retry_calls
 from tests.api_generation.scenarios.client_retry_errors import retry_errors
@@ -85,7 +122,15 @@ from tests.api_generation.scenarios.client_streams import (
     streams,
 )
 from tests.api_generation.scenarios.client_streams import stream_lifetimes as event_stream_lifetimes
-from tests.api_generation.scenarios.client_unions import copied_unions, split_unions, unions
+from tests.api_generation.scenarios.client_tool_server import tool_descriptions, tool_patterns, tool_server
+from tests.api_generation.scenarios.client_tools import (
+    tool_extras,
+    tool_not_tools,
+    tool_strict,
+    tool_untrusted,
+    tools,
+)
+from tests.api_generation.scenarios.client_unions import copied_unions, enum_tag_bodies, split_unions, unions
 from tests.api_generation.scenarios.client_uploads import upload_compression, uploads, uploads_oauth
 from tests.api_generation.scenarios.client_webhook_adapters import (
     webhook_adapter_imports,
@@ -124,6 +169,12 @@ if TYPE_CHECKING:
 
 def _modules(package: ModuleType, *names: str) -> list[ModuleType]:
     return [importlib.import_module(f"{package.__name__}.{name}") for name in names]
+
+
+def _error_copies(package: ModuleType, lines: list[str]) -> None:
+    errors, responses = _modules(package, "errors", "responses")
+    protocols = _modules(package, "protocols")[0] if "ProtocolDataError" in errors.__all__ else None
+    error_copies(errors, responses, protocols, lines)
 
 
 def _pet(package: ModuleType, operation: str) -> object:
@@ -680,6 +731,7 @@ _PATHS: Final = (
         for first, second in (("", ""), ("a", ""), ("", "."), (".", ""), ("%2e", ""))
     ),
     *(("get_static", {"name": value}) for value in ("a", "..")),
+    ("get_literal", {"name": "a\\b|c^[d]?#%20"}),
 )
 
 
@@ -692,7 +744,8 @@ def paths(package: ModuleType, lines: list[str]) -> None:
     """Keep each call on its operation: a path value making its segment `.` or `..` is refused before sending.
 
     URL normalization would remove such a segment, and `%2E` is the `.` it is equivalent to, so no encoding of these
-    values reaches the operation; every other value, `...` and `.a` among them, is sent as data.
+    values reaches the operation; every other value, `...` and `.a` among them, is sent as data. Literal path text RFC
+    3986 does not allow in a path, a lone `%` among it, is sent percent-encoded, and the document's `%20` as it is.
     """
     exchange = Exchange(lines)
     with exchange.client() as http, package.Client(http_client=http) as api:
@@ -715,7 +768,7 @@ async def _async_paths(package: ModuleType, lines: list[str]) -> None:
 
 _PET: Final = json.dumps({"id": 3, "name": "fox"}).encode()
 _ERROR: Final = json.dumps({"code": 7, "message": "boom"}).encode()
-_BOMB: Final = gzip.compress(b'{"id":3,"name":"' + b"x" * (2 * 1024 * 1024) + b'"}', mtime=0)
+_BOMB: Final = gzip.compress(b'{"id":3,"name":"' + b"x" * (2 * 1024 * 1024) + b'"}', compresslevel=9, mtime=0)
 
 
 def _coded(coding: str, content: bytes, status: int = 200) -> Callable[[Any], Any]:
@@ -737,18 +790,25 @@ def codings(package: ModuleType, lines: list[str]) -> None:
     ):
         pet, trace = _pet(package, "getPet"), _trace(package)
         for label, responder in (
-            ("gzip", _coded("gzip", gzip.compress(_PET, mtime=0))),
-            ("x-gzip", _coded("X-Gzip", gzip.compress(_PET, mtime=0))),
+            ("gzip", _coded("gzip", gzip.compress(_PET, compresslevel=9, mtime=0))),
+            ("x-gzip", _coded("X-Gzip", gzip.compress(_PET, compresslevel=9, mtime=0))),
             ("deflate", _coded("deflate", zlib.compress(_PET))),
-            ("stacked", _coded("gzip, deflate", zlib.compress(gzip.compress(_PET, mtime=0)))),
+            ("stacked", _coded("gzip, deflate", zlib.compress(gzip.compress(_PET, compresslevel=9, mtime=0)))),
             ("identity", _coded("identity", _PET)),
-            ("members", _coded("gzip", gzip.compress(_PET[:5], mtime=0) + gzip.compress(_PET[5:], mtime=0))),
+            (
+                "members",
+                _coded(
+                    "gzip",
+                    gzip.compress(_PET[:5], compresslevel=9, mtime=0)
+                    + gzip.compress(_PET[5:], compresslevel=9, mtime=0),
+                ),
+            ),
             ("layers", _coded("gzip, deflate, gzip", _PET)),
             ("unknown", _coded("gzip, compress", _PET)),
-            ("truncated", _coded("gzip", gzip.compress(_PET, mtime=0)[:-4])),
-            ("corrupt", _coded("gzip", _corrupt(gzip.compress(_PET, mtime=0)))),
+            ("truncated", _coded("gzip", gzip.compress(_PET, compresslevel=9, mtime=0)[:-4])),
+            ("corrupt", _coded("gzip", _corrupt(gzip.compress(_PET, compresslevel=9, mtime=0)))),
             ("deflate trailing", _coded("deflate", zlib.compress(_PET) + b"x")),
-            ("gzip trailing", _coded("gzip", gzip.compress(_PET, mtime=0) + b"garbage")),
+            ("gzip trailing", _coded("gzip", gzip.compress(_PET, compresslevel=9, mtime=0) + b"garbage")),
         ):
             exchange.respond(responder)
             record(lines, f"coding {label}", lambda: api.pets.get_pet(petId=pet))
@@ -759,7 +819,7 @@ def codings(package: ModuleType, lines: list[str]) -> None:
         exchange.respond(
             chunked_response(
                 200,
-                gzip.compress(pets, mtime=0),
+                gzip.compress(pets, compresslevel=9, mtime=0),
                 100,
                 "application/json",
                 **{"content-encoding": "gzip", "X-Rate": "1"},
@@ -767,8 +827,8 @@ def codings(package: ModuleType, lines: list[str]) -> None:
         )
         record(lines, "coding chunked", lambda: len(api.pets.list_pets(X_Trace=trace).root))
         exchange.respond(
-            *((_coded("gzip", gzip.compress(_ERROR, mtime=0), 500),) * 3),
-            *((_coded("gzip", gzip.compress(_ERROR, mtime=0)[:-4], 500),) * 3),
+            *((_coded("gzip", gzip.compress(_ERROR, compresslevel=9, mtime=0), 500),) * 3),
+            *((_coded("gzip", gzip.compress(_ERROR, compresslevel=9, mtime=0)[:-4], 500),) * 3),
             chunked_response(302, b"moved", 5, "text/plain", **{"content-encoding": "compress"}),
             chunked_response(204, b"", 1, "text/plain", **{"content-encoding": "compress"}),
         )
@@ -787,11 +847,11 @@ async def _async_codings(package: ModuleType, exchange: Exchange, lines: list[st
     pet = _pet(package, "getPet")
     async with exchange.async_client() as http, package.AsyncClient(http_client=http) as api:
         exchange.respond(
-            _coded("gzip, deflate", zlib.compress(gzip.compress(_PET, mtime=0))),
+            _coded("gzip, deflate", zlib.compress(gzip.compress(_PET, compresslevel=9, mtime=0))),
             _coded("identity", _PET),
-            _coded("gzip", gzip.compress(_PET, mtime=0)[:-4]),
+            _coded("gzip", gzip.compress(_PET, compresslevel=9, mtime=0)[:-4]),
             injected(lambda _: httpx2.Response(200, json={"id": 3, "name": "fox"})),
-            _coded("gzip", _corrupt(gzip.compress(_PET, mtime=0))),
+            _coded("gzip", _corrupt(gzip.compress(_PET, compresslevel=9, mtime=0))),
         )
         await arecord(lines, "async coding stacked", lambda: api.pets.get_pet(petId=pet))
         await arecord(lines, "async coding identity", lambda: api.pets.get_pet(petId=pet))
@@ -840,14 +900,21 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "allowreserved-path-32": ("allowreserved-path-32", BACKENDS, reserved_paths),
     "no-success": ("no-success", BACKENDS, no_success),
     "no-success-unpack": ("no-success-unpack", BACKENDS, no_success),
+    "modelless-bodies": ("modelless-bodies", BACKENDS, modelless_bodies),
     "json-decode-errors-sse": ("streams", ("pydantic_v2.BaseModel",), json_decode_errors),
     "json-decode-errors-ndjson": ("ndjson", ("pydantic_v2.BaseModel",), json_decode_errors),
+    "route-text": ("route-text", ("pydantic_v2.BaseModel",), route_text),
+    "response-keys": ("response-keys", ("pydantic_v2.BaseModel",), response_keys),
     "pets": ("pets", ("pydantic_v2.BaseModel", "typing.TypedDict"), pets),
     "type-checking-imports": ("type-checking-imports", ("msgspec.Struct",), type_checking_pets),
     "type-checking-imports-on": ("type-checking-imports-on", ("pydantic_v2.BaseModel",), pets),
     "auth-errors": ("auth", ("pydantic_v2.BaseModel",), auth_errors),
+    "error-copies": ("pets-protocols", ("pydantic_v2.BaseModel",), _error_copies),
+    "error-copies-auth": ("auth", ("pydantic_v2.BaseModel",), _error_copies),
     "auth-values": ("auth", ("pydantic_v2.BaseModel",), auth_values),
     "auth-flows": ("auth", ("pydantic_v2.BaseModel",), auth_flows),
+    "auth-shared-wire": ("auth-shared-wire", ("pydantic_v2.BaseModel",), auth_shared_wire),
+    "auth-parameters": ("auth-parameters", ("pydantic_v2.BaseModel",), auth_parameters),
     "deadline-options": ("pets", ("pydantic_v2.BaseModel",), deadline_options),
     "deadline-cleanup": ("pets", ("pydantic_v2.BaseModel",), deadline_cleanup),
     "deadline-races": ("pets", ("pydantic_v2.BaseModel",), deadline_races),
@@ -879,13 +946,28 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "bodies": ("pets", ("pydantic_v2.BaseModel",), bodies),
     "multipart": ("media", ("pydantic_v2.BaseModel", "typing.TypedDict"), multipart),
     "multipart-split": ("multipart-split", STRUCTURAL, split_parts),
+    "multipart-split-all": ("multipart-split-all", STRUCTURAL, split_parts),
+    "multipart-kinds": ("multipart-kinds", ALL_BUT_MSGSPEC, kinded_parts),
+    "multipart-text-files": ("multipart-text-files", ("pydantic_v2.BaseModel", "msgspec.Struct"), text_files),
+    "multipart-media-text": ("multipart-media-text", ("pydantic_v2.BaseModel", "msgspec.Struct"), media_text_parts),
+    "held-extras": ("held-extras", BACKENDS[:2], held_extras),
+    "held-extras-forbid": ("held-extras-forbid", BACKENDS[:2], held_extras),
+    "held-extras-allow": ("held-extras-allow", BACKENDS[:2], held_extras),
     "headers": ("pets", ("pydantic_v2.BaseModel",), headers),
     "native-boundaries": ("native-boundaries", BACKENDS, native_boundaries),
+    "call-layers": ("call-layers", ("pydantic_v2.BaseModel",), call_layers),
+    "missing-sentinel": ("missing-sentinel", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), missing_members),
+    "nullable-enums": ("nullable-enums", ("dataclasses.dataclass", "msgspec.Struct"), nullable_enums),
+    "nullable-parameters": ("nullable-parameters", ("pydantic_v2.BaseModel",), nullable_parameters),
+    "nullable-bodies": ("nullable-parameters", BACKENDS, nullable_bodies),
     "parameter-kinds": ("parameter-kinds", BACKENDS, parameter_kinds),
     "parameter-kinds-decimal": ("parameter-kinds-decimal", BACKENDS, parameter_kinds),
     "parameter-kinds-literal": ("parameter-kinds-literal", BACKENDS, parameter_kinds),
     "parameter-kinds-strict": ("parameter-kinds-strict", BACKENDS, parameter_kinds),
     "query": ("pets", ("pydantic_v2.BaseModel",), query),
+    "item-or-array": ("parameter-item-or-array", ("pydantic_v2.BaseModel", "msgspec.Struct"), item_or_array),
+    "query-free-objects": ("query-free-objects", ("pydantic_v2.BaseModel", "msgspec.Struct"), free_objects),
+    "deep-object-brackets": ("deep-object-brackets", ("pydantic_v2.BaseModel", "msgspec.Struct"), bracketed),
     "signatures": ("pets", BACKENDS, signatures),
     "signatures-unpack": ("pets-unpack", BACKENDS, signatures),
     "keywords": ("keywords", ("pydantic_v2.BaseModel",), keywords),
@@ -893,7 +975,9 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "naming-snake": ("naming-snake", ("pydantic_v2.BaseModel",), naming_snake),
     "naming-parent-prefixed": ("naming-parent-prefixed", ("pydantic_v2.BaseModel",), naming_parent_prefixed),
     "naming-full-path": ("naming-full-path", ("pydantic_v2.BaseModel",), naming_full_path),
+    "naming-enclosing-model": ("naming-enclosing-model", ("pydantic_v2.BaseModel",), naming_full_path),
     "naming-primary-first": ("naming-primary-first", ("pydantic_v2.BaseModel",), naming_primary_first),
+    "naming-definitions-first": ("naming-definitions-first", ("pydantic_v2.BaseModel",), naming_primary_first),
     "hooks": ("pets", ("pydantic_v2.BaseModel",), hooks),
     "webhook-contracts": ("pets-protocols", BACKENDS, webhook_contracts),
     "webhook-errors": ("pets-protocols", ("pydantic_v2.BaseModel",), webhook_errors),
@@ -908,6 +992,7 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "pagination-querystring": ("pagination-querystring", ("pydantic_v2.BaseModel",), pagination_querystring),
     "pagination-count-values": ("pagination-counts", ALL_BUT_MSGSPEC, pagination_count_values),
     "pagination-count-defaults": ("pagination-counts", BACKENDS, pagination_count_defaults),
+    "pagination-exact-totals": ("pagination-counts", ("pydantic_v2.BaseModel",), pagination_exact_totals),
     "pagination-counts": ("pagination-counts", ("pydantic_v2.BaseModel",), pagination_counts),
     "pagination-links": ("pagination-links", ("pydantic_v2.BaseModel",), pagination_links),
     "pagination-resume": ("pagination-resume", BACKENDS, pagination_resume),
@@ -925,7 +1010,49 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "ndjson-backends": ("ndjson", BACKENDS, ndjson_backends),
     "stream-resume": ("stream-resume", ("pydantic_v2.BaseModel",), stream_resume),
     "ndjson-split": ("ndjson-split", STRUCTURAL, ndjson_split),
+    "item-streams": ("item-streams", ("pydantic_v2.BaseModel", "dataclasses.dataclass"), item_streams),
+    "cross-module-quoted-alias": ("cross-module-quoted-alias", STRUCTURAL, quoted_aliases),
     "sockets": ("sockets", ("pydantic_v2.BaseModel",), sockets),
+    "asyncapi-sockets": ("asyncapi-market-v3", ("pydantic_v2.BaseModel", "dataclasses.dataclass"), asyncapi_sockets),
+    "asyncapi-perspective": ("asyncapi-perspective", ("pydantic_v2.BaseModel",), asyncapi_perspective),
+    "tools": ("tools", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), tools),
+    "tools-extras": ("tools-extras", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), tool_extras),
+    "tools-strict": ("tools-strict", ("pydantic_v2.dataclass",), tool_strict),
+    "tools-untrusted": ("tools-untrusted", ("pydantic_v2.BaseModel",), tool_untrusted),
+    "tools-not-tools": ("tools-not-tools", ("pydantic_v2.BaseModel",), tool_not_tools),
+    "tools-mcp": ("tools-mcp", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), tool_server),
+    "tools-mcp-adversarial": ("tools-mcp-adversarial", ("pydantic_v2.BaseModel",), tool_descriptions),
+    "tools-mcp-untrusted": ("tools-mcp-untrusted", ("pydantic_v2.BaseModel",), tool_descriptions),
+    "tools-mcp-patterns": ("tools-mcp-patterns", ("pydantic_v2.BaseModel",), tool_patterns),
+    "asyncapi-serverless": ("asyncapi-serverless", ("pydantic_v2.BaseModel",), asyncapi_serverless),
+    "asyncapi-schema-formats": ("asyncapi-schema-formats", ("pydantic_v2.BaseModel",), asyncapi_schema_formats),
+    "asyncapi-message-codecs": ("asyncapi-message-codecs", ("pydantic_v2.BaseModel",), asyncapi_message_codecs),
+    "asyncapi-handshake-models": ("asyncapi-handshake-models", ("pydantic_v2.BaseModel",), asyncapi_handshake_models),
+    "asyncapi-messages": (
+        "asyncapi-messages",
+        ("pydantic_v2.BaseModel", "dataclasses.dataclass", "typing.TypedDict"),
+        asyncapi_messages,
+    ),
+    "asyncapi-optional-tags": (
+        "asyncapi-optional-tags",
+        ("pydantic_v2.BaseModel", "dataclasses.dataclass"),
+        asyncapi_optional_tags,
+    ),
+    "asyncapi-union-sends": ("asyncapi-messages-aliases", ("pydantic_v2.BaseModel",), asyncapi_union_sends),
+    "asyncapi-subclass-sends": (
+        "asyncapi-messages",
+        ("pydantic_v2.BaseModel", "pydantic_v2.dataclass", "msgspec.Struct"),
+        asyncapi_subclass_sends,
+    ),
+    "asyncapi-enum-tag-sends": ("asyncapi-messages-enums", ("typing.TypedDict",), asyncapi_enum_tag_sends),
+    "asyncapi-handshake": ("asyncapi-handshake", ("pydantic_v2.BaseModel", "msgspec.Struct"), asyncapi_handshake),
+    "asyncapi-connections": (
+        "asyncapi-connections",
+        ("pydantic_v2.BaseModel", "typing.TypedDict"),
+        asyncapi_connections,
+    ),
+    "asyncapi-events": ("asyncapi-events", ("pydantic_v2.BaseModel", "msgspec.Struct"), asyncapi_events),
+    "asyncapi-event-unions": ("asyncapi-events", ("pydantic_v2.BaseModel",), asyncapi_event_unions),
     "protocol-errors": ("pets-protocols", ("pydantic_v2.BaseModel",), protocol_errors),
     "cache": ("caching", ("pydantic_v2.BaseModel",), caching),
     "cache-stores": ("caching-oauth", ("pydantic_v2.BaseModel",), cache_stores),
@@ -936,6 +1063,12 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "fields": ("fields", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass", "msgspec.Struct"), fields),
     "fields-structural": ("fields-structural", ("dataclasses.dataclass", "typing.TypedDict"), fields),
     "fields-unpack": ("fields-unpack", ("pydantic_v2.BaseModel",), fields),
+    "fields-strip": ("fields-strip", ("pydantic_v2.BaseModel", "dataclasses.dataclass"), stripped_fields),
+    "fields-strip-nullable": (
+        "fields-strip-nullable",
+        ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"),
+        stripped_nullable,
+    ),
     "fields-optional-models": (
         "fields-optional-models",
         ("pydantic_v2.BaseModel", "dataclasses.dataclass", "msgspec.Struct"),
@@ -950,6 +1083,7 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     "webhook-adapter-imports": ("webhooks-unsigned", ("pydantic_v2.BaseModel",), webhook_adapter_imports),
     "unions": ("unions", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), unions),
     "unions-tagged": ("unions-tagged", ("msgspec.Struct",), unions),
+    "unions-mapped": ("unions-mapped", BACKENDS, unions),
     "unions-legacy": ("unions-legacy", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), unions),
     "unions-split": ("unions-split", ("pydantic_v2.BaseModel", "pydantic_v2.dataclass"), split_unions),
     "discriminator-copies": (
@@ -959,6 +1093,21 @@ SCENARIOS: Final[dict[str, tuple[str, tuple[str, ...], Callable[[ModuleType, lis
     ),
     "discriminator-variants": ("discriminator-variants", ("typing.TypedDict",), copied_unions),
     "discriminator-reuse": ("discriminator-reuse", ("typing.TypedDict", "dataclasses.dataclass"), copied_unions),
+    "discriminator-values": (
+        "discriminator-values",
+        ("typing.TypedDict", "dataclasses.dataclass", "pydantic_v2.BaseModel"),
+        unions,
+    ),
+    "discriminator-values-unmapped": (
+        "discriminator-values-unmapped",
+        ("typing.TypedDict", "dataclasses.dataclass"),
+        unions,
+    ),
+    "discriminator-enum-bodies": (
+        "discriminator-values",
+        ("typing.TypedDict", "dataclasses.dataclass"),
+        enum_tag_bodies,
+    ),
 }
 
 

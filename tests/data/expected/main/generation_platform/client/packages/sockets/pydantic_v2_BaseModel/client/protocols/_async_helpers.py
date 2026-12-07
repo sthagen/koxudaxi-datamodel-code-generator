@@ -22,6 +22,7 @@ class AsyncProtocolHelpers:
 
     def __init__(self, core: AsyncClientCore_1) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = AsyncClientCore.from_client(core)
 
     @cached_property
@@ -45,6 +46,7 @@ class AsyncRoomsProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -58,6 +60,7 @@ class AsyncFeedProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -71,6 +74,7 @@ class AsyncSecureProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -84,6 +88,7 @@ class AsyncRoomsChatWebsocket:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     def connect(
@@ -93,7 +98,9 @@ class AsyncRoomsChatWebsocket:
         since: int | UNSET = UNSET,
         ws_options: WSOptions | None = None,
         options: RequestOptions | None = None,
-    ) -> AbstractAsyncContextManager[AsyncWebSocketSession[models.ClientMessage, models.ServerMessage]]:
+    ) -> AbstractAsyncContextManager[
+        AsyncWebSocketSession[models.ClientMessage, models.ServerMessage]
+    ]:
         """Open the WebSocket of GET /rooms/{room}/socket for an async with block once its handshake got a valid 101."""
         return aconnect_socket(
             self._core,
@@ -109,6 +116,7 @@ class AsyncFeedTextWebsocket:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     def connect(
@@ -132,6 +140,7 @@ class AsyncSecureChatWebsocket:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     def connect(

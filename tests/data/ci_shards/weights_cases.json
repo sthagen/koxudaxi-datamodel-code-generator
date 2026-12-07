@@ -14,11 +14,18 @@
       [
         "--profile",
         "3.14",
+        "--write-recipe",
+        "recipe.json"
+      ],
+      [
+        "--profile",
+        "3.14",
         "1",
         "1"
       ]
     ],
-    "dump": "3.14"
+    "dump": "3.14",
+    "recipe": "recipe.json"
   },
   "record-missing-provenance": {
     "runs": [
@@ -51,7 +58,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -60,7 +67,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -69,7 +76,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -78,7 +85,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -87,7 +94,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -96,7 +103,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         },
@@ -105,7 +112,7 @@
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
           "slow": {}
         }
@@ -120,16 +127,17 @@
   },
   "missing-profile": {
     "weights": {
-      "version": 3,
+      "version": 4,
       "profiles": {
         "3.14": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         }
       }
     },
@@ -142,64 +150,71 @@
   },
   "invalid-profile": {
     "weights": {
-      "version": 3,
+      "version": 4,
       "profiles": {
         "3.10": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.11": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.12": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.13": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.14": {
-          "files": []
+          "files": [],
+          "fast": {}
         },
         "windows": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "macos": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         }
       }
     },
@@ -233,66 +248,73 @@
   },
   "empty-maps": {
     "weights": {
-      "version": 3,
+      "version": 4,
       "profiles": {
         "3.10": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.11": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.12": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.13": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "3.14": {
           "files": {},
           "nodes": {},
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "windows": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         },
         "macos": {
           "files": {
             "tests/test_new.py": 1
           },
           "nodes": {
-            "tests/main/test_payload_validation.py::test_new": 1
+            "tests/main/test_shape_families.py::test_new": 1
           },
-          "slow": {}
+          "slow": {},
+          "fast": {}
         }
       }
     },
@@ -311,7 +333,7 @@
         "1",
         "1",
         "--exclude",
-        "tests/main/test_payload_validation.py"
+        "tests/main/test_shape_families.py"
       ],
       [
         "--profile",
@@ -330,5 +352,130 @@
         "tests"
       ]
     ]
+  },
+  "record-median": {
+    "runs": [
+      [
+        "--profile",
+        "3.14",
+        "--junit",
+        "junit/default.xml",
+        "--junit",
+        "junit/slower.xml",
+        "--junit",
+        "junit/no-split.xml",
+        "--run-id",
+        "41,42,43",
+        "--sha",
+        "abc123"
+      ]
+    ],
+    "dump": "3.14"
+  },
+  "unmeasured-tests": {
+    "weights": {
+      "version": 4,
+      "profiles": {
+        "3.10": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "3.11": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "3.12": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "3.13": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "3.14": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "3.15": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "windows": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "macos": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        },
+        "e2e": {
+          "files": {
+            "tests/test_new.py": 1
+          },
+          "nodes": {
+            "tests/main/test_shape_families.py::test_new": 1
+          },
+          "slow": {},
+          "fast": {}
+        }
+      }
+    },
+    "runs": [
+      [
+        "--profile",
+        "3.14",
+        "--write-recipe",
+        "recipe.json"
+      ]
+    ],
+    "recipe": "recipe.json"
   }
 }

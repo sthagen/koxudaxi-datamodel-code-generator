@@ -9,7 +9,6 @@ from datamodel_code_generator.types import DataType
 
 
 def test_root_model_type_alias() -> None:
-    """Test RootModelTypeAlias generates type alias format."""
     root_model = RootModelTypeAlias(
         fields=[
             DataModelFieldBase(
@@ -27,7 +26,6 @@ def test_root_model_type_alias() -> None:
 
 
 def test_root_model_type_alias_with_union() -> None:
-    """Test RootModelTypeAlias with union type."""
     root_model = RootModelTypeAlias(
         fields=[
             DataModelFieldBase(
@@ -43,7 +41,6 @@ def test_root_model_type_alias_with_union() -> None:
 
 
 def test_root_model_type_alias_with_optional() -> None:
-    """Test RootModelTypeAlias with optional type."""
     root_model = RootModelTypeAlias(
         fields=[
             DataModelFieldBase(

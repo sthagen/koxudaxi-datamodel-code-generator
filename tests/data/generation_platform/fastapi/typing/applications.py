@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, FastAPI, Request, params
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import PlainTextResponse
 from fastapi.routing import APIRoute
-from secured_models import FieldPetsGetResponse
+from secured_models import PetsGetResponse
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
+from typing_extensions import override
 
 from secured import (
     AsyncAuthorize,
@@ -24,7 +25,7 @@ from secured import (
     validation_error_handler,
 )
 from secured.routers import pets, public
-from secured.services import PetsService, UntaggedService
+from secured.services import PetsService, DefaultService
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,8 @@ def record(request: Request) -> None:
 
 
 class Pets(PetsService[User]):
-    def list_pets(self, *, principal: User) -> FieldPetsGetResponse:
+    @override
+    def list_pets(self, *, principal: User) -> PetsGetResponse:
         return store[principal.name]
 
 
@@ -71,22 +73,26 @@ class Public:
         return None
 
 
-class Untagged(UntaggedService[User]):
+class Default(DefaultService[User]):
+    @override
     async def get_maybe(self, *, principal: User | None, principal_1: str | None) -> PlainTextResponse:
         name = "anonymous" if principal is None else principal.name
         return PlainTextResponse(name if principal_1 is None else principal_1)
 
+    @override
     def put_pet(self, *, principal: object, petId: int) -> HTTPResult[None]:
         return HTTPResult(204, headers={"x-pet": f"{principal} {petId}"})
 
+    @override
     def get_session(self, *, principal: User) -> None:
         del principal
 
+    @override
     async def get_custom(self, *, principal: User) -> None:
         del principal
 
 
-store: dict[str, FieldPetsGetResponse] = {}
+store: dict[str, PetsGetResponse] = {}
 admin_pets: PetsService[Admin] = Pets()
 authorizer: Authorize[User] = authorize
 async_authorizer: AsyncAuthorize[Admin] = authorize_async
@@ -95,7 +101,7 @@ operation_dependencies: OperationDependencies = {"list_pets": dependencies}
 app: FastAPI = create_app(
     pets=Pets(),
     public=Public(),
-    untagged=Untagged(),
+    default=Default(),
     authorize=authorizer,
     operation_dependencies=operation_dependencies,
     prefix="/api",
@@ -113,9 +119,9 @@ app: FastAPI = create_app(
     strict_content_type=False,
 )
 router: APIRouter = build_router(
-    pets=Pets(),  # ty: ignore[invalid-argument-type]
+    pets=Pets(),
     public=Public(),
-    untagged=Untagged(),  # ty: ignore[invalid-argument-type]
+    default=Default(),
     authorize=async_authorizer,
 )
 pets_router: APIRouter = pets.build_router(pets=Pets(), authorize=authorizer)

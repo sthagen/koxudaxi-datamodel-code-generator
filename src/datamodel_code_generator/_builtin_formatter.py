@@ -8,26 +8,44 @@ import sys
 import tokenize
 from collections import defaultdict
 from enum import IntEnum
+from functools import partial
 from io import StringIO
-from typing import TYPE_CHECKING, Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeGuard, cast
 
-from datamodel_code_generator.util import load_toml
+from datamodel_code_generator._builtin_line_split import format_logical_line, iter_fexpr_spans, str_width
+from datamodel_code_generator._constraint_applicability import json_integer
+from datamodel_code_generator._format_types import (
+    DEFAULT_KNOWN_FIRST_PARTY,
+    DEFAULT_LINE_LENGTH,
+    MAX_TOP_LEVEL_BLANK_LINES,
+    STRING_PREFIX_PATTERN,
+    PythonVersionMin,
+)
+from datamodel_code_generator._module_paths import relative_level
+from datamodel_code_generator._python_decorator import string_token_spans
+from datamodel_code_generator._python_syntax import (
+    aliased,
+    from_import,
+    module_import,
+    normalize_newlines,
+)
+from datamodel_code_generator._python_target_names import target_stdlib_module_names
+from datamodel_code_generator._target_unicode import (
+    NEWEST_TARGET,
+    HostIdentifiers,
+    host_identifiers,
+    is_upper,
+    lower,
+    target_pattern,
+)
+from datamodel_code_generator.util import _find_pyproject_toml, load_toml
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Set as AbstractSet
     from pathlib import Path
-    from typing import Protocol
 
-    class PythonVersion(Protocol):
-        @property
-        def version_key(self) -> tuple[int, int]:
-            raise NotImplementedError
-
-    class _SourceLocationNode(Protocol):
-        lineno: int
-        end_lineno: int | None
-        col_offset: int
-        end_col_offset: int | None
+    from datamodel_code_generator._format_types import PythonVersion
 
 
 class _AliasSortCategory(IntEnum):
@@ -44,26 +62,35 @@ class _ImportCategory(IntEnum):
     LOCAL = 4
 
 
-DEFAULT_LINE_LENGTH = 88
-DEFAULT_KNOWN_FIRST_PARTY = frozenset({"datamodel_code_generator", "tests"})
-MAX_TOP_LEVEL_BLANK_LINES = 2
-MAX_SHORT_DEFAULT_OVERFLOW = 13
-LONG_TARGET_PREFIX_LENGTH = 30
-TYPE_ALIAS_INLINE_ARGUMENT_COUNT = 2
-STRING_PREFIX_PATTERN = re.compile(r"(?i)^([rubf]*)(\"\"\"|'''|\"|')")
+class _ImportNames(NamedTuple):
+    """How import sorting reads names: with lent letters given back, by the case rules of the target."""
+
+    restore: Callable[[str], str] = str
+    python_version: PythonVersion | None = None
+
+
+_PLAIN_NAMES = _ImportNames()
+
+_DIGIT_RUN = re.compile(r"(\d+)")
+_NaturalKey: TypeAlias = "tuple[tuple[str | int, ...], str]"
+
+
+def _natural_key(text: str) -> _NaturalKey:
+    """Order ``text`` like isort's ``naturally``: digit runs compare as numbers, the text itself breaks ties."""
+    return tuple(int(part) if part.isdigit() else part for part in _DIGIT_RUN.split(text)), text
+
+
+_DEF_PREFIXES = ("class ", "def ", "async def ")
 PEP695_TYPE_ALIAS_START_PATTERN = re.compile(r"^(?P<indent>\s*)type\s+(?P<target>[A-Za-z_]\w*(?:\[.*?\])?)\s*=")
+_PEP695_IDENTIFIER_TYPE_ALIAS_START = r"^(?P<indent>\s*)type\s+(?P<target>(?#identifier)(?:\[.*?\])?)\s*="
 PEP695_TYPE_ALIAS_PLACEHOLDER = "__datamodel_codegen_builtin_type_alias__"
-_SOURCE_LINES_CACHE: list[tuple[str, list[str]]] = []
 
 
 def _split_python_lines(source: str) -> list[str]:
     """Split physical Python lines while preserving Unicode separators."""
     if not source:
         return []
-    if "\r" in source:
-        source = source.replace("\r\n", "\n").replace("\r", "\n")
-
-    lines = source.split("\n")
+    lines = normalize_newlines(source).split("\n")
     if lines[-1]:
         return lines
     lines.pop()
@@ -71,23 +98,32 @@ def _split_python_lines(source: str) -> list[str]:
 
 
 def _is_valid_builtin_line_length(line_length: Any) -> TypeGuard[int]:
-    return isinstance(line_length, int) and not isinstance(line_length, bool) and line_length > 0
+    return json_integer(line_length) and line_length > 0
 
 
 def _line_indent(line: str) -> str:
     return line[: len(line) - len(line.lstrip())]
 
 
-def _indent_first_line(lines: Sequence[str], indent: str) -> Iterator[str]:
-    return (f"{indent}{line}" if index == 0 else line for index, line in enumerate(lines))
+def _check_builtin_line_length(line_length: Any, is_valid: Callable[[Any], bool]) -> None:
+    """Reject an explicit line length that ``is_valid``, the caller's module global, does not accept."""
+    if line_length is not None and not is_valid(line_length):
+        msg = "builtin_format_line_length must be a positive integer"
+        raise ValueError(msg)
 
 
-def _find_pyproject_toml(settings_path: Path) -> Path | None:
-    for path in (settings_path, *settings_path.parents):
-        pyproject_toml = path / "pyproject.toml"
-        if pyproject_toml.is_file():
-            return pyproject_toml
-    return None
+def _load_builtin_tool_config(
+    settings_path: Path,
+    find_pyproject_toml: Callable[[Path], Path | None],
+    load: Callable[[Path], dict[str, Any]],
+) -> dict[str, Any]:
+    """Return the ``[tool]`` table of the nearest pyproject.toml, empty when there is none.
+
+    The finder and loader are the caller's module globals, so a patch of either module's names applies.
+    """
+    if (pyproject_toml_path := find_pyproject_toml(settings_path)) is None:
+        return {}
+    return load(pyproject_toml_path).get("tool", {})
 
 
 def _get_builtin_line_length(
@@ -95,16 +131,11 @@ def _get_builtin_line_length(
     explicit_line_length: int | None = None,
     tool_config: Mapping[str, Any] | None = None,
 ) -> int:
+    _check_builtin_line_length(explicit_line_length, _is_valid_builtin_line_length)
     if explicit_line_length is not None:
-        if _is_valid_builtin_line_length(explicit_line_length):
-            return explicit_line_length
-        msg = "builtin_format_line_length must be a positive integer"
-        raise ValueError(msg)
-
+        return explicit_line_length
     if tool_config is None:
-        if (pyproject_toml_path := _find_pyproject_toml(settings_path)) is None:
-            return DEFAULT_LINE_LENGTH
-        tool_config = load_toml(pyproject_toml_path).get("tool", {})
+        tool_config = _load_builtin_tool_config(settings_path, _find_pyproject_toml, load_toml)
 
     datamodel_codegen_config = tool_config.get("datamodel-codegen", {})
     ruff_config = tool_config.get("ruff", {})
@@ -127,9 +158,7 @@ def _get_builtin_known_first_party(
     tool_config: Mapping[str, Any] | None = None,
 ) -> frozenset[str]:
     if tool_config is None:
-        if (pyproject_toml_path := _find_pyproject_toml(settings_path)) is None:
-            return DEFAULT_KNOWN_FIRST_PARTY
-        tool_config = load_toml(pyproject_toml_path).get("tool", {})
+        tool_config = _load_builtin_tool_config(settings_path, _find_pyproject_toml, load_toml)
 
     isort_config = tool_config.get("isort", {})
     known_first_party = isort_config.get("known_first_party", [])
@@ -148,9 +177,7 @@ def _get_builtin_string_normalization(
         return True
 
     if tool_config is None:
-        if (pyproject_toml_path := _find_pyproject_toml(settings_path)) is None:
-            return False
-        tool_config = load_toml(pyproject_toml_path).get("tool", {})
+        tool_config = _load_builtin_tool_config(settings_path, _find_pyproject_toml, load_toml)
 
     black_config = tool_config.get("black", {})
     skip_black_string_normalization = black_config.get("skip-string-normalization")
@@ -161,7 +188,7 @@ def _get_builtin_string_normalization(
 
 def _format_alias(alias: ast.alias) -> str:
     if alias.asname:
-        return f"{alias.name} as {alias.asname}"
+        return aliased(alias.name, alias.asname)
     return alias.name
 
 
@@ -171,32 +198,40 @@ def _alias_imported_name(alias: str) -> str:
     return alias
 
 
-def _alias_sort_key(alias: str) -> tuple[_AliasSortCategory, str]:
-    name = _alias_imported_name(alias)
-    if name.isupper():
+def _alias_sort_key(alias: str, names: _ImportNames = _PLAIN_NAMES) -> tuple[_AliasSortCategory, _NaturalKey]:
+    name = names.restore(_alias_imported_name(alias))
+    target = names.python_version
+    if len(name) > 1 and is_upper(name, target):
         category = _AliasSortCategory.CONSTANT
-    elif name[:1].isupper():
+    elif is_upper(name[:1], target):
         category = _AliasSortCategory.CLASS
     else:
         category = _AliasSortCategory.OTHER
-    return category, name.lower()
+    return category, _natural_key(lower(name, target))
 
 
-def _format_from_import(module: str, aliases: list[str], line_length: int) -> str:
-    line = f"from {module} import {', '.join(aliases)}"
-    if len(line) <= line_length and "*" not in aliases:
+def _format_from_import(module: str, aliases: list[str], line_length: int, restore: Callable[[str], str] = str) -> str:
+    """Lay out one ``from`` import as isort does: a star import stays a statement of its own, before the other names."""
+    if "*" in aliases:
+        rest = [alias for alias in aliases if alias != "*"]
+        star = from_import(module, ["*"])
+        return f"{star}\n{_format_from_import(module, rest, line_length, restore)}" if rest else star
+    line = from_import(module, aliases)
+    if str_width(restore(line)) <= line_length:
         return line
     imports = "\n".join(f"    {alias}," for alias in aliases)
     return f"from {module} import (\n{imports}\n)"
 
 
-def _import_category(module: str, level: int, known_first_party: frozenset[str]) -> _ImportCategory:
+def _import_category(
+    module: str, level: int, known_first_party: frozenset[str], python_version: PythonVersion | None = None
+) -> _ImportCategory:
     if module == "__future__":
         return _ImportCategory.FUTURE
     if level:
         return _ImportCategory.LOCAL
     top_level_module = module.split(".", 1)[0]
-    if top_level_module in sys.stdlib_module_names:
+    if top_level_module in target_stdlib_module_names((python_version or PythonVersionMin).version_key):
         return _ImportCategory.STANDARD_LIBRARY
     if top_level_module in known_first_party:
         return _ImportCategory.FIRST_PARTY
@@ -219,12 +254,17 @@ def _has_comment_token(line: str) -> bool:
         return "#" in line
 
 
-def _needs_pep695_type_alias_placeholders(python_version: PythonVersion | None) -> bool:
+def _pep695_type_alias_start(line: str) -> re.Match[str] | None:
+    """Match the start of a type statement named with any identifier, or the letters lent for its characters."""
     return (
-        python_version is not None
-        and python_version.version_key >= (3, 12)
-        and (3, 10) <= sys.version_info[:2] < (3, 12)
-    )
+        PEP695_TYPE_ALIAS_START_PATTERN
+        if line.isascii()
+        else target_pattern(_PEP695_IDENTIFIER_TYPE_ALIAS_START, NEWEST_TARGET)
+    ).match(line)
+
+
+def _needs_pep695_type_alias_placeholders(python_version: PythonVersion | None) -> bool:
+    return python_version is not None and python_version.version_key >= (3, 12) and sys.version_info[:2] < (3, 12)
 
 
 def _pep695_type_alias_statement_end(lines: list[str], start_index: int) -> int:
@@ -250,7 +290,7 @@ def _replace_pep695_type_aliases_with_placeholders(code: str) -> str:
     line_index = 0
     while line_index < len(lines):
         line = lines[line_index]
-        if not PEP695_TYPE_ALIAS_START_PATTERN.match(line):
+        if not _pep695_type_alias_start(line):
             line_index += 1
             continue
 
@@ -283,52 +323,33 @@ def _parse_builtin_code_with_source_validity(
         return None, False
 
 
-def _parse_builtin_code(code: str, python_version: PythonVersion | None) -> ast.Module | None:
-    return _parse_builtin_code_with_source_validity(code, python_version)[0]
-
-
 def _format_import_node_without_reordering(
     node: ast.Import | ast.ImportFrom,
     lines: list[str],
     known_first_party: frozenset[str] = DEFAULT_KNOWN_FIRST_PARTY,
+    names: _ImportNames = _PLAIN_NAMES,
 ) -> tuple[_ImportCategory, str]:
     end_lineno = node.end_lineno or node.lineno
-    raw_import = "\n".join(lines[node.lineno - 1 : end_lineno])
-    return _import_node_category(node, known_first_party), raw_import
+    indent = _line_indent(lines[node.lineno - 1])
+    raw_import = "\n".join(line.removeprefix(indent) for line in lines[node.lineno - 1 : end_lineno])
+    return _import_node_category(node, known_first_party, names), raw_import
 
 
-def _import_node_category(node: ast.Import | ast.ImportFrom, known_first_party: frozenset[str]) -> _ImportCategory:
+def _import_node_category(
+    node: ast.Import | ast.ImportFrom, known_first_party: frozenset[str], names: _ImportNames = _PLAIN_NAMES
+) -> _ImportCategory:
     match node:
         case ast.Import():
-            return min(_import_category(alias.name, 0, known_first_party) for alias in node.names)
+            return min(
+                _import_category(names.restore(alias.name), 0, known_first_party, names.python_version)
+                for alias in node.names
+            )
         case ast.ImportFrom():
-            return _import_category(node.module or "", node.level, known_first_party)
+            return _import_category(
+                names.restore(node.module or ""), node.level, known_first_party, names.python_version
+            )
     msg = f"Unsupported import node: {type(node).__name__}"
     raise TypeError(msg)
-
-
-def _format_import_node(
-    node: ast.Import | ast.ImportFrom,
-    line_length: int,
-    known_first_party: frozenset[str] = DEFAULT_KNOWN_FIRST_PARTY,
-) -> tuple[_ImportCategory, str]:
-    category = _import_node_category(node, known_first_party)
-    match node:
-        case ast.Import():
-            lines = [f"import {_format_alias(alias)}" for alias in sorted(node.names, key=lambda alias: alias.name)]
-            return category, "\n".join(lines)
-        case ast.ImportFrom():
-            module = "." * node.level + (node.module or "")
-            if any(alias.asname is not None for alias in node.names):
-                lines = [
-                    _format_from_import(module, [_format_alias(alias)], line_length)
-                    for alias in sorted(node.names, key=lambda alias: _alias_sort_key(_format_alias(alias)))
-                ]
-                return category, "\n".join(lines)
-
-            aliases = sorted((_format_alias(alias) for alias in node.names), key=_alias_sort_key)
-            return category, _format_from_import(module, aliases, line_length)
-    raise AssertionError  # pragma: no cover
 
 
 def _from_import_key(node: ast.ImportFrom) -> tuple[int, str]:
@@ -343,47 +364,53 @@ def _modules_with_aliased_imports(import_nodes: list[ast.Import | ast.ImportFrom
     }
 
 
-def _can_merge_from_imports(node: ast.ImportFrom, aliased_modules: set[tuple[int, str]]) -> bool:
-    return node.level == 0 and _from_import_key(node) not in aliased_modules
-
-
 def _iter_aliased_from_import_lines(
     module: str,
     aliases: list[tuple[int, str, bool]],
     line_length: int,
-) -> Iterator[str]:
-    sorted_aliases = sorted(aliases, key=lambda item: _alias_sort_key(item[1]))
+    names: _ImportNames = _PLAIN_NAMES,
+) -> Iterator[tuple[int, str]]:
+    """Keep aliased names, and plain names also imported under an alias, on their own lines like isort.
+
+    Each line comes with the index of the import its names come from.
+    """
+    sorted_aliases = sorted(aliases, key=lambda item: _alias_sort_key(item[1], names))
+    renamed = {_alias_imported_name(alias) for _, alias, is_aliased in aliases if is_aliased}
     chunk: list[str] = []
-    chunk_group: int | None = None
+    chunk_group = -1
     for group_index, alias, is_aliased in sorted_aliases:
-        if is_aliased:
+        if is_aliased or alias in renamed:
             if chunk:
-                yield _format_from_import(module, chunk, line_length)
+                yield chunk_group, _format_from_import(module, chunk, line_length, names.restore)
                 chunk = []
-                chunk_group = None
-            yield _format_from_import(module, [alias], line_length)
+            yield group_index, _format_from_import(module, [alias], line_length, names.restore)
             continue
 
         if chunk and chunk_group != group_index:
-            yield _format_from_import(module, chunk, line_length)
+            yield chunk_group, _format_from_import(module, chunk, line_length, names.restore)
             chunk = []
         chunk.append(alias)
         chunk_group = group_index
 
     if chunk:
-        yield _format_from_import(module, chunk, line_length)
+        yield chunk_group, _format_from_import(module, chunk, line_length, names.restore)
 
 
-def _import_line_sort_key(line: str) -> tuple[int, int, str, int, str, str]:
+def _import_line_sort_key(
+    line: str, names: _ImportNames = _PLAIN_NAMES
+) -> tuple[int, int, _NaturalKey, int, _NaturalKey, _NaturalKey]:
+    line = names.restore(line)
+    target = names.python_version
+    line_key = _natural_key(lower(line, target))
     if not line.startswith("from "):
-        return 0, 0, line.lower(), 0, "", line
+        return 0, 0, line_key, 0, _natural_key(""), line_key
 
     module, _, imported = line.removeprefix("from ").partition(" import ")
-    relative_level = len(module) - len(module.lstrip("."))
-    alias_category, alias_name = _alias_sort_key(imported.split(",", 1)[0].strip())
-    if relative_level:
-        return 1, -relative_level, module[relative_level:].lower(), int(alias_category), alias_name, line.lower()
-    return 1, 0, module.lower(), int(alias_category), alias_name, line.lower()
+    level, relative_module = relative_level(module)
+    alias_category, alias_name = _alias_sort_key(imported.removeprefix("(").split(",", 1)[0].strip(), names)
+    if level:
+        return 1, -level, _natural_key(lower(relative_module, target)), int(alias_category), alias_name, line_key
+    return 1, 0, _natural_key(lower(module, target)), int(alias_category), alias_name, line_key
 
 
 def _build_builtin_import_block(
@@ -391,50 +418,81 @@ def _build_builtin_import_block(
     line_length: int,
     lines: list[str],
     known_first_party: frozenset[str],
+    names: _ImportNames = _PLAIN_NAMES,
+    *,
+    comments_above: Mapping[int, list[str]] | None = None,
 ) -> str:
-    categorized_lines: defaultdict[_ImportCategory, set[str]] = defaultdict(set)
-    grouped_from_imports: defaultdict[tuple[_ImportCategory, int, str], set[str]] = defaultdict(set)
-    aliased_from_imports: defaultdict[tuple[_ImportCategory, int, str], list[tuple[int, str, bool]]] = defaultdict(list)
+    """Sort, merge and group the imports as isort does.
+
+    ``comments_above`` maps the index of an import to the comment lines right above it, which stay above the line it
+    becomes, after a blank line when an import comes before it, as black puts one after an import.
+    """
+    categorized_lines: defaultdict[_ImportCategory, list[str]] = defaultdict(list)
+    grouped_from_imports: defaultdict[tuple[_ImportCategory, str], list[str]] = defaultdict(list)
+    aliased_from_imports: defaultdict[tuple[_ImportCategory, str], list[tuple[int, str, bool]]] = defaultdict(list)
     aliased_modules = _modules_with_aliased_imports(import_nodes)
+    line_comments: defaultdict[str, list[str]] = defaultdict(list)
+    module_comments: defaultdict[tuple[_ImportCategory, str], list[str]] = defaultdict(list)
+    comments_above = comments_above or {}
 
     for node_index, node in enumerate(import_nodes):
+        comments = comments_above.get(node_index, ())
         if _has_inline_comment(lines, node):
-            category, raw_import = _format_import_node_without_reordering(node, lines, known_first_party)
-            categorized_lines[category].add(raw_import)
+            category, raw_import = _format_import_node_without_reordering(node, lines, known_first_party, names)
+            categorized_lines[category].append(raw_import)
+            line_comments[raw_import].extend(comments)
             continue
 
-        if isinstance(node, ast.ImportFrom) and _from_import_key(node) in aliased_modules:
-            module = "." * node.level + (node.module or "")
-            category = _import_category(node.module or "", node.level, known_first_party)
+        if isinstance(node, ast.Import):
             for alias in node.names:
-                aliased_from_imports[category, node.level, module].append((
-                    node_index,
-                    _format_alias(alias),
-                    alias.asname is not None,
-                ))
+                category = _import_category(names.restore(alias.name), 0, known_first_party, names.python_version)
+                categorized_lines[category].append(import_line := module_import(_format_alias(alias)))
+                line_comments[import_line].extend(comments)
+                comments = ()
             continue
 
-        if isinstance(node, ast.ImportFrom) and _can_merge_from_imports(node, aliased_modules):
-            module = node.module or ""
-            category = _import_category(module, node.level, known_first_party)
-            for alias in node.names:
-                grouped_from_imports[category, node.level, module].add(_format_alias(alias))
-            continue
+        module = "." * node.level + (node.module or "")
+        category = _import_node_category(node, known_first_party, names)
+        if _from_import_key(node) in aliased_modules:
+            aliased_from_imports[category, module].extend(
+                (node_index, _format_alias(alias), alias.asname is not None) for alias in node.names
+            )
+        else:
+            grouped_from_imports[category, module].extend(_format_alias(alias) for alias in node.names)
+            module_comments[category, module].extend(comments)
 
-        category, import_line = _format_import_node(node, line_length, known_first_party)
-        categorized_lines[category].add(import_line)
+    for (category, module), aliases in grouped_from_imports.items():
+        categorized_lines[category].append(
+            import_line := _format_from_import(
+                module,
+                sorted(dict.fromkeys(aliases), key=lambda alias: _alias_sort_key(alias, names)),
+                line_length,
+                names.restore,
+            )
+        )
+        line_comments[import_line].extend(module_comments[category, module])
+    for (category, module), aliases in aliased_from_imports.items():
+        commented = set(comments_above)
+        for node_index, import_line in _iter_aliased_from_import_lines(module, aliases, line_length, names):
+            categorized_lines[category].append(import_line)
+            if node_index in commented:
+                line_comments[import_line].extend(comments_above[node_index])
+                commented.discard(node_index)
 
-    for (category, _level, module), aliases in grouped_from_imports.items():
-        categorized_lines[category].add(_format_from_import(module, sorted(aliases, key=_alias_sort_key), line_length))
-    for (category, _level, module), aliases in aliased_from_imports.items():
-        for import_line in _iter_aliased_from_import_lines(module, aliases, line_length):
-            categorized_lines[category].add(import_line)
-
-    groups = [
-        "\n".join(sorted(categorized_lines[category], key=_import_line_sort_key))
-        for category in sorted(categorized_lines)
-    ]
+    groups = (
+        _import_group(categorized_lines[category], line_comments, names) for category in sorted(categorized_lines)
+    )
     return "\n\n".join(group for group in groups if group)
+
+
+def _import_group(import_lines: list[str], line_comments: Mapping[str, list[str]], names: _ImportNames) -> str:
+    """Sort the import lines of one section, each after its comments, with a blank line before comments after a line."""
+    group: list[str] = []
+    for import_line in sorted(dict.fromkeys(import_lines), key=lambda line: _import_line_sort_key(line, names)):
+        if comments := line_comments.get(import_line):
+            group.extend(("", *comments) if group else comments)
+        group.append(import_line)
+    return "\n".join(group)
 
 
 def _is_name_or_attr(node: ast.AST, name: str) -> bool:
@@ -443,1599 +501,623 @@ def _is_name_or_attr(node: ast.AST, name: str) -> bool:
     return isinstance(node, ast.Attribute) and node.attr == name
 
 
-def _is_type_checking_if(node: ast.AST) -> TypeGuard[ast.If]:
-    return isinstance(node, ast.If) and _is_name_or_attr(node.test, "TYPE_CHECKING")
-
-
-def _splitlines_no_ff(source: str) -> list[str]:
-    """Split source lines like the Python parser, without form-feed splitting."""
-    index = 0
-    lines: list[str] = []
-    next_line = ""
-    while index < len(source):
-        character = source[index]
-        next_line += character
-        index += 1
-
-        if character == "\r" and index < len(source) and source[index] == "\n":
-            next_line += "\n"
-            index += 1
-        if character in "\r\n":
-            lines.append(next_line)
-            next_line = ""
-
-    if next_line:
-        lines.append(next_line)
-    return lines
-
-
-def _source_lines(source: str) -> list[str]:
-    if _SOURCE_LINES_CACHE:
-        cached_source, cached_lines = _SOURCE_LINES_CACHE[0]
-        if source is cached_source or source == cached_source:
-            return cached_lines
-
-    lines = _splitlines_no_ff(source)
-    _SOURCE_LINES_CACHE[:] = [(source, lines)]
-    return lines
-
-
-def _source_segment_from_cached_lines(source: str, node: ast.AST) -> str | None:
-    if not (
-        hasattr(node, "lineno")
-        and hasattr(node, "end_lineno")
-        and hasattr(node, "col_offset")
-        and hasattr(node, "end_col_offset")
-    ):
-        return None
-
-    location_node = cast("_SourceLocationNode", node)
-    lineno = location_node.lineno
-    end_lineno = location_node.end_lineno
-    col_offset = location_node.col_offset
-    end_col_offset = location_node.end_col_offset
-    if end_lineno is None or end_col_offset is None:
-        return None
-
-    lineno -= 1
-    end_lineno -= 1
-
-    lines = _source_lines(source)
-    if end_lineno == lineno:
-        return lines[lineno].encode()[col_offset:end_col_offset].decode()
-
-    first = lines[lineno].encode()[col_offset:].decode()
-    last = lines[end_lineno].encode()[:end_col_offset].decode()
-    return "".join([first, *lines[lineno + 1 : end_lineno], last])
-
-
-def _source_segment(source: str, node: ast.AST) -> str:
-    return _source_segment_from_cached_lines(source, node) or ast.unparse(node)
-
-
-def _inline_source_segment(source: str, node: ast.AST) -> str:
-    if isinstance(node, ast.Lambda):
-        return re.sub(r"^lambda\s+:", "lambda:", ast.unparse(node))
-    return _source_segment(source, node)
-
-
-def _format_call_argument(keyword: ast.keyword, source: str) -> str:
-    if keyword.arg is None:
-        return f"**{_source_segment(source, keyword.value)}"
-    return f"{keyword.arg}={_inline_source_segment(source, keyword.value)}"
-
-
-def _format_nested_literal(
-    node: ast.AST,
-    indent: str,
-    source: str,
-    line_length: int,
-    *,
-    preserve_dict_trailing_comma: bool = False,
-) -> str | None:
-    match node:
-        case ast.Dict(keys=[_, *_]):
-            return _format_dict_literal(
-                node,
-                indent,
-                source,
-                line_length,
-                preserve_trailing_comma=preserve_dict_trailing_comma,
-            )
-        case ast.Tuple(elts=[_, *_]):
-            return _format_tuple_literal(node, indent, source, line_length)
-        case ast.Subscript() if _is_mapping_of_annotated(node):
-            return _format_subscript_value(node, indent, line_length, source)
-    return None
-
-
-def _format_dict_literal(
-    dict_node: ast.Dict,
-    indent: str,
-    source: str,
-    line_length: int = DEFAULT_LINE_LENGTH,
-    *,
-    preserve_trailing_comma: bool = False,
-) -> str:
-    entries: list[str] = []
-    entry_indent = f"{indent}    "
-    has_trailing_comma = len(dict_node.keys) > 1 or (
-        preserve_trailing_comma and _source_segment(source, dict_node).rstrip()[:-1].rstrip().endswith(",")
-    )
-    for key, value in zip(dict_node.keys, dict_node.values, strict=True):
-        trailing_comma = "," if has_trailing_comma else ""
-        if key is None:
-            entries.append(f"{entry_indent}**{_source_segment(source, value)}{trailing_comma}")
-            continue
-
-        key_source = _source_segment(source, key)
-        value_source = _source_segment(source, value)
-        entry = f"{entry_indent}{key_source}: {value_source}{trailing_comma}"
-        if (
-            len(entry) > line_length
-            and (
-                nested_literal := _format_nested_literal(
-                    value,
-                    entry_indent,
-                    source,
-                    line_length,
-                    preserve_dict_trailing_comma=preserve_trailing_comma,
-                )
-            )
-            is not None
-        ):
-            nested_lines = _split_python_lines(nested_literal)
-            entries.append(f"{entry_indent}{key_source}: {nested_lines[0]}")
-            entries.extend(nested_lines[1:-1])
-            entries.append(f"{nested_lines[-1]}{trailing_comma}")
-        else:
-            entries.append(entry)
-    return "{\n" + "\n".join(entries) + f"\n{indent}}}"
-
-
-def _format_tuple_literal(
-    tuple_node: ast.Tuple,
-    indent: str,
-    source: str,
-    line_length: int = DEFAULT_LINE_LENGTH,
-) -> str:
-    element_indent = f"{indent}    "
-    elements: list[str] = []
-    for element in tuple_node.elts:
-        element_source = _source_segment(source, element)
-        if "\n" not in element_source and len(f"{element_indent}{element_source},") <= line_length:
-            elements.append(f"{element_indent}{element_source},")
-            continue
-        if (
-            nested_literal := _format_nested_literal(
-                element,
-                element_indent,
-                source,
-                line_length,
-                preserve_dict_trailing_comma=True,
-            )
-        ) is None:
-            elements.append(f"{element_indent}{element_source},")
-            continue
-        nested_lines = _split_python_lines(nested_literal)
-        elements.extend(_indent_first_line(nested_lines, element_indent))
-        elements[-1] = f"{elements[-1]},"
-    return "(\n" + "\n".join(elements) + f"\n{indent})"
-
-
-def _format_list_literal(list_node: ast.List, indent: str, source: str) -> str:
-    element_indent = f"{indent}    "
-    has_trailing_comma = len(list_node.elts) > 1
-    elements = "\n".join(
-        f"{element_indent}{_source_segment(source, element)}{',' if has_trailing_comma else ''}"
-        for element in list_node.elts
-    )
-    return f"[\n{elements}\n{indent}]"
-
-
-def _split_escaped_string_literal(content: str, max_length: int) -> list[str]:
-    chunks: list[str] = []
-    remaining = content
-    while len(remaining) > max_length:
-        split_index = remaining.rfind(" ", 0, max_length + 1)
-        if split_index <= 0:
-            split_index = max_length
-            if remaining[split_index - 1] == "\\":
-                split_index -= 1
-        chunks.append(remaining[:split_index])
-        remaining = remaining[split_index:]
-    chunks.append(remaining)
-    return chunks
-
-
-def _format_wrapped_string_literal(value: str, indent: str, line_length: int) -> str:
-    value_repr = repr(value)
-    quote = value_repr[0]
-    escaped = value_repr[1:-1] if quote in {"'", '"'} and value_repr.endswith(quote) else value_repr
-    literal_indent = f"{indent}    "
-    max_content_length = line_length - len(literal_indent) - 2
-    literal_lines = "\n".join(
-        f"{literal_indent}{quote}{chunk}{quote}" for chunk in _split_escaped_string_literal(escaped, max_content_length)
-    )
-    return f"(\n{literal_lines}\n{indent})"
-
-
-def _format_call_argument_for_block(
-    keyword: ast.keyword,
-    indent: str,
-    line_length: int,
-    source: str,
-    *,
-    wrap_string_literal: bool,
-) -> str:
-    if keyword.arg is None:
-        return f"**{_source_segment(source, keyword.value)}"
-    argument = f"{keyword.arg}={_inline_source_segment(source, keyword.value)}"
-    if len(f"{indent}{argument}") <= line_length:
-        return argument
-
-    formatted_argument = argument
-    match keyword.value:
-        case ast.Constant(value=str() as value) if wrap_string_literal:
-            formatted_argument = f"{keyword.arg}={_format_wrapped_string_literal(value, indent, line_length)}"
-        case ast.Dict() as value:
-            formatted_argument = f"{keyword.arg}={_format_dict_literal(value, indent, source, line_length)}"
-        case ast.Lambda(body=ast.Call() as value):
-            formatted_value = _format_call(
-                value,
-                indent,
-                line_length,
-                source,
-                wrap_string_literal=wrap_string_literal,
-            )
-            formatted_argument = f"{keyword.arg}=lambda: {formatted_value}"
-        case ast.Call() as value:
-            formatted_value = _format_call(
-                value,
-                indent,
-                line_length,
-                source,
-                wrap_string_literal=wrap_string_literal,
-            )
-            formatted_argument = f"{keyword.arg}={formatted_value}"
-    return formatted_argument
-
-
-def _format_call(  # noqa: PLR0913
-    call: ast.Call,
-    indent: str,
-    line_length: int,
-    source: str,
-    *,
-    force_trailing_comma: bool = False,
-    wrap_string_literal: bool = False,
-) -> str:
-    call_name = _source_segment(source, call.func)
-    arguments = [_source_segment(source, argument) for argument in call.args]
-    continuation_indent = f"{indent}    "
-    arguments.extend(
-        _format_call_argument_for_block(
-            keyword,
-            continuation_indent,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-        for keyword in call.keywords
-    )
-    if not arguments:
-        return f"{call_name}()"
-
-    joined_arguments = ", ".join(arguments)
-    if "\n" not in joined_arguments and len(f"{continuation_indent}{joined_arguments}") <= line_length:
-        return f"{call_name}(\n{continuation_indent}{joined_arguments}\n{indent})"
-
-    has_trailing_comma = force_trailing_comma or len(arguments) > 1
-    argument_lines = "\n".join(
-        f"{continuation_indent}{argument}{',' if has_trailing_comma else ''}" for argument in arguments
-    )
-    return f"{call_name}(\n{argument_lines}\n{indent})"
-
-
-def _format_constrained_call(call: ast.Call, indent: str, line_length: int, source: str) -> str:
-    call_name = _source_segment(source, call.func)
-    arguments = [_source_segment(source, argument) for argument in call.args]
-    arguments.extend(_format_call_argument(keyword, source) for keyword in call.keywords)
-    if not arguments:
-        return f"{call_name}()"
-
-    inline_call = f"{call_name}({', '.join(arguments)})"
-    if len(f"{indent}{inline_call}") <= line_length:
-        return inline_call
-
-    continuation_indent = f"{indent}    "
-    has_trailing_comma = len(arguments) > 1
-    argument_lines = "\n".join(
-        f"{continuation_indent}{argument}{',' if has_trailing_comma else ''}" for argument in arguments
-    )
-    return f"{call_name}(\n{argument_lines}\n{indent})"
-
-
-def _is_call(node: ast.AST | None, name: str) -> TypeGuard[ast.Call]:
-    return isinstance(node, ast.Call) and _is_name_or_attr(node.func, name)
-
-
-def _has_attribute_root(node: ast.AST, name: str) -> bool:
-    while isinstance(node, ast.Attribute):
-        node = node.value
-    return isinstance(node, ast.Name) and node.id == name
-
-
-def _is_datetime_module_call(node: ast.AST | None) -> TypeGuard[ast.Call]:
-    return isinstance(node, ast.Call) and _has_attribute_root(node.func, "datetime_module")
-
-
-def _is_annotated(node: ast.AST) -> TypeGuard[ast.Subscript]:
-    return isinstance(node, ast.Subscript) and (
-        _is_name_or_attr(node.value, "Annotated") or _is_name_or_attr(node.value, "Annotated_aliased")
-    )
-
-
-def _is_mapping_of_annotated(node: ast.AST) -> TypeGuard[ast.Subscript]:
-    match node:
-        case ast.Subscript(value=value, slice=ast.Tuple(elts=[key, _])):
-            return _is_annotated(key) and any(_is_name_or_attr(value, name) for name in ("dict", "Dict", "Mapping"))
-    return False
-
-
-def _is_list_of_annotated(node: ast.AST) -> TypeGuard[ast.Subscript]:
-    return isinstance(node, ast.Subscript) and _is_name_or_attr(node.value, "list") and _is_annotated(node.slice)
-
-
-def _is_string_constant(node: ast.AST) -> TypeGuard[ast.Constant]:
+def _is_string_constant(node: ast.AST | None) -> TypeGuard[ast.Constant]:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
-def _is_union(node: ast.AST) -> TypeGuard[ast.Subscript]:
-    return isinstance(node, ast.Subscript) and _is_name_or_attr(node.value, "Union")
-
-
-def _is_optional(node: ast.AST) -> TypeGuard[ast.Subscript]:
-    return isinstance(node, ast.Subscript) and _is_name_or_attr(node.value, "Optional")
-
-
-_CONSTRAINED_CALL_NAMES = frozenset({"conbytes", "condecimal", "confloat", "conint", "conlist", "conset", "constr"})
-
-
-def _is_constrained_string_call(node: ast.AST | None) -> TypeGuard[ast.Call]:
-    return _is_call(node, "constr")
-
-
-def _is_constrained_call(node: ast.AST | None) -> TypeGuard[ast.Call]:
-    return any(_is_call(node, name) for name in _CONSTRAINED_CALL_NAMES)
-
-
-def _contains_constrained_string_call(node: ast.AST) -> bool:
-    return any(_is_constrained_string_call(child) for child in ast.walk(node))
-
-
-def _contains_annotated(node: ast.AST) -> bool:
-    return any(_is_annotated(child) for child in ast.walk(node))
-
-
-def _contains_list_of_annotated(node: ast.AST) -> bool:
-    return any(_is_list_of_annotated(child) for child in ast.walk(node))
-
-
-def _is_simple_union_annotation(node: ast.AST) -> bool:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _is_simple_union_annotation(node.left) and _is_simple_union_annotation(node.right)
-    return isinstance(node, ast.Name | ast.Attribute) or (isinstance(node, ast.Constant) and node.value is None)
-
-
-def _should_format_constrained_call_union(
-    annotation: ast.AST,
-    value: ast.AST | None,
-    annotation_prefix: str,
-    line_length: int,
-    source: str,
-) -> TypeGuard[ast.BinOp]:
-    if not isinstance(annotation, ast.BinOp) or not isinstance(annotation.op, ast.BitOr) or value is None:
-        return False
-    if not (_is_constrained_call(annotation.left) or _is_constrained_call(annotation.right)):
-        return False
-    constrained_call = annotation.left if _is_constrained_call(annotation.left) else annotation.right
-    return (
-        not _is_call(value, "Field")
-        or len(annotation_prefix) > line_length
-        or len(_source_segment(source, constrained_call)) > line_length - 24
-    )
-
-
-def _can_parenthesize_field_value(annotation: ast.AST, target: str) -> bool:
-    if isinstance(annotation, ast.BinOp):
-        return False
-    if _is_constrained_string_call(annotation):
-        return target != "root"
-    return not _contains_constrained_string_call(annotation)
-
-
-def _should_format_union_annotation(
-    annotation: ast.AST,
-    value: ast.AST | None,
-    target_prefix: str,
-    annotation_prefix: str,
-    line_length: int,
-) -> TypeGuard[ast.BinOp]:
-    return (
-        isinstance(annotation, ast.BinOp)
-        and isinstance(annotation.op, ast.BitOr)
-        and value is not None
-        and not (isinstance(value, ast.Constant) and isinstance(value.value, str))
-        and (
-            (
-                len(annotation_prefix) > line_length
-                and (_contains_annotated(annotation) or _is_simple_union_annotation(annotation))
-            )
-            or _contains_list_of_annotated(annotation)
-            or (
-                len(f"{annotation_prefix} = {ast.unparse(value)}") > line_length
-                and len(target_prefix) > LONG_TARGET_PREFIX_LENGTH
-                and (_contains_annotated(annotation) or _is_simple_union_annotation(annotation))
-            )
-            or (
-                len(f"{annotation_prefix} = (") > line_length
-                and (_contains_annotated(annotation) or _is_simple_union_annotation(annotation))
-            )
-        )
-    )
-
-
-def _iter_bit_or_elements(node: ast.AST) -> list[ast.AST]:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return [*_iter_bit_or_elements(node.left), *_iter_bit_or_elements(node.right)]
-    return [node]
-
-
-def _format_bit_or_element(
-    element: ast.AST,
-    indent: str,
-    line_length: int,
-    source: str,
-    prefix: str = "",
-) -> list[str]:
-    element_source = _source_segment(source, element)
-    if not isinstance(element, ast.Subscript) or len(f"{indent}{prefix}{element_source}") <= line_length:
-        return [f"{indent}{prefix}{element_source}"]
-    if _is_mapping_of_annotated(element):
-        lines = _split_python_lines(_format_subscript_value(element, indent, line_length, source))
-        return list(_indent_first_line(lines, f"{indent}{prefix}"))
-
-    value = _source_segment(source, element.value)
-    elements = _iter_subscript_elements(element)
-    trailing_comma = isinstance(element.slice, ast.Tuple)
-    formatted_lines = [f"{indent}{prefix}{value}["]
-    formatted_lines.extend(
-        f"{indent}    {_source_segment(source, subscript_element)}{',' if trailing_comma else ''}"
-        for subscript_element in elements
-    )
-    formatted_lines.append(f"{indent}]")
-    return formatted_lines
-
-
-def _format_bit_or_elements(annotation: ast.BinOp, indent: str, line_length: int, source: str) -> list[str]:
-    elements = _iter_bit_or_elements(annotation)
-    formatted_elements = _format_bit_or_element(elements[0], indent, line_length, source)
-    for element in elements[1:]:
-        formatted_elements.extend(_format_bit_or_element(element, indent, line_length, source, "| "))
-    return formatted_elements
-
-
-def _format_parenthesized_bit_or_annotation(
-    annotation: ast.BinOp,
-    indent: str,
-    line_length: int,
-    source: str,
-) -> str:
-    annotation_source = _source_segment(source, annotation)
-    if len(f"{indent}    {annotation_source}") <= line_length:
-        formatted_annotation = f"{indent}    {annotation_source}"
-    else:
-        formatted_annotation = "\n".join(_format_bit_or_elements(annotation, f"{indent}    ", line_length, source))
-    return f"(\n{formatted_annotation}\n{indent})"
-
-
-def _should_format_field_bit_or_annotation_assignment(
-    statement: ast.AnnAssign,
-    field_prefix: str,
-    annotation: str,
-    line_length: int,
-) -> bool:
-    value_node = statement.value
-    if (
-        not isinstance(statement.annotation, ast.BinOp)
-        or not isinstance(statement.annotation.op, ast.BitOr)
-        or not _is_call(value_node, "Field")
-    ):
-        return False
-
-    return len(f"{field_prefix}{annotation} = (") > line_length
-
-
-def _should_format_field_bit_or_value_assignment(
-    statement: ast.AnnAssign,
-    value_prefix: str,
-    line_length: int,
-    source: str,
-) -> bool:
-    value_node = statement.value
-    if (
-        not isinstance(statement.annotation, ast.BinOp)
-        or not isinstance(statement.annotation.op, ast.BitOr)
-        or not _is_call(value_node, "Field")
-    ):
-        return False
-
-    call_start = f"{_source_segment(source, value_node.func)}("
-    return len(f"{value_prefix}{call_start}") > line_length and len(f"{value_prefix}(") <= line_length
-
-
-def _format_parenthesized_field_value(
-    statement: ast.AnnAssign,
-    value_prefix: str,
-    line_length: int,
-    source: str,
-    *,
-    wrap_string_literal: bool,
-) -> str:
-    value_node = statement.value
-    assert _is_call(value_node, "Field")
-    indent = value_prefix[: len(value_prefix) - len(value_prefix.lstrip())]
-    value = _source_segment(source, value_node)
-    if len(f"{indent}    {value}") <= line_length:
-        return f"{value_prefix}(\n{indent}    {value}\n{indent})"
-
-    formatted_value = _format_call(
-        value_node,
-        f"{indent}    ",
-        line_length,
-        source,
-        wrap_string_literal=wrap_string_literal,
-    )
-    return f"{value_prefix}(\n{indent}    {formatted_value}\n{indent})"
-
-
-def _should_format_string_bit_or_annotation_assignment(
-    statement: ast.AnnAssign,
-    field_prefix: str,
-    annotation: str,
-    line_length: int,
-    source: str,
-) -> bool:
-    return (
-        isinstance(statement.annotation, ast.BinOp)
-        and isinstance(statement.annotation.op, ast.BitOr)
-        and isinstance(statement.value, ast.Constant)
-        and isinstance(statement.value.value, str)
-        and len(f"{field_prefix}{annotation} = {_source_segment(source, statement.value)}") > line_length
-        and len(f"{field_prefix}{annotation} = (") > line_length
-    )
-
-
-def _format_bit_or_annotation_assignment(
-    statement: ast.AnnAssign,
-    field_prefix: str,
-    line_length: int,
-    source: str,
-) -> str:
-    value_node = statement.value
-    assert isinstance(statement.annotation, ast.BinOp)
-    assert value_node is not None
-    indent = field_prefix[: len(field_prefix) - len(field_prefix.lstrip())]
-    value = _source_segment(source, value_node)
-    formatted_annotation = _format_parenthesized_bit_or_annotation(
-        statement.annotation,
-        indent,
-        line_length,
-        source,
-    )
-    return f"{field_prefix}{formatted_annotation} = {value}"
-
-
-def _iter_subscript_elements(node: ast.Subscript) -> list[ast.AST]:
-    if isinstance(node.slice, ast.Tuple):
-        return list(node.slice.elts)
-    return [node.slice]
-
-
-def _format_annotated(  # noqa: PLR0913
-    annotation: ast.Subscript,
-    indent: str,
-    line_length: int,
-    source: str,
-    closing_suffix: str = "",
-    *,
-    wrap_string_literal: bool = False,
-) -> str:
-    continuation_indent = f"{indent}    "
-    name = _source_segment(source, annotation.value)
-    inline_elements = [_source_segment(source, element) for element in _iter_subscript_elements(annotation)]
-    joined_elements = ", ".join(inline_elements)
-    if len(f"{continuation_indent}{joined_elements}") <= line_length:
-        return f"{name}[\n{continuation_indent}{joined_elements}\n{indent}]{closing_suffix}"
-
-    formatted_lines: list[str] = [f"{name}["]
-    for element in _iter_subscript_elements(annotation):
-        if _is_call(element, "Field") or _is_call(element, "Meta"):
-            inline_field = _source_segment(source, element)
-            if len(f"{continuation_indent}{inline_field},") <= line_length:
-                formatted_lines.append(f"{continuation_indent}{inline_field},")
-                continue
-            call_lines = _split_python_lines(
-                _format_call(
-                    element,
-                    continuation_indent,
-                    line_length,
-                    source,
-                    wrap_string_literal=wrap_string_literal,
-                )
-            )
-            call_lines[-1] = f"{call_lines[-1]},"
-            formatted_lines.extend(_indent_first_line(call_lines, continuation_indent))
-        else:
-            formatted_lines.append(f"{continuation_indent}{_source_segment(source, element)},")
-    formatted_lines.append(f"{indent}]{closing_suffix}")
-    return "\n".join(formatted_lines)
-
-
-def _config_dict_assignment(statement: ast.stmt) -> tuple[ast.Assign, ast.Call] | None:
-    if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and _is_call(statement.value, "ConfigDict"):
-        return statement, statement.value
-    return None
-
-
-def _classvar_tuple_value(statement: ast.AnnAssign) -> ast.Tuple | None:
-    match statement:
-        case ast.AnnAssign(
-            annotation=ast.Subscript(value=class_var),
-            value=ast.Tuple() as value,
-        ) if _is_name_or_attr(class_var, "ClassVar"):
-            return value
-    return None
-
-
-def _format_generated_annotation_assignment(  # noqa: PLR0911, PLR0912
-    statement: ast.AnnAssign,
-    line: str,
-    line_length: int,
-    source: str,
-    *,
-    wrap_string_literal: bool,
-) -> str | None:
-    assert isinstance(statement.target, ast.Name)
-    indent = _line_indent(line)
-    target = statement.target.id
-    annotation = _source_segment(source, statement.annotation)
-    target_prefix = f"{indent}{target}: "
-    annotation_prefix = f"{target_prefix}{annotation}"
-    value_prefix = f"{annotation_prefix} = "
-    if (
-        statement.lineno != (statement.end_lineno or statement.lineno)
-        and (tuple_value := _classvar_tuple_value(statement)) is not None
-    ):
-        return f"{value_prefix}{_format_tuple_literal(tuple_value, indent, source, line_length)}"
-    if statement.value is None and _is_list_of_annotated(statement.annotation):
-        return f"{target_prefix}{_format_list_of_annotated(statement.annotation, indent, line_length, source)}"
-    if _should_format_constrained_call_union(
-        statement.annotation,
-        statement.value,
-        annotation_prefix,
-        line_length,
-        source,
-    ):
-        assert statement.value is not None
-        value = _source_segment(source, statement.value)
-        return (
-            f"{target_prefix}{_format_constrained_call_union(statement.annotation, indent, line_length, source)}"
-            f" = {value}"
-        )
-    if _should_format_field_bit_or_annotation_assignment(
-        statement,
-        target_prefix,
-        annotation,
-        line_length,
-    ):
-        return _format_bit_or_annotation_assignment(
-            statement,
-            target_prefix,
-            line_length,
-            source,
-        )
-    if _should_format_field_bit_or_value_assignment(
-        statement,
-        value_prefix,
-        line_length,
-        source,
-    ):
-        return _format_parenthesized_field_value(
-            statement,
-            value_prefix,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-    if _should_format_string_bit_or_annotation_assignment(
-        statement,
-        target_prefix,
-        annotation,
-        line_length,
-        source,
-    ):
-        return _format_bit_or_annotation_assignment(
-            statement,
-            target_prefix,
-            line_length,
-            source,
-        )
-    if (
-        isinstance(statement.annotation, ast.BinOp)
-        and isinstance(statement.annotation.op, ast.BitOr)
-        and statement.value is not None
-        and _contains_constrained_string_call(statement.annotation)
-        and len(annotation_prefix) > line_length
-    ):
-        value = _source_segment(source, statement.value)
-        return f"{target_prefix}(\n{indent}    {annotation}\n{indent}) = {value}"
-    if _should_format_union_annotation(
-        statement.annotation,
-        statement.value,
-        target_prefix,
-        annotation_prefix,
-        line_length,
-    ):
-        assert statement.value is not None
-        value = _source_segment(source, statement.value)
-        formatted_annotation = _format_annotated_union(statement.annotation, indent, line_length, source)
-        if len(f"{indent}) = {value}") > line_length:
-            return f"{target_prefix}{formatted_annotation} = (\n{indent}    {value}\n{indent})"
-        return f"{target_prefix}{formatted_annotation} = {value}"
-    if _is_union(statement.annotation) and statement.value is not None and len(annotation_prefix) > line_length:
-        value = _source_segment(source, statement.value)
-        return (
-            f"{target_prefix}"
-            f"{_format_union_subscript(statement.annotation, indent, source, f' = {value}', line_length)}"
-        )
-    if _is_call(statement.value, "Field"):
-        value = _source_segment(source, statement.value)
-        if (
-            len(value_prefix) > line_length - 16
-            and len(f"{value_prefix}{value}") > line_length
-            and _can_parenthesize_field_value(statement.annotation, target)
-        ):
-            return _format_parenthesized_field_value(
-                statement,
-                value_prefix,
-                line_length,
-                source,
-                wrap_string_literal=wrap_string_literal,
-            )
-        formatted_value = _format_call(
-            statement.value,
-            indent,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{value_prefix}{formatted_value}"
-    if (
-        _is_annotated(statement.annotation)
-        and isinstance(statement.value, ast.List)
-        and not any(isinstance(element, ast.Dict) for element in statement.value.elts)
-        and len(f"{value_prefix}{_source_segment(source, statement.value)}") > line_length
-    ):
-        closing_suffix = f" = {_source_segment(source, statement.value)}"
-        formatted_annotation = _format_annotated(
-            statement.annotation,
-            indent,
-            line_length,
-            source,
-            closing_suffix,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{target_prefix}{formatted_annotation}"
-    if isinstance(statement.value, ast.Dict):
-        return f"{value_prefix}{_format_dict_literal(statement.value, indent, source, line_length)}"
-    if isinstance(statement.value, ast.List):
-        return f"{value_prefix}{_format_list_literal(statement.value, indent, source)}"
-    if _is_call(statement.value, "field"):
-        formatted_value = _format_call(
-            statement.value,
-            indent,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{value_prefix}{formatted_value}"
-    if _is_datetime_module_call(statement.value):
-        formatted_value = _format_call(
-            statement.value,
-            indent,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{value_prefix}{formatted_value}"
-    if _is_annotated(statement.annotation):
-        if (
-            statement.value is not None
-            and len(annotation_prefix) <= line_length
-            and len(line) <= line_length + MAX_SHORT_DEFAULT_OVERFLOW
-        ):
-            value = _source_segment(source, statement.value)
-            return f"{value_prefix}(\n{indent}    {value}\n{indent})"
-        closing_suffix = "" if statement.value is None else f" = {_source_segment(source, statement.value)}"
-        formatted_annotation = _format_annotated(
-            statement.annotation,
-            indent,
-            line_length,
-            source,
-            closing_suffix,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{target_prefix}{formatted_annotation}"
-    if _is_mapping_of_annotated(statement.annotation):
-        closing_suffix = "" if statement.value is None else f" = {_source_segment(source, statement.value)}"
-        formatted_annotation = _format_subscript_value(
-            statement.annotation, indent, line_length, source, closing_suffix
-        )
-        return f"{target_prefix}{formatted_annotation}"
-    if (
-        statement.value is None
-        and isinstance(statement.annotation, ast.BinOp)
-        and any(_is_mapping_of_annotated(element) for element in _iter_bit_or_elements(statement.annotation))
-    ):
-        formatted_annotation = _format_parenthesized_bit_or_annotation(
-            statement.annotation, indent, line_length, source
-        )
-        return f"{target_prefix}{formatted_annotation}"
-    if statement.value is not None:
-        value = _source_segment(source, statement.value)
-        return f"{value_prefix}(\n{indent}    {value}\n{indent})"
-    return None
-
-
-def _format_generated_class_statement(
-    statement: ast.stmt,
-    line: str,
-    line_length: int,
-    source: str,
-    *,
-    wrap_string_literal: bool,
-) -> str | None:
-    indent = _line_indent(line)
-    config_dict = _config_dict_assignment(statement)
-    config_dict_needs_formatting = config_dict is not None and (
-        len(line) > line_length
-        or any(
-            isinstance(keyword.value, ast.Dict)
-            and len(f"{indent}    {_format_call_argument(keyword, source)}") > line_length
-            for keyword in config_dict[1].keywords
-        )
-    )
-    if (len(line) <= line_length and not config_dict_needs_formatting) or _has_comment_token(line):
-        return None
-
-    if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        signature = line
-        return_annotation = ""
-        if (returns := statement.returns) is not None:
-            if returns.lineno != statement.lineno or returns.end_lineno != statement.lineno:
-                return None
-            signature = line.encode()[: returns.col_offset].decode()
-            return_annotation = line[len(signature) :]
-        before_arguments, _, after_open = signature.partition("(")
-        arguments, _, suffix = after_open.rpartition(")")
-        suffix += return_annotation
-        if arguments and suffix.endswith(":"):
-            return f"{before_arguments}(\n{indent}    {arguments}\n{indent}){suffix}"
-
-    if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
-        return _format_generated_annotation_assignment(
-            statement,
-            line,
-            line_length,
-            source,
-            wrap_string_literal=wrap_string_literal,
-        )
-
-    if config_dict is not None and config_dict_needs_formatting:
-        target = _source_segment(source, config_dict[0].targets[0])
-        formatted_value = _format_call(
-            config_dict[1],
-            indent,
-            line_length,
-            source,
-            force_trailing_comma=True,
-            wrap_string_literal=wrap_string_literal,
-        )
-        return f"{indent}{target} = {formatted_value}"
-
-    return None
-
-
-def _format_constrained_call_union(
-    annotation: ast.BinOp,
-    indent: str,
-    line_length: int,
-    source: str,
-) -> str:
-    left = annotation.left
-    right = annotation.right
-    if _is_constrained_call(left):
-        formatted_left = _format_constrained_call(left, f"{indent}    ", line_length, source)
-        inline_union = f"{formatted_left} | {_source_segment(source, right)}"
-        if "\n" not in formatted_left and len(f"{indent}    {inline_union}") <= line_length:
-            return f"(\n{indent}    {inline_union}\n{indent})"
-        return f"(\n{indent}    {formatted_left}\n{indent}    | {_source_segment(source, right)}\n{indent})"
-    if _is_constrained_call(right):
-        return f"{_source_segment(source, left)} | {_format_constrained_call(right, indent, line_length, source)}"
-    return _source_segment(source, annotation)  # pragma: no cover
-
-
-def _format_annotated_union(annotation: ast.BinOp, indent: str, line_length: int, source: str) -> str:
-    left = annotation.left
-    right = annotation.right
-    inline_union = f"{_source_segment(source, left)} | {_source_segment(source, right)}"
-    if len(f"{indent}    {inline_union}") <= line_length:
-        return f"(\n{indent}    {inline_union}\n{indent})"
-    if _is_annotated(left):
-        if len(f"{indent}    {_source_segment(source, left)}") > line_length:
-            annotated_lines = _split_python_lines(_format_annotated(left, f"{indent}    ", line_length, source))
-            formatted_annotated = "\n".join(_indent_first_line(annotated_lines, f"{indent}    "))
-        else:
-            formatted_annotated = f"{indent}    {_source_segment(source, left)}"
-        return f"(\n{formatted_annotated}\n{indent}    | {_source_segment(source, right)}\n{indent})"
-    if _is_annotated(right):
-        return (
-            f"(\n{indent}    {_source_segment(source, left)}\n{indent}    | {_source_segment(source, right)}\n{indent})"
-        )
-    return _format_parenthesized_bit_or_annotation(annotation, indent, line_length, source)
-
-
-def _format_list_of_annotated(annotation: ast.Subscript, indent: str, line_length: int, source: str) -> str:
-    continuation_indent = f"{indent}    "
-    assert _is_annotated(annotation.slice)
-    inline_annotated = _source_segment(source, annotation.slice)
-    if len(f"{continuation_indent}{inline_annotated}") <= line_length:
-        formatted_annotated = f"{continuation_indent}{inline_annotated}"
-    else:
-        annotated_lines = _split_python_lines(
-            _format_annotated(annotation.slice, continuation_indent, line_length, source)
-        )
-        formatted_annotated = "\n".join(_indent_first_line(annotated_lines, continuation_indent))
-    return f"list[\n{formatted_annotated}\n{indent}]"
-
-
-def _format_union_subscript(
-    union: ast.Subscript,
-    indent: str,
-    source: str,
-    closing_suffix: str = "",
-    line_length: int = DEFAULT_LINE_LENGTH,
-) -> str:
-    continuation_indent = f"{indent}    "
-    elements = [_source_segment(source, element) for element in _iter_subscript_elements(union)]
-    joined_elements = ", ".join(elements)
-    if len(f"{continuation_indent}{joined_elements}") <= line_length:
-        return f"Union[\n{continuation_indent}{joined_elements}\n{indent}]{closing_suffix}"
-
-    formatted_lines = ["Union["]
-    formatted_lines.extend(f"{continuation_indent}{element}," for element in elements)
-    formatted_lines.append(f"{indent}]{closing_suffix}")
-    return "\n".join(formatted_lines)
-
-
-def _format_subscript_value(
-    subscript: ast.Subscript,
-    indent: str,
-    line_length: int,
-    source: str,
-    closing_suffix: str = "",
-) -> str:
-    continuation_indent = f"{indent}    "
-    value = _source_segment(source, subscript.value)
-    elements = _iter_subscript_elements(subscript)
-    joined_elements = ", ".join(_source_segment(source, element) for element in elements)
-    trailing_comma = isinstance(subscript.slice, ast.Tuple)
-    if len(f"{continuation_indent}{joined_elements}") <= line_length:
-        return f"{value}[\n{continuation_indent}{joined_elements}\n{indent}]{closing_suffix}"
-
-    formatted_lines = [f"{value}["]
-    for element in elements:
-        element_source = _source_segment(source, element)
-        if (
-            isinstance(element, ast.BinOp)
-            and isinstance(element.op, ast.BitOr)
-            and len(f"{continuation_indent}{element_source}{',' if trailing_comma else ''}") > line_length
-        ):
-            element_lines = _format_bit_or_elements(element, continuation_indent, line_length, source)
-            if trailing_comma:
-                element_lines[-1] = f"{element_lines[-1]},"
-            formatted_lines.extend(element_lines)
-        elif (
-            isinstance(element, ast.Subscript)
-            and len(f"{continuation_indent}{element_source}{',' if trailing_comma else ''}") > line_length
-        ):
-            element_lines = _split_python_lines(
-                _format_subscript_value(
-                    element, continuation_indent, line_length, source, "," if trailing_comma else ""
-                )
-            )
-            formatted_lines.extend(_indent_first_line(element_lines, continuation_indent))
-        else:
-            formatted_lines.append(f"{continuation_indent}{element_source}{',' if trailing_comma else ''}")
-    formatted_lines.append(f"{indent}]{closing_suffix}")
-    return "\n".join(formatted_lines)
-
-
-def _format_type_alias_type_argument(
-    argument: ast.AST,
-    continuation_indent: str,
-    line_length: int,
-    source: str,
-) -> Iterable[str]:
-    if _is_union(argument):
-        union_lines = _split_python_lines(_format_union_subscript(argument, continuation_indent, source, ",", 0))
-        return _indent_first_line(union_lines, continuation_indent)
-
-    if _is_optional(argument):
-        return [_format_type_alias_argument_line(argument, continuation_indent, line_length, source)]
-    argument_source = _source_segment(source, argument)
-    if not _is_annotated(argument):
-        return [f"{continuation_indent}{argument_source},"]
-    match argument.slice:
-        case ast.Tuple(elts=[ast.BinOp(op=ast.BitOr()), *_]):
-            has_bit_or_value = True
-        case _:
-            has_bit_or_value = False
-    if (
-        not has_bit_or_value
-        and "\n" not in argument_source
-        and len(f"{continuation_indent}{argument_source},") <= line_length
-    ):
-        return [f"{continuation_indent}{argument_source},"]
-
-    annotated_lines = _split_python_lines(_format_annotated(argument, continuation_indent, line_length, source, ","))
-    return _indent_first_line(annotated_lines, continuation_indent)
-
-
-def _format_type_alias_type_call(call: ast.Call, indent: str, line_length: int, source: str) -> str:
-    continuation_indent = f"{indent}    "
-    inline_arguments = ", ".join(_source_segment(source, argument) for argument in call.args)
-    can_inline_type_alias_arguments = (
-        len(call.args) == TYPE_ALIAS_INLINE_ARGUMENT_COUNT
-        and not call.keywords
-        and (
-            _is_annotated(call.args[1])
-            or _is_union(call.args[1])
-            or _is_optional(call.args[1])
-            or _is_string_constant(call.args[1])
-        )
-        and "\n" not in inline_arguments
-    )
-    if can_inline_type_alias_arguments and len(f"{continuation_indent}{inline_arguments}") <= line_length:
-        return f"TypeAliasType(\n{continuation_indent}{inline_arguments}\n{indent})"
-
-    formatted_lines = ["TypeAliasType("]
-    for argument in call.args:
-        formatted_lines.extend(_format_type_alias_type_argument(argument, continuation_indent, line_length, source))
-    formatted_lines.extend(
-        f"{continuation_indent}{_format_call_argument(keyword, source)}," for keyword in call.keywords
-    )
-    formatted_lines.append(f"{indent})")
-    return "\n".join(formatted_lines)
-
-
-def _format_type_alias_union_assignment(
-    statement: ast.AnnAssign,
-    line: str,
-    line_length: int,
-    source: str,
-) -> str | None:
-    if len(line) <= line_length and statement.lineno == (statement.end_lineno or statement.lineno):
-        return None
-
-    indent = _line_indent(line)
-    match statement:
-        case ast.AnnAssign(
-            target=ast.Name(id=target),
-            annotation=ast.Name(id="TypeAlias"),
-            value=ast.Subscript() as value,
-        ) if _is_union(value):
-            union = _format_union_subscript(value, indent, source, line_length=0)
-            return f"{indent}{target}: TypeAlias = {union}"
-        case ast.AnnAssign(
-            target=ast.Name(id=target),
-            annotation=ast.Name(id="TypeAlias"),
-            value=ast.Subscript() as value,
-        ) if _is_annotated(value) and statement.lineno == (statement.end_lineno or statement.lineno):
-            return f"{indent}{target}: TypeAlias = {_format_annotated(value, indent, line_length, source)}"
-
-    return None
-
-
-def _format_typed_dict_call(call: ast.Call, indent: str, source: str) -> str:
-    continuation_indent = f"{indent}    "
-    formatted_lines = ["TypedDict("]
-    for argument in call.args:
-        if isinstance(argument, ast.Dict):
-            dict_lines = _split_python_lines(_format_dict_literal(argument, continuation_indent, source))
-            dict_lines[-1] = f"{dict_lines[-1]},"
-            formatted_lines.extend(_indent_first_line(dict_lines, continuation_indent))
-        else:
-            formatted_lines.append(f"{continuation_indent}{_source_segment(source, argument)},")
-    formatted_lines.extend(
-        f"{continuation_indent}{_format_call_argument(keyword, source)}," for keyword in call.keywords
-    )
-    formatted_lines.append(f"{indent})")
-    return "\n".join(formatted_lines)
-
-
-def _is_root_model_constrained_union(base: ast.AST) -> TypeGuard[ast.Subscript]:
-    return (
-        isinstance(base, ast.Subscript)
-        and _is_name_or_attr(base.value, "RootModel")
-        and isinstance(base.slice, ast.BinOp)
-        and isinstance(base.slice.op, ast.BitOr)
-        and (_is_constrained_string_call(base.slice.left) or _is_constrained_string_call(base.slice.right))
-    )
-
-
-def _format_root_model_constrained_union_base(
-    base: ast.Subscript,
-    indent: str,
-    line_length: int,
-    source: str,
-) -> str:
-    continuation_indent = f"{indent}    "
-    inner_indent = f"{continuation_indent}    "
-    union = base.slice
-    assert isinstance(union, ast.BinOp)
-    formatted_lines = ["RootModel["]
-    if _is_constrained_string_call(union.left):
-        call_lines = _split_python_lines(_format_constrained_call(union.left, inner_indent, line_length, source))
-        formatted_lines.extend(_indent_first_line(call_lines, inner_indent))
-        formatted_lines.append(f"{inner_indent}| {_source_segment(source, union.right)}")
-    elif _is_constrained_string_call(union.right):  # pragma: no branch
-        formatted_lines.append(f"{inner_indent}{_source_segment(source, union.left)}")
-        call_lines = _split_python_lines(_format_constrained_call(union.right, inner_indent, line_length, source))
-        formatted_lines.append(f"{inner_indent}| {call_lines[0]}")
-        formatted_lines.extend(call_lines[1:])
-    formatted_lines.append(f"{continuation_indent}]")
-    return "\n".join(formatted_lines)
-
-
-def _format_root_model_union_base(
-    base: ast.Subscript,
-    indent: str,
-    line_length: int,
-    source: str,
-) -> str:
-    continuation_indent = f"{indent}    "
-    inner_indent = f"{continuation_indent}    "
-    assert isinstance(base.slice, ast.BinOp)
-    formatted_lines = ["RootModel["]
-    formatted_lines.extend(_format_bit_or_elements(base.slice, inner_indent, line_length, source))
-    formatted_lines.append(f"{continuation_indent}]")
-    return "\n".join(formatted_lines)
-
-
-def _format_generated_class_definition(
-    statement: ast.ClassDef,
-    line: str,
-    line_length: int,
-    source: str,
-) -> str | None:
-    if len(line) <= line_length or _has_comment_token(line):
-        return None
-
-    indent = _line_indent(line)
-    if len(statement.bases) > 1:
-        formatted_bases = "\n".join(f"{indent}    {_source_segment(source, base)}," for base in statement.bases)
-        return f"{indent}class {statement.name}(\n{formatted_bases}\n{indent}):"
-    if len(statement.bases) != 1:
-        return None
-
-    if _is_root_model_constrained_union(statement.bases[0]):
-        base = _format_root_model_constrained_union_base(statement.bases[0], indent, line_length, source)
-    elif (
-        isinstance(statement.bases[0], ast.Subscript)
-        and _is_name_or_attr(statement.bases[0].value, "RootModel")
-        and isinstance(statement.bases[0].slice, ast.BinOp)
-        and isinstance(statement.bases[0].slice.op, ast.BitOr)
-        and len(f"{indent}    {_source_segment(source, statement.bases[0])}") > line_length
-    ):
-        base = _format_root_model_union_base(statement.bases[0], indent, line_length, source)
-    elif _is_name_or_attr(statement.bases[0], "RootModel") or (
-        isinstance(statement.bases[0], ast.Subscript) and _is_name_or_attr(statement.bases[0].value, "RootModel")
-    ):
-        base = _source_segment(source, statement.bases[0])
-    else:
-        return None
-    return f"{indent}class {statement.name}(\n{indent}    {base}\n{indent}):"
-
-
-def _format_generated_module_statement(  # noqa: PLR0911
-    statement: ast.stmt, line: str, line_length: int, source: str
-) -> str | None:
-    if _has_comment_token(line):
-        return None
-    if (
-        isinstance(statement, ast.AnnAssign)
-        and (formatted_alias := _format_type_alias_union_assignment(statement, line, line_length, source)) is not None
-    ):
-        return formatted_alias
-    if (
-        sys.version_info >= (3, 12)
-        and isinstance(statement, ast.TypeAlias)
-        and _is_annotated(statement.value)
-        and len(line) > line_length
-    ):
-        indent = _line_indent(line)
-        target = _source_segment(source, statement.name)
-        return f"{indent}type {target} = {_format_annotated(statement.value, indent, line_length, source)}"
-    if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
-        return None
-    if isinstance(statement.value, ast.Subscript) and (
-        len(line) > line_length or statement.lineno != (statement.end_lineno or statement.lineno)
-    ):
-        indent = _line_indent(line)
-        target = _source_segment(source, statement.targets[0])
-        return f"{indent}{target} = {_format_subscript_value(statement.value, indent, line_length, source)}"
-    if _is_call(statement.value, "TypedDict") and any(
-        isinstance(argument, ast.Dict) and argument.keys for argument in statement.value.args
-    ):
-        indent = _line_indent(line)
-        target = _source_segment(source, statement.targets[0])
-        return f"{indent}{target} = {_format_typed_dict_call(statement.value, indent, source)}"
-    if not _is_call(statement.value, "TypeAliasType"):
-        return None
-    if not any(
-        (
-            _is_union(argument)
-            and (len(line) > line_length or argument.lineno != (argument.end_lineno or argument.lineno))
-        )
-        or (
-            (_is_annotated(argument) or _is_optional(argument) or _is_string_constant(argument))
-            and len(line) > line_length
-        )
-        for argument in statement.value.args[1:]
-    ):
-        return _format_nested_annotated_type_alias_assignment(statement, statement.value, line, line_length, source)
-    if len(line) <= line_length and statement.lineno == (statement.end_lineno or statement.lineno):
-        return None  # pragma: no cover
-
-    indent = _line_indent(line)
-    target = _source_segment(source, statement.targets[0])
-    return f"{indent}{target} = {_format_type_alias_type_call(statement.value, indent, line_length, source)}"
-
-
-def _format_type_alias_argument_line(argument: ast.AST, continuation_indent: str, line_length: int, source: str) -> str:
-    """Put one alias argument on its own line, splitting a too-long subscript as black does."""
-    if len(line := f"{continuation_indent}{_source_segment(source, argument)},") > line_length and isinstance(
-        argument, ast.Subscript
-    ):
-        return (
-            f"{continuation_indent}{_format_subscript_value(argument, continuation_indent, line_length, source, ',')}"
-        )
-    return line
-
-
-def _format_nested_annotated_type_alias_assignment(
-    statement: ast.Assign, call: ast.Call, line: str, line_length: int, source: str
-) -> str | None:
-    """Split a too-long alias whose body nests ``Annotated`` constraints, as black does.
-
-    Black first moves the arguments to one continuation line, then puts each argument on its own line.
-    Calls with keywords, such as ``type_params`` from a custom template, keep their existing layout.
-    """
-    if (
-        len(line) <= line_length
-        or statement.lineno != (statement.end_lineno or statement.lineno)
-        or call.keywords
-        or not any(_contains_annotated(argument) for argument in call.args)
-    ):
-        return None
-    indent = _line_indent(line)
-    continuation_indent = f"{indent}    "
-    if (
-        len(body := f"{continuation_indent}{', '.join(_source_segment(source, arg) for arg in call.args)}")
-        > line_length
-    ):
-        body = "\n".join(
-            _format_type_alias_argument_line(argument, continuation_indent, line_length, source)
-            for argument in call.args
-        )
-    return f"{indent}{_source_segment(source, statement.targets[0])} = TypeAliasType(\n{body}\n{indent})"
-
-
-def _format_type_checking_block(
-    node: ast.If, lines: list[str], line_length: int, known_first_party: frozenset[str]
-) -> str | None:
-    import_nodes = [statement for statement in node.body if isinstance(statement, (ast.Import, ast.ImportFrom))]
-    if not import_nodes or len(import_nodes) != len(node.body):
-        return None
-
-    indent = _line_indent(lines[node.lineno - 1])
-    import_block = _build_builtin_import_block(import_nodes, line_length, lines, known_first_party)
-    indented_import_block = "\n".join(
-        f"{indent}    {line}" if line else line for line in _split_python_lines(import_block)
-    )
-    return f"{indent}if TYPE_CHECKING:\n{indented_import_block}"
-
-
 _LineReplacement = tuple[int, int, list[str]]
+_NON_CODE_TOKENS = frozenset({tokenize.NL, tokenize.COMMENT})
 
 
-def _pep695_type_alias_replacement(lines: list[str], start_index: int, line_length: int) -> _LineReplacement | None:
-    line = lines[start_index]
-    if (match := PEP695_TYPE_ALIAS_START_PATTERN.match(line)) is None:
-        return None
+def _takes_own_lines(statement: ast.stmt, lines: list[str]) -> bool:
+    """Return whether ``statement`` alone takes its lines: nothing before it on its first line or after it on its last.
 
-    end_index = _pep695_type_alias_statement_end(lines, start_index)
-    statement_lines = lines[start_index : end_index + 1]
-    if any(_has_comment_token(statement_line) for statement_line in statement_lines):
-        return None
-
-    rhs_first_line = line[match.end() :].lstrip()
-    rhs_source = "\n".join([rhs_first_line, *statement_lines[1:]])
-    try:
-        value = ast.parse(rhs_source, mode="eval").body
-    except SyntaxError:
-        return None
-    if not _is_annotated(value) or len(line) <= line_length:
-        return None
-
-    indent = match.group("indent")
-    target = match.group("target")
-    formatted_value = _format_annotated(value, indent, line_length, rhs_source)
-    return start_index + 1, end_index + 1, _split_python_lines(f"{indent}type {target} = {formatted_value}")
+    A statement after a ``;`` or after a compound statement's ``:`` on the same line does not.
+    """
+    end = statement.end_lineno or statement.lineno
+    return statement.col_offset == len(_line_indent(lines[statement.lineno - 1])) and statement.end_col_offset == len(
+        lines[end - 1].encode()
+    )
 
 
-def _collect_pep695_type_alias_replacements(lines: list[str], line_length: int) -> list[_LineReplacement]:
-    replacements: list[_LineReplacement] = []
-    line_index = 0
-    while line_index < len(lines):
-        if (replacement := _pep695_type_alias_replacement(lines, line_index, line_length)) is None:
-            line_index += 1
-            continue
-        replacements.append(replacement)
-        line_index = replacement[1]
-    return replacements
+def _nested_bodies(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
+    """Yield the bodies nested in ``statement``: its own, its ``else`` and ``finally``, and those of its clauses."""
+    for name in ("body", "orelse", "finalbody"):
+        if body := getattr(statement, name, None):
+            yield body
+    for clause in (*getattr(statement, "handlers", ()), *getattr(statement, "cases", ())):
+        yield clause.body
 
 
-def _has_overlong_tuple_value(statement: ast.stmt, lines: list[str], line_length: int) -> bool:
-    match statement:
-        case ast.AnnAssign(target=ast.Name()) if (value := _classvar_tuple_value(statement)) is not None:
-            end_lineno = statement.end_lineno or statement.lineno
-            statement_lines = lines[statement.lineno - 1 : end_lineno]
-            if len(statement_lines[0]) > line_length or any(_has_comment_token(line) for line in statement_lines):
-                return False
-            overlong_line_numbers = {
-                line_number
-                for line_number, line in enumerate(statement_lines, start=statement.lineno)
-                if len(line) > line_length
-            }
-            return any(
-                node is not value
-                and isinstance(node, ast.Tuple)
-                and bool(node.elts)
-                and any(
-                    line_number in overlong_line_numbers
-                    for line_number in range(node.lineno, (node.end_lineno or node.lineno) + 1)
-                )
-                for node in ast.walk(value)
-            )
-    return False
+def _import_runs(body: Sequence[ast.stmt], lines: list[str]) -> Iterator[list[ast.Import | ast.ImportFrom]]:
+    """Yield the runs of imports in ``body`` that isort sorts as one block.
+
+    A run holds imports that take their own lines with only blank lines between them; a comment ends it.
+    """
+    run: list[ast.Import | ast.ImportFrom] = []
+    for statement in body:
+        if run and not (
+            isinstance(statement, (ast.Import, ast.ImportFrom))
+            and _takes_own_lines(statement, lines)
+            and not any(line.strip() for line in lines[run[-1].end_lineno or run[-1].lineno : statement.lineno - 1])
+        ):
+            yield run
+            run = []
+        if isinstance(statement, (ast.Import, ast.ImportFrom)) and _takes_own_lines(statement, lines):
+            run.append(statement)
+    if run:
+        yield run
 
 
-def _iter_boolean_operand_lines(node: ast.BoolOp, source: bytes, indent: str, line_length: int) -> Iterator[str]:
-    """Split boolean operands, wrapping nested groups that exceed the line length."""
-    operator = "and" if isinstance(node.op, ast.And) else "or"
-    operator_bytes = operator.encode()
-    start = node.col_offset
-    last_index = len(node.values) - 1
-    for index, value in enumerate(node.values):
-        # The gap between AST operands contains only their parentheses and this operator.
-        end = (
-            source.index(operator_bytes, value.end_col_offset, node.values[index + 1].col_offset)
-            if index < last_index
-            else node.end_col_offset
-        )
-        operand = source[start:end].decode().strip()
-        start = (end or 0) + len(operator_bytes)
-        operand_prefix = f"{operator} " if index else ""
-        line = f"{indent}{operand_prefix}{operand}"
-        if len(line) > line_length and isinstance(value, ast.BoolOp):
-            yield from _format_boolean_group(value, source, indent, line_length, operand_prefix)
-        else:
-            yield line
+_DECORATOR_AT = re.compile(r"\s*@")
+_CASE_KEYWORD = re.compile(r"\s*case\b")
 
 
-def _format_boolean_group(
-    node: ast.BoolOp, source: bytes, indent: str, line_length: int, prefix: str = ""
-) -> list[str]:
-    """Wrap a boolean group and any nested groups exposed by the added indent."""
-    operand_indent = f"{indent}    "
-    single_line = f"{operand_indent}{source[node.col_offset : node.end_col_offset].decode()}"
-    return [
-        f"{indent}{prefix}(",
-        *(
-            (single_line,)
-            if len(single_line) <= line_length
-            else _iter_boolean_operand_lines(node, source, operand_indent, line_length)
-        ),
-        f"{indent})",
-    ]
-
-
-def _collect_function_boolean_replacements(
-    function: ast.FunctionDef | ast.AsyncFunctionDef,
-    lines: list[str],
-    line_length: int,
-) -> list[_LineReplacement]:
-    """Wrap parenthesized boolean groups and guards inside generated methods."""
-    candidates = {
-        number
-        for number in range(function.lineno, (function.end_lineno or function.lineno) + 1)
-        if len(line := lines[number - 1]) > line_length and (" and " in line or " or " in line)
-    }
-    if not candidates:
-        return []
-    replacements: list[_LineReplacement] = []
-    for node in ast.walk(function):
-        if not isinstance(node, ast.BoolOp) or node.lineno not in candidates or node.lineno != node.end_lineno:
-            continue
-        line = lines[node.lineno - 1]
-        source = line.encode()
-        before, after = source[: node.col_offset].strip(), source[node.end_col_offset :].strip()
-        indent = _line_indent(line)
-        match before, after:
-            case (b"(", b")") | (b"if not (", _) | (_, b"):") if (
-                before == b"("
-                or (after == b"):" and before.startswith(b"if ") and before.endswith(b"("))
-                or (after.startswith((b") or ", b") and ")) and after.endswith(b":"))
-            ):
-                formatted = _format_boolean_group(node, source, indent, line_length, before[:-1].decode())
-                formatted[-1] += after[1:].decode()
-            case b"", b"" if (
-                1 < node.lineno < len(lines)
-                and lines[node.lineno - 2].endswith("(")
-                and lines[node.lineno].lstrip().startswith(")")
-            ):
-                formatted = list(_iter_boolean_operand_lines(node, source, indent, line_length))
-            case _:
-                continue
-        replacements.append((node.lineno, node.lineno, formatted))
-        candidates.discard(node.lineno)
-    return replacements
+def _keyword_line(line: int, lines: list[str], keyword: re.Pattern[str]) -> int:
+    """Return ``line`` or the nearest line above it that starts with ``keyword``: a decorator's ``@`` or a ``case``."""
+    while not keyword.match(lines[line - 1]):
+        line -= 1
+    return line
 
 
 def _statement_start(statement: ast.stmt, lines: list[str]) -> int:
     if not (decorators := getattr(statement, "decorator_list", None)):
         return statement.lineno
-    start = decorators[0].lineno
-    while not lines[start - 1].lstrip().startswith("@"):
-        start -= 1
-    return start
+    return _keyword_line(decorators[0].lineno, lines, _DECORATOR_AT)
 
 
-def _collect_builtin_replacements(  # noqa: PLR0912, PLR0913
-    tree: ast.Module,
+_ASSIGNMENTS = (ast.Assign, ast.AnnAssign, ast.AugAssign)
+_SIMPLE_STATEMENTS = (
+    *_ASSIGNMENTS,
+    ast.Expr,
+    ast.Return,
+    ast.Delete,
+    ast.Assert,
+    ast.Raise,
+    *(getattr(ast, name) for name in ("TypeAlias",) if hasattr(ast, name)),
+)
+_MAGIC_TRAILING_COMMA = re.compile(r",\s*[)\]}]")
+_JOINED_STRINGS = re.compile(r"""['"]\s+[rRbBuUfF]*['"]""")
+
+
+def _logical_line_replacement(
+    lines: list[str],
+    start: int,
+    end: int,
+    line_length: int,
+    *,
+    wrap_string_literal: bool,
+    assignment: bool,
+    restore: Callable[[str], str] = str,
+) -> _LineReplacement | None:
+    """Lay out the logical line on ``lines[start - 1:end]`` as black does; ``None`` when it stays as it is."""
+    source_lines = lines[start - 1 : end]
+    if (
+        len(source_lines) == 1
+        and str_width(restore(line := source_lines[0])) <= line_length
+        and not _MAGIC_TRAILING_COMMA.search(line)
+        and not (wrap_string_literal and _JOINED_STRINGS.search(line))
+    ):
+        return None
+    result = format_logical_line(
+        "\n".join(source_lines),
+        line_length=line_length,
+        wrap_string_literal=wrap_string_literal,
+        restore=restore,
+        assignment=assignment,
+    )
+    if result is None:
+        return None
+    rows, formatted = result
+    if formatted == lines[start - 1 : start - 1 + rows]:
+        return None
+    return start, start - 1 + rows, formatted
+
+
+def _is_type_alias_placeholder(statement: ast.stmt) -> bool:
+    """Return whether ``statement`` is the placeholder a ``type`` statement was parsed as on an older interpreter."""
+    return isinstance(statement, ast.Assign) and _is_name_or_attr(statement.targets[0], PEP695_TYPE_ALIAS_PLACEHOLDER)
+
+
+def _statement_end(statement: ast.stmt, lines: list[str]) -> int:
+    """Return the last line of ``statement``, also of a ``type`` statement parsed as a placeholder."""
+    if _is_type_alias_placeholder(statement):
+        return _pep695_type_alias_statement_end(lines, statement.lineno - 1) + 1
+    return statement.end_lineno or statement.lineno
+
+
+def _statement_replacement(
+    statement: ast.stmt,
     lines: list[str],
     line_length: int,
-    source: str,
+    *,
+    wrap_string_literal: bool,
+    restore: Callable[[str], str] = str,
+) -> _LineReplacement | None:
+    """Lay out a simple statement as black does; docstrings and other bare strings stay as they are.
+
+    A statement that shares its lines with another one, after a ``;`` or a compound statement's ``:``, stays as it is
+    too.
+    """
+    if not isinstance(statement, _SIMPLE_STATEMENTS) or _docstring_node(statement) is not None:
+        return None
+    if not _is_type_alias_placeholder(statement) and not _takes_own_lines(statement, lines):
+        return None
+    return _logical_line_replacement(
+        lines,
+        statement.lineno,
+        _statement_end(statement, lines),
+        line_length,
+        wrap_string_literal=wrap_string_literal,
+        restore=restore,
+        assignment=isinstance(statement, _ASSIGNMENTS),
+    )
+
+
+_DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+_ClauseStatement: TypeAlias = (
+    ast.ClassDef
+    | ast.FunctionDef
+    | ast.AsyncFunctionDef
+    | ast.If
+    | ast.For
+    | ast.AsyncFor
+    | ast.While
+    | ast.With
+    | ast.AsyncWith
+    | ast.Try
+)
+_CLAUSE_STATEMENTS = (
+    *_DEFINITIONS,
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.With,
+    ast.AsyncWith,
+    ast.Try,
+    *(getattr(ast, name) for name in ("TryStar",) if hasattr(ast, name)),
+    ast.Match,
+)
+
+
+def _is_stub_body(body: list[ast.stmt], lines: list[str]) -> bool:
+    """Return whether ``body`` is one ``...`` after the header's colon, ending the line, which black keeps there."""
+    if not (
+        len(body) == 1
+        and isinstance(statement := body[0], ast.Expr)
+        and isinstance(statement.value, ast.Constant)
+        and statement.value.value is Ellipsis
+    ):
+        return False
+    line = lines[statement.lineno - 1]
+    return statement.end_col_offset == len(line.encode()) and line.encode()[: statement.col_offset].rstrip().endswith(
+        b":"
+    )
+
+
+def _collect_header_replacements(
+    statement: ast.stmt,
+    lines: list[str],
+    line_length: int,
+    *,
+    wrap_string_literal: bool,
+    restore: Callable[[str], str] = str,
+) -> Iterator[_LineReplacement]:
+    """Lay out the decorators of a definition and the header of each clause of a compound statement as black does.
+
+    A decorator is laid out from its expression's line; the headers are those the clause record marks laid out.
+    """
+    if not isinstance(statement, _CLAUSE_STATEMENTS):
+        return
+    lay_out = partial(
+        _logical_line_replacement,
+        lines,
+        line_length=line_length,
+        wrap_string_literal=wrap_string_literal,
+        restore=restore,
+        assignment=False,
+    )
+    for decorator in getattr(statement, "decorator_list", ()):
+        if (replacement := lay_out(decorator.lineno, decorator.end_lineno or decorator.lineno)) is not None:
+            yield replacement
+    for clause in _clauses(statement, lines, 0):
+        if clause.laid_out and (replacement := lay_out(clause.start, clause.end)) is not None:
+            yield replacement
+
+
+def _import_run_replacements(
+    body: Sequence[ast.stmt],
+    lines: list[str],
+    line_length: int,
+    known_first_party: frozenset[str],
+    names: _ImportNames,
+    *,
+    after: int = 0,
+) -> Iterator[_LineReplacement]:
+    """Sort each run of imports in ``body`` that starts after line ``after`` as isort sorts the module's imports.
+
+    A run is indented as its first import, at the line length that indent leaves.
+    """
+    for run in _import_runs(body, lines):
+        if run[0].lineno <= after:
+            continue
+        indent = _line_indent(lines[run[0].lineno - 1])
+        block = _build_builtin_import_block(run, line_length - len(indent), lines, known_first_party, names)
+        yield (
+            run[0].lineno,
+            run[-1].end_lineno or run[-1].lineno,
+            [f"{indent}{line}" if line else line for line in _split_python_lines(block)],
+        )
+
+
+def _collect_statement_replacements(
+    statement: ast.stmt,
+    lines: list[str],
+    line_length: int,
     known_first_party: frozenset[str],
     *,
     wrap_string_literal: bool,
+    names: _ImportNames = _PLAIN_NAMES,
+) -> Iterator[_LineReplacement]:
+    """Lay out ``statement`` and the statements of the bodies nested in it, at any depth, as black does.
+
+    A simple statement is laid out whole, a compound statement by its headers. The import runs of a nested body are
+    sorted as isort sorts the module's imports: indented as their first import, at the line length that indent leaves.
+    """
+    if (
+        replacement := _statement_replacement(
+            statement, lines, line_length, wrap_string_literal=wrap_string_literal, restore=names.restore
+        )
+    ) is not None:
+        yield replacement
+    yield from _collect_header_replacements(
+        statement, lines, line_length, wrap_string_literal=wrap_string_literal, restore=names.restore
+    )
+    for body in _nested_bodies(statement):
+        yield from _import_run_replacements(body, lines, line_length, known_first_party, names)
+        for child in body:
+            yield from _collect_statement_replacements(
+                child, lines, line_length, known_first_party, wrap_string_literal=wrap_string_literal, names=names
+            )
+
+
+def _collect_builtin_replacements(
+    tree: ast.Module,
+    lines: list[str],
+    line_length: int,
+    known_first_party: frozenset[str],
+    *,
+    wrap_string_literal: bool,
+    names: _ImportNames = _PLAIN_NAMES,
+    import_block: tuple[int, int] = (0, 0),
+    moved_comments: list[str] | None = None,
 ) -> list[_LineReplacement]:
+    """Lay out every statement as black does and put black's blank lines between them, keeping every comment.
+
+    The lines of ``import_block``, the first and last line of the module's import block, are rebuilt elsewhere; the
+    import runs after it are sorted, and ``moved_comments``, the lines isort moves out of the block, come after it.
+    """
     replacements: list[_LineReplacement] = []
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            replacements.extend(_collect_function_boolean_replacements(node, lines, line_length))
-        if _is_type_checking_if(node):
-            formatted_type_checking = _format_type_checking_block(node, lines, line_length, known_first_party)
-            if formatted_type_checking is not None:
-                replacements.append((
-                    node.lineno,
-                    node.end_lineno or node.lineno,
-                    _split_python_lines(formatted_type_checking),
-                ))
-            continue
-
-        formatted_statement = _format_generated_module_statement(node, lines[node.lineno - 1], line_length, source)
-        if formatted_statement is not None:
-            replacements.append((
-                node.lineno,
-                node.end_lineno or node.lineno,
-                _split_python_lines(formatted_statement),
-            ))
-
-        if isinstance(node, ast.ClassDef):
-            formatted_definition = _format_generated_class_definition(node, lines[node.lineno - 1], line_length, source)
-            if formatted_definition is not None:
-                replacements.append((node.lineno, node.lineno, _split_python_lines(formatted_definition)))
-            if len(node.body) > 1 and (docstring_node := _docstring_node(node.body[0])) is not None:
-                docstring_end = docstring_node.end_lineno or docstring_node.lineno
-                next_start = _statement_start(node.body[1], lines)
-                if docstring_end + 1 == next_start:
-                    replacements.append((docstring_end, docstring_end, [lines[docstring_end - 1], ""]))
-                elif docstring_end + 2 < next_start:
-                    replacements.append((docstring_end + 1, next_start - 1, [""]))
-            for previous_statement, next_statement in zip(node.body, node.body[1:], strict=False):
-                if previous_statement is node.body[0] and _docstring_node(previous_statement) is not None:
-                    continue
-                previous_end = previous_statement.end_lineno or previous_statement.lineno
-                next_start = _statement_start(next_statement, lines)
-                if previous_end + 2 < next_start:
-                    replacements.append((previous_end + 1, next_start - 1, [""]))
-            for statement in node.body:
-                match statement:
-                    case ast.Assign(targets=[ast.Name(id="__annotations__")], value=ast.Dict() as annotations) if any(
-                        _is_mapping_of_annotated(value) for value in annotations.values
-                    ):
-                        indent = _line_indent(lines[statement.lineno - 1])
-                        formatted = _format_dict_literal(
-                            annotations, indent, source, line_length, preserve_trailing_comma=True
-                        )
-                        replacements.append((
-                            statement.lineno,
-                            statement.end_lineno or statement.lineno,
-                            _split_python_lines(f"{indent}__annotations__ = {formatted}"),
-                        ))
-                        continue
-                is_long_function_definition = False
-                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    replacements.extend(_collect_function_boolean_replacements(statement, lines, line_length))
-                    is_long_function_definition = len(lines[statement.lineno - 1]) > line_length
-                is_multiline_statement = statement.lineno != (statement.end_lineno or statement.lineno)
-                format_tuple_value = (
-                    is_multiline_statement
-                    and isinstance(statement, ast.AnnAssign)
-                    and _has_overlong_tuple_value(statement, lines, line_length)
-                )
-                if (
-                    is_multiline_statement
-                    and not is_long_function_definition
-                    and not format_tuple_value
-                    and not (
-                        isinstance(statement, ast.Assign)
-                        and len(statement.targets) == 1
-                        and _is_call(statement.value, "ConfigDict")
-                    )
-                ):
-                    continue
-                if format_tuple_value:
-                    assert isinstance(statement, ast.AnnAssign)
-                    formatted_statement = _format_generated_annotation_assignment(
-                        statement,
-                        lines[statement.lineno - 1],
-                        line_length,
-                        source,
-                        wrap_string_literal=wrap_string_literal,
-                    )
-                else:
-                    formatted_statement = _format_generated_class_statement(
-                        statement,
-                        lines[statement.lineno - 1],
-                        line_length,
-                        source,
-                        wrap_string_literal=wrap_string_literal,
-                    )
-                if formatted_statement is not None:
-                    replacement_end = statement.lineno if is_long_function_definition else statement.end_lineno
-                    replacements.append((
-                        statement.lineno,
-                        replacement_end or statement.lineno,
-                        _split_python_lines(formatted_statement),
-                    ))
-
+        replacements.extend(
+            _collect_statement_replacements(
+                node, lines, line_length, known_first_party, wrap_string_literal=wrap_string_literal, names=names
+            )
+        )
+    replacements.extend(
+        _import_run_replacements(tree.body, lines, line_length, known_first_party, names, after=import_block[1])
+    )
+    replacements.extend(_BlankLinePlacer(lines, import_block, moved_comments or []).place(tree))
     return replacements
+
+
+_DECORATOR, _DEF, _CLASS, _IMPORT, _COMMENT, _DOCSTRING, _STUB_DEF, _OPENS_BLOCK, _DEPENDENT_CLAUSE, _BODY_BELOW = (
+    1 << bit for bit in range(10)
+)
+_INDEPENDENT_CLAUSES = frozenset({"with", "try", "for", "while", "if", "match"})
+_FIRST_WORD = re.compile(r"\s*(\w*)")
+_DOCSTRING_STARTS = frozenset(b"\"'rRuU")
+_LogicalLine: TypeAlias = tuple[int, int, int, int]
+
+
+def _is_gap_line(line: str) -> bool:
+    """Return whether ``line`` holds no code: it is blank or a comment, as the lines between statements are."""
+    return not (stripped := line.lstrip()) or stripped[0] == "#"
+
+
+def _header_end(lines: list[str], start: int, body_start: int) -> int:
+    """Return the last line of a clause header that starts on ``start``, above the gap lines before its body."""
+    end = body_start - 1
+    while end > start and _is_gap_line(lines[end - 1]):
+        end -= 1
+    return end
+
+
+def _body_on_header_line(body: list[ast.stmt], lines: list[str]) -> bool:
+    return bool(lines[body[0].lineno - 1].encode()[: body[0].col_offset].strip())
+
+
+def _logical_lines(body: Sequence[ast.stmt], lines: list[str], depth: int) -> Iterator[_LogicalLine]:
+    """Yield black's logical lines of ``body`` in source order, each as its first and last line, depth and kind."""
+    for index, statement in enumerate(body):
+        for decorator in getattr(statement, "decorator_list", ()):
+            start = _keyword_line(decorator.lineno, lines, _DECORATOR_AT)
+            yield start, decorator.end_lineno or decorator.lineno, depth, _DECORATOR
+        if isinstance(statement, _CLAUSE_STATEMENTS):
+            for clause in _clauses(statement, lines, depth):
+                yield clause.start, clause.end, clause.depth, clause.flags
+                if clause.body is not None:
+                    yield from _logical_lines(clause.body, lines, clause.depth + 1)
+            continue
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            flags = _IMPORT
+        elif (
+            not index
+            and _docstring_node(statement) is not None
+            and lines[statement.lineno - 1].encode()[statement.col_offset] in _DOCSTRING_STARTS
+        ):
+            flags = _DOCSTRING
+        else:
+            flags = 0
+        yield statement.lineno, _statement_end(statement, lines), depth, flags
+
+
+class _Clause(NamedTuple):
+    """One clause of a compound statement: the first and last line of its header, depth and kind.
+
+    ``body`` is the body read below the header as black's logical lines, ``None`` for a ``match`` header and for a
+    definition's ``...`` on its header's line. ``laid_out`` tells whether the header layout takes the header: not an
+    ``elif``, laid out as the ``if`` of its ``else``, nor an ``else`` or ``finally``, nor a header with its body on its
+    line other than a definition's ``...``, nor a ``case`` above its pattern's line.
+    """
+
+    start: int
+    end: int
+    body: list[ast.stmt] | None
+    depth: int
+    flags: int
+    laid_out: bool
+
+
+def _clauses(statement: _ClauseStatement | ast.Match, lines: list[str], depth: int) -> Iterator[_Clause]:
+    """Yield the clauses of a compound statement in source order.
+
+    A ``match`` header has no body of its own and ends above its first ``case``; its ``case`` clauses are one level
+    deeper.
+    """
+    if isinstance(statement, ast.Match):
+        case_lines = [_keyword_line(case.pattern.lineno, lines, _CASE_KEYWORD) for case in statement.cases]
+        end = _header_end(lines, statement.lineno, case_lines[0])
+        yield _Clause(statement.lineno, end, None, depth, _BODY_BELOW | _OPENS_BLOCK, laid_out=True)
+        for case, line in zip(statement.cases, case_lines, strict=True):
+            yield _clause(line, case.body, lines, depth + 1, 0, laid_out=line == case.pattern.lineno)
+        return
+    flags = 0
+    if isinstance(statement, ast.ClassDef):
+        flags = _CLASS
+    elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        flags = _DEF | (_STUB_DEF if _is_stub_body(statement.body, lines) else 0)
+    yield _clause(statement.lineno, statement.body, lines, depth, flags, laid_out=True)
+    orelse = getattr(statement, "orelse", [])
+    while (
+        len(orelse) == 1
+        and isinstance(elif_ := orelse[0], ast.If)
+        and lines[elif_.lineno - 1].encode()[elif_.col_offset :].startswith(b"elif")
+    ):
+        yield _clause(elif_.lineno, elif_.body, lines, depth, 0, laid_out=False)
+        orelse = elif_.orelse
+    for handler in getattr(statement, "handlers", ()):
+        yield _clause(handler.lineno, handler.body, lines, depth, 0, laid_out=True)
+    for body in (orelse, getattr(statement, "finalbody", None)):
+        if body:
+            start = body[0].lineno
+            if not _body_on_header_line(body, lines):
+                start = _header_end(lines, 1, _statement_start(body[0], lines))
+            yield _clause(start, body, lines, depth, 0, laid_out=False)
+
+
+def _clause(start: int, body: list[ast.stmt], lines: list[str], depth: int, flags: int, *, laid_out: bool) -> _Clause:
+    """Return the clause whose header starts on ``start``, before ``body``.
+
+    A body on the header's line is read from that line, after the header, as black splits it there, but a definition's
+    ``...`` stays on the header's line.
+    """
+    if _body_on_header_line(body, lines):
+        if flags & (_CLASS | _DEF) and _is_stub_body(body, lines):
+            return _Clause(start, _statement_end(body[0], lines), None, depth, flags, laid_out)
+        end, laid_out = body[0].lineno, False
+    else:
+        end = _header_end(lines, start, _statement_start(body[0], lines))
+        flags |= _BODY_BELOW
+    if (match := _FIRST_WORD.match(lines[start - 1])) is not None and match[1] not in _INDEPENDENT_CLAUSES:
+        flags |= _DEPENDENT_CLAUSE
+    return _Clause(start, end, body, depth, flags | _OPENS_BLOCK, laid_out)
+
+
+_LeadingComment: TypeAlias = "tuple[list[int], int | None, int]"
+
+
+class _EmptyLineTracker:
+    """Black's ``EmptyLineTracker`` (stable style) over logical lines given by their kind and depth.
+
+    Each line gets a block ``[before, after]``: the blank lines before and after it. A comment that leads a definition
+    gets the definition's blank lines in its own block, set when the definition comes.
+    """
+
+    __slots__ = ("code_lines", "defs", "leading_comment", "previous", "previous_block", "previous_depth")
+
+    def __init__(self) -> None:
+        self.defs: list[int] = []
+        self.previous: int | None = None
+        self.previous_depth = 0
+        self.previous_block: list[int] = [0, 0]
+        self.leading_comment: _LeadingComment | None = None
+        self.code_lines = 0
+
+    def add(self, flags: int, depth: int, before: int) -> list[int]:
+        """Read the next logical line, with ``before`` blank lines written before it, and return its block."""
+        previous, previous_block = self.previous, self.previous_block
+        before, after = self._empty_lines(flags, depth, min(before, 1 if depth else 2))
+        before = max(0, before - previous_block[1])
+        if self._follows_module_docstring(flags):
+            before = 1
+        block = [before, after]
+        if flags & _COMMENT:
+            if previous is None or (
+                not previous & _DECORATOR and (before or (not previous & _COMMENT and self.leading_comment is None))
+            ):
+                self.leading_comment = block, previous, previous_block[1]
+        else:
+            self.code_lines += 1
+            if not flags & _DECORATOR or before:
+                self.leading_comment = None
+        self.previous, self.previous_depth, self.previous_block = flags, depth, block
+        return block
+
+    def _follows_module_docstring(self, flags: int) -> bool:
+        """Return whether a line other than a definition follows the module docstring, after comments only."""
+        return (
+            self.previous is not None
+            and bool(self.previous & _DOCSTRING)
+            and self.code_lines == 1
+            and not self.previous_depth
+            and not flags & (_CLASS | _DEF)
+        )
+
+    def _empty_lines(self, flags: int, depth: int, before: int) -> tuple[int, int]:
+        user_had_newline = bool(before)
+        previous_def = None
+        while self.defs and self.defs[-1] >= depth:
+            previous_def = self.defs.pop()
+        if flags & (_DEF | _CLASS):
+            self.defs.append(depth)
+        if (previous := self.previous) is None:
+            return 0, 0
+        if flags & _DOCSTRING:
+            if previous & _CLASS:
+                return 0, 1
+            if previous & _OPENS_BLOCK and previous & _DEF:
+                return 0, 0
+        if previous_def is not None:
+            before = 1 if depth or (previous_def and flags & _DEPENDENT_CLAUSE) else 2
+        if flags & (_DECORATOR | _DEF | _CLASS):
+            return self._empty_lines_before_definition(depth, before, user_had_newline=user_had_newline), 0
+        if previous & _IMPORT and not flags & _IMPORT and depth == self.previous_depth:
+            return (before or 1) if depth else 1, 0
+        return before, 0
+
+    def _empty_lines_before_definition(self, depth: int, before: int, *, user_had_newline: bool) -> int:
+        previous = cast("int", self.previous)
+        if previous & _DECORATOR:
+            return 0
+        if self.previous_depth < depth and previous & (_CLASS | _DEF):
+            return int(user_had_newline)
+        leading_comment = None
+        if previous & _COMMENT and self.previous_depth == depth and not before:
+            leading_comment = self.leading_comment
+            if (
+                leading_comment is None
+                or leading_comment[1] is None
+                or leading_comment[1] & (_CLASS | _OPENS_BLOCK)
+                or leading_comment[0][0] > 1
+            ):
+                return 0
+        newlines = 1 if depth else 2
+        if previous & _STUB_DEF and not user_had_newline:
+            newlines = 0
+        if leading_comment is not None:
+            block, _, previous_after = leading_comment
+            block[0] = max(block[0], newlines) - previous_after
+            return 0
+        return newlines
+
+
+class _BlankLinePlacer:
+    """Put black's blank lines between the logical lines of a module and indent each comment as its block.
+
+    A comment between statements belongs to the block a black parse gives it: one after the last statement of a block
+    stays in it while it is indented at least as far, else it moves to the enclosing block. The lines between the
+    imports of the module's import block are left as they are; the lines before and after it are always written,
+    and the lines after it start with ``moved_comments``.
+    """
+
+    __slots__ = ("columns", "import_block", "indents", "lines", "moved_comments", "previous", "replacements", "tracker")
+
+    def __init__(self, lines: list[str], import_block: tuple[int, int], moved_comments: list[str]) -> None:
+        self.lines = lines
+        self.import_block = import_block
+        self.moved_comments = moved_comments
+        self.replacements: list[_LineReplacement] = []
+        self.tracker = _EmptyLineTracker()
+        self.columns: list[int] = []
+        self.indents: list[str] = []
+        self.previous = (0, 0, 0)
+
+    def place(self, tree: ast.Module) -> list[_LineReplacement]:
+        """Return the replacements of the lines between the logical lines of ``tree``."""
+        for start, end, depth, flags in _logical_lines(tree.body, self.lines, 0):
+            previous_end = self.previous[0]
+            if start <= previous_end:
+                self.tracker.add(flags, depth, 0)
+                self.previous = max(previous_end, end), self.previous[1], self.previous[2]
+                continue
+            line = self.lines[start - 1]
+            indent = line[: len(line) - len(line.lstrip(" \t"))]
+            after, comments, blank = self._gap_comments(start - 1, depth, indent)
+            self._replace_gap(start - 1, after, comments, self.tracker.add(flags, depth, blank)[0])
+            del self.columns[depth:], self.indents[depth:]
+            self.columns.append(len(indent))
+            self.indents.append(indent)
+            self.previous = end, depth, flags
+        if self.previous[0] < len(self.lines) or self.moved_comments:
+            after, comments, _ = self._gap_comments(len(self.lines), 0, "")
+            self._replace_gap(len(self.lines), after, comments, 0)
+        return self.replacements
+
+    def _gap_comments(self, end: int, depth: int, indent: str) -> tuple[int, list[tuple[list[int], str]], int]:
+        """Read the comments of the gap that ends on ``end``, before a line at ``depth`` indented by ``indent``.
+
+        Return the blank lines after the line before the gap, each comment's block and text, and the blank lines left.
+        """
+        previous_end, previous_depth, previous_flags = self.previous
+        after = self.tracker.previous_block[1]
+        comments: list[tuple[list[int], str]] = []
+        blank = 0
+        level = depth if previous_flags & _BODY_BELOW else previous_depth
+        gap = self.lines[previous_end:end]
+        if previous_end == self.import_block[1] and self.moved_comments:
+            gap = [*self.moved_comments, *gap]
+        for line in gap:
+            if not (text := line.lstrip()):
+                blank += 1
+                continue
+            if not previous_flags & _BODY_BELOW:
+                column = len(line) - len(line.lstrip(" \t"))
+                while level > depth and column < self.columns[level]:
+                    level -= 1
+            comments.append((
+                self.tracker.add(_COMMENT, level, blank),
+                f"{indent if level == depth else self.indents[level]}{text}",
+            ))
+            blank = 0
+        return after, comments, blank
+
+    def _replace_gap(self, end: int, after: int, comments: list[tuple[list[int], str]], blank: int) -> None:
+        previous_end = self.previous[0]
+        import_block_start, import_block_end = self.import_block
+        if import_block_start <= previous_end < import_block_end:
+            return
+        new_lines: list[str] = []
+        for block, text in comments:
+            new_lines.extend([""] * (after + block[0]))
+            new_lines.append(text)
+            after = block[1]
+        new_lines.extend([""] * (after + blank))
+        if (
+            import_block_end and (end + 1 == import_block_start or previous_end == import_block_end)
+        ) or new_lines != self.lines[previous_end:end]:
+            self.replacements.append((previous_end + 1, end, new_lines))
 
 
 def _module_docstring_node(tree: ast.Module) -> ast.Expr | None:
@@ -2045,25 +1127,9 @@ def _module_docstring_node(tree: ast.Module) -> ast.Expr | None:
 
 
 def _docstring_node(first_node: ast.stmt) -> ast.Expr | None:
-    if (
-        isinstance(first_node, ast.Expr)
-        and isinstance(first_node.value, ast.Constant)
-        and isinstance(first_node.value.value, str)
-    ):
+    if isinstance(first_node, ast.Expr) and _is_string_constant(first_node.value):
         return first_node
     return None
-
-
-def _leading_lines_before_imports(lines: list[str], first_import_line: int, tree: ast.Module) -> list[str]:
-    leading_lines = list(lines[: first_import_line - 1])
-    docstring_node = _module_docstring_node(tree)
-    if (
-        docstring_node is not None
-        and docstring_node.end_lineno == len(leading_lines)
-        and (not leading_lines or leading_lines[-1].strip())
-    ):
-        leading_lines.append("")
-    return leading_lines
 
 
 def _iter_module_import_nodes(tree: ast.Module) -> list[ast.Import | ast.ImportFrom]:
@@ -2074,17 +1140,59 @@ def _iter_module_import_nodes(tree: ast.Module) -> list[ast.Import | ast.ImportF
     import_nodes: list[ast.Import | ast.ImportFrom] = []
     for node in body_nodes:
         if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            while import_nodes and (import_nodes[-1].end_lineno or import_nodes[-1].lineno) >= node.lineno:
+                import_nodes.pop()
             break
         import_nodes.append(node)
     return import_nodes
 
 
-def _apply_line_replacements(lines: list[str], replacements: list[_LineReplacement], *, offset: int = 0) -> list[str]:
+def _import_block_comments(
+    import_nodes: Sequence[ast.Import | ast.ImportFrom], lines: list[str]
+) -> tuple[dict[int, list[str]], list[str]]:
+    """Split the comment lines between the imports of the module's import block as isort does.
+
+    Return the comment lines right above each import, which move with it, and the lines from each other comment to the
+    blank line that ends it, which isort moves below the block.
+    """
+    comments_above: dict[int, list[str]] = {}
+    moved: list[str] = []
+    for index in range(1, len(import_nodes)):
+        previous = import_nodes[index - 1]
+        gap = lines[previous.end_lineno or previous.lineno : import_nodes[index].lineno - 1]
+        if not any(gap):
+            continue
+        split = len(gap)
+        while split and gap[split - 1]:
+            split -= 1
+        if split < len(gap):
+            comments_above[index] = [line.strip() for line in gap[split:]]
+        if (first := next((line_index for line_index, line in enumerate(gap[:split]) if line), None)) is not None:
+            moved.extend(line.strip() for line in gap[first:split])
+    return comments_above, moved
+
+
+def _disjoint_replacements(replacements: Sequence[_LineReplacement]) -> list[_LineReplacement]:
+    """Return the replacements in line order, leaving out each one whose lines another one before it replaces.
+
+    A replacement inside another one, such as the blank lines between two imports of a sorted run, is part of it. One
+    that ends before it starts inserts its lines there, before a replacement that starts on the same line.
+    """
+    kept: list[_LineReplacement] = []
+    for replacement in sorted(replacements, key=lambda item: (item[0], item[1] >= item[0], -item[1])):
+        if not kept or replacement[0] > kept[-1][1]:
+            kept.append(replacement)
+    return kept
+
+
+def _apply_line_replacements(
+    lines: list[str], replacements: Sequence[_LineReplacement], *, offset: int = 0
+) -> list[str]:
     formatted_lines = list(lines)
-    for start, end, replacement_lines in sorted(replacements, reverse=True):
+    for start, end, replacement_lines in reversed(_disjoint_replacements(replacements)):
         start_index = start - offset - 1
         end_index = end - offset
-        if start_index < 0 or end_index > len(formatted_lines):  # pragma: no cover
+        if start_index < 0 or end_index > len(formatted_lines):
             continue
         formatted_lines[start_index:end_index] = replacement_lines
     return formatted_lines
@@ -2097,85 +1205,140 @@ def _previous_non_empty_line_index(lines: list[str]) -> int:
     return index
 
 
-def _ensure_post_class_annotation_assignment_spacing(
-    formatted_lines: list[str],
-    line: str,
-    *,
-    previous_top_level_class_or_function: bool,
-) -> None:
-    if not previous_top_level_class_or_function or ".__annotations__[" not in line:
-        return
-
-    previous_line_index = _previous_non_empty_line_index(formatted_lines)
-    if previous_line_index < 0 or not formatted_lines[previous_line_index].startswith((" ", "\t")):
-        return
-
-    while len(formatted_lines) - previous_line_index - 1 < MAX_TOP_LEVEL_BLANK_LINES:
-        formatted_lines.append("")
-
-
 def _normalize_top_level_blank_lines(code: str) -> str:
+    """Put black's blank lines between top-level statements: two around definitions, none after a decorator.
+
+    A definition right after a function whose body is a stub ``...`` on its header line gets none, as black keeps a
+    run of ``@overload`` stubs together.
+    """
     string_lines: set[int] = set()
     # Multi-line STRING tokens can only come from triple quotes or backslash-continuation.
     if ('"""' in code) or ("'''" in code) or ("\\\n" in code) or ("\\\r\n" in code):
-        for token in tokenize.generate_tokens(StringIO(code).readline):
+        for token in _string_tokens(code):
             if token.type == tokenize.STRING and token.start[0] != token.end[0]:
                 string_lines.update(range(token.start[0], token.end[0] + 1))
 
     lines = _split_python_lines(code)
     formatted_lines: list[str] = []
-    previous_top_level_class_or_function = False
+    previous_definition = previous_function = False
+    in_decorator = False
     for line_number, line in enumerate(lines, start=1):
         if line and not line.startswith((" ", "\t")) and line_number not in string_lines:
-            _ensure_post_class_annotation_assignment_spacing(
-                formatted_lines,
-                line,
-                previous_top_level_class_or_function=previous_top_level_class_or_function,
-            )
-            if line.startswith(("@", "class ", "def ", "async def ")):
-                previous_line_index = _previous_non_empty_line_index(formatted_lines)
-                if previous_line_index >= 0 and formatted_lines[previous_line_index].startswith("@"):
-                    while formatted_lines and not formatted_lines[-1]:
-                        formatted_lines.pop()
-                elif (
-                    line.startswith(("class ", "def ", "async def "))
-                    and previous_line_index >= 0
-                    and not formatted_lines[previous_line_index].startswith((" ", "\t"))
-                ):
-                    while len(formatted_lines) - previous_line_index - 1 < MAX_TOP_LEVEL_BLANK_LINES:
-                        formatted_lines.append("")
+            continuation = line.startswith((")", "]", "}"))
+            previous_line_index = _previous_non_empty_line_index(formatted_lines)
+            starts_definition = not continuation and line.startswith(("@", *_DEF_PREFIXES))
+            if starts_definition and in_decorator:
+                while formatted_lines and not formatted_lines[-1]:
+                    formatted_lines.pop()
+            elif previous_line_index >= 0 and (  # noqa: PLR0916
+                (
+                    starts_definition
+                    and not (
+                        previous_line_index == len(formatted_lines) - 1
+                        and (
+                            formatted_lines[previous_line_index].startswith("#")
+                            or (previous_function and formatted_lines[previous_line_index].endswith(": ..."))
+                        )
+                    )
+                )
+                or (
+                    not continuation
+                    and previous_definition
+                    and formatted_lines[previous_line_index].startswith((" ", "\t"))
+                )
+            ):
+                while len(formatted_lines) - previous_line_index - 1 < MAX_TOP_LEVEL_BLANK_LINES:
+                    formatted_lines.append("")
             while len(formatted_lines) > MAX_TOP_LEVEL_BLANK_LINES and formatted_lines[
                 -(MAX_TOP_LEVEL_BLANK_LINES + 1) :
             ] == [""] * (MAX_TOP_LEVEL_BLANK_LINES + 1):
                 formatted_lines.pop()
-            previous_top_level_class_or_function = line.startswith(("class ", "def ", "async def "))
+            if not continuation:
+                previous_definition = line.startswith(_DEF_PREFIXES)
+                previous_function = line.startswith(_DEF_PREFIXES[1:])
+                in_decorator = line.startswith("@")
         formatted_lines.append(line)
     return "\n".join(formatted_lines)
 
 
+def _source_span(lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> str:
+    """Return the text between two ``(row, column)`` token positions of ``lines``."""
+    (start_row, start_column), (end_row, end_column) = start, end
+    if start_row == end_row:
+        return lines[start_row - 1][start_column:end_column]
+    middle = lines[start_row : end_row - 1]
+    return "\n".join((lines[start_row - 1][start_column:], *middle, lines[end_row - 1][:end_column]))
+
+
+def _string_tokens(code: str) -> Iterator[tokenize.TokenInfo]:
+    """Yield the tokens of ``code`` with each f-string as one STRING token, as tokenize reads it before Python 3.12."""
+    lines = code.split("\n")
+    for first, last in string_token_spans(code, template_strings=False):
+        if first is last:
+            yield first
+        else:
+            text = _source_span(lines, first.start, last.end)
+            yield tokenize.TokenInfo(tokenize.STRING, text, first.start, last.end, first.line)
+
+
+_ESCAPED_QUOTES = {quote: re.compile(rf"([^\\]|^)\\((?:\\\\)*){quote}") for quote in "'\""}
+_UNESCAPED_QUOTES = {quote: re.compile(rf"(([^\\]|^)(\\\\)*){quote}") for quote in "'\""}
+
+
+def _sub_twice(pattern: re.Pattern[str], replacement: str, text: str) -> str:
+    """Replace the matches of ``pattern`` twice, so that matches that share a character are all replaced."""
+    return pattern.sub(replacement, pattern.sub(replacement, text))
+
+
+def _has_escaped_f_string_field(prefix: str, body: str) -> bool:
+    return "f" in prefix.casefold() and any("\\" in body[start:end] for start, end in iter_fexpr_spans(body))
+
+
+def _normalized_string_quotes(prefix: str, quote: str, body: str) -> str:
+    """Return a one-quote string literal with the quotes black's ``normalize_string_quotes`` chooses.
+
+    Double quotes are preferred unless they need more escapes; escapes the chosen quotes do not need are removed. A
+    raw string keeps its body, and an f-string whose replacement fields would hold a backslash keeps its quotes.
+    """
+    new_quote = "'" if quote == '"' else '"'
+    if _has_escaped_f_string_field(prefix, body):
+        return f"{prefix}{quote}{body}{quote}"
+    if "r" in prefix.casefold():
+        if _UNESCAPED_QUOTES[new_quote].search(body):
+            return f"{prefix}{quote}{body}{quote}"
+        new_body = body
+    else:
+        body = _sub_twice(_ESCAPED_QUOTES[new_quote], rf"\1\2{new_quote}", body)
+        new_body = _sub_twice(_ESCAPED_QUOTES[quote], rf"\1\2{quote}", body)
+        new_body = _sub_twice(_UNESCAPED_QUOTES[new_quote], rf"\1\\{new_quote}", new_body)
+    escapes, new_escapes = body.count("\\"), new_body.count("\\")
+    if (
+        _has_escaped_f_string_field(prefix, new_body)
+        or new_escapes > escapes
+        or (new_escapes == escapes and quote == '"')
+    ):
+        return f"{prefix}{quote}{body}{quote}"
+    return f"{prefix}{new_quote}{new_body}{new_quote}"
+
+
 def _normalize_string_quotes(code: str) -> str:
+    """Give each one-quote string literal of ``code`` the quotes black chooses; triple-quoted strings stay."""
     tokens: list[tokenize.TokenInfo] = []
-    for token in tokenize.generate_tokens(StringIO(code).readline):
-        normalized_token = token
-        if token.type == tokenize.STRING and (string_match := STRING_PREFIX_PATTERN.match(token.string)) is not None:
-            prefix, quote = string_match.groups()
-            if quote == "'":
-                body = token.string[string_match.end() : -1]
-                if '"' not in body and not body.endswith("\\"):
-                    normalized_token = tokenize.TokenInfo(
-                        token.type,
-                        f'{prefix}"{body}"',
-                        token.start,
-                        token.end,
-                        token.line,
-                    )
-        tokens.append(normalized_token)
+    for token in _string_tokens(code):
+        if (
+            token.type == tokenize.STRING
+            and (string_match := STRING_PREFIX_PATTERN.match(token.string)) is not None
+            and len(quote := string_match[2]) == 1
+        ):
+            text = _normalized_string_quotes(string_match[1], quote, token.string[string_match.end() : -1])
+            token = tokenize.TokenInfo(token.type, text, token.start, token.end, token.line)  # noqa: PLW2901
+        tokens.append(token)
     return tokenize.untokenize(tokens)
 
 
 def _normalize_string_quotes_if_needed(code: str, *, source_is_valid: bool) -> str:
     """Normalize string quotes when the already-validated source may contain a candidate."""
-    if type(code) is not str or not source_is_valid or "'" in code or "\t" in code or "\f" in code:
+    if type(code) is not str or not source_is_valid or any(character in code for character in "'\\\t\f"):
         return _normalize_string_quotes(code)
     return code
 
@@ -2185,11 +1348,19 @@ def _finalize_builtin_code(
     *,
     string_normalization: bool,
     source_is_valid: bool = False,
+    blank_lines_placed: bool = False,
 ) -> str:
-    formatted_code = _normalize_top_level_blank_lines(code.strip("\n"))
+    """End the code with one newline, put black's top-level blank lines unless they are placed, and normalize quotes."""
+    formatted_code = code.strip("\n") if blank_lines_placed else _normalize_top_level_blank_lines(code.strip("\n"))
     if string_normalization:
         formatted_code = _normalize_string_quotes_if_needed(formatted_code, source_is_valid=source_is_valid)
     return f"{formatted_code}\n"
+
+
+def _join_import_block(import_block: str, body: str) -> str:
+    """Join the import block and the body, two blank lines before a leading definition and one otherwise."""
+    separator = "\n\n\n" if body.startswith((*_DEF_PREFIXES, "@")) else "\n\n"
+    return f"{import_block}{separator}{body}"
 
 
 def _generated_import_prefix_end(lines: list[str]) -> int | None:
@@ -2218,7 +1389,7 @@ def _generated_import_prefix_end(lines: list[str]) -> int | None:
     return import_end
 
 
-def _try_apply_builtin_generated_formatter(  # noqa: PLR0911, PLR0913
+def _try_apply_builtin_generated_formatter(  # noqa: PLR0911
     code: str,
     *,
     line_length: int,
@@ -2237,7 +1408,7 @@ def _try_apply_builtin_generated_formatter(  # noqa: PLR0911, PLR0913
     for source_line in _split_python_lines(code):
         line = source_line.rstrip()
         if (
-            len(line) > line_length  # noqa: PLR0916
+            str_width(line) > line_length  # noqa: PLR0916
             or "ConfigDict(" in line
             or "TypeAlias" in line
             or "TypedDict(" in line
@@ -2264,19 +1435,19 @@ def _try_apply_builtin_generated_formatter(  # noqa: PLR0911, PLR0913
     if not (import_nodes := _iter_module_import_nodes(import_tree)) or len(import_nodes) != len(import_tree.body):
         return None
 
-    import_block = _build_builtin_import_block(import_nodes, line_length, lines, known_first_party)
+    import_block = _build_builtin_import_block(
+        import_nodes, line_length, lines, known_first_party, _ImportNames(python_version=python_version)
+    )
     body_start = import_end
     while body_start < len(lines) and not lines[body_start]:
         body_start += 1
     del lines[:body_start]
     if not lines:
         return _finalize_builtin_code(import_block, string_normalization=False)
-    body = "\n".join(lines)
-    separator = "\n\n\n" if body.startswith(("class ", "def ", "async def ", "@")) else "\n\n"
-    return _finalize_builtin_code(f"{import_block}{separator}{body}", string_normalization=False)
+    return _finalize_builtin_code(_join_import_block(import_block, "\n".join(lines)), string_normalization=False)
 
 
-def _apply_builtin_generated_formatter(  # noqa: PLR0913
+def _apply_builtin_generated_formatter(
     code: str,
     *,
     line_length: int = DEFAULT_LINE_LENGTH,
@@ -2307,7 +1478,7 @@ def _apply_builtin_generated_formatter(  # noqa: PLR0913
     )
 
 
-def apply_builtin_formatter(  # noqa: PLR0913, PLR0914
+def apply_builtin_formatter(
     code: str,
     *,
     line_length: int = DEFAULT_LINE_LENGTH,
@@ -2316,8 +1487,308 @@ def apply_builtin_formatter(  # noqa: PLR0913, PLR0914
     string_normalization: bool = False,
     python_version: PythonVersion | None = None,
 ) -> str:
-    """Apply dependency-free formatting for generated Python code."""
-    lines = [line.rstrip() for line in _split_python_lines(code)]
+    """Apply dependency-free formatting for generated Python code.
+
+    Identifier characters of a target newer than the running interpreter are lent letters it parses while formatting,
+    and the names it reads back take the target's NFKC form, so the result is the one the target's interpreter gives.
+    """
+    lent = host_identifiers(code)
+    formatted = _apply_builtin_formatter(
+        code if lent is None else lent.source,
+        line_length=line_length,
+        known_first_party=known_first_party,
+        wrap_string_literal=wrap_string_literal,
+        string_normalization=string_normalization,
+        names=_ImportNames(str if lent is None else lent.restore_text, python_version),
+        lent=lent,
+    )
+    return formatted if lent is None else lent.restore_text(formatted)
+
+
+def _rename_lent_identifiers(tree: ast.AST, lent: HostIdentifiers) -> None:
+    """Spell each identifier the running interpreter parsed with lent letters as the target parses it.
+
+    Strings take their characters back, so that `repr` spells them as it does without lending.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                node.value = lent.restore_text(node.value)
+            continue
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, str) and field != "tag":
+                setattr(node, field, lent.parsed_name(value))
+
+
+_DOCSTRING_LINE_CONTINUATION = re.compile(r"\\\s*\n")
+_STRING_PREFIX_CHARACTERS = "furbFURB"
+
+
+def _leading_tabs_expanded(text: str) -> list[str]:
+    """Split ``text`` into lines and expand the tabs of each line's indentation, as Python reads indentation."""
+    lines = []
+    for line in text.splitlines():
+        stripped_line = line.lstrip()
+        if not stripped_line or stripped_line == line:
+            lines.append(line)
+        else:
+            lines.append(line[: len(line) - len(stripped_line)].expandtabs() + stripped_line)
+    if text.endswith("\n"):
+        lines.append("")
+    return lines
+
+
+def _fix_multiline_docstring(docstring: str, indent: str) -> str:
+    """Re-indent the lines of a multi-line docstring to ``indent`` and strip their ends (PEP 257 trimming)."""
+    lines = _leading_tabs_expanded(docstring)
+    common = min((len(line) - len(line.lstrip()) for line in lines[1:] if line.lstrip()), default=None)
+    trimmed = [lines[0].strip()]
+    if common is not None:
+        last_line_index = len(lines) - 2
+        for index, line in enumerate(lines[1:]):
+            stripped_line = line[common:].rstrip()
+            trimmed.append(f"{indent}{stripped_line}" if stripped_line or index == last_line_index else "")
+    return "\n".join(trimmed)
+
+
+def _laid_out_docstring(text: str, indent: str, line_length: int) -> str:
+    """Return the docstring literal ``text`` as black writes it: trimmed, re-indented and padded before its quotes.
+
+    A docstring with a backslash at a line end stays as it is, as black leaves it.
+    """
+    if _DOCSTRING_LINE_CONTINUATION.search(text):
+        return text
+    body = text.lstrip(_STRING_PREFIX_CHARACTERS)
+    prefix = text[: len(text) - len(body)]
+    quote_char = body[0]
+    quote_length = 3 if body[1] == quote_char else 1
+    docstring = body[quote_length:-quote_length]
+    started_empty = not docstring
+    docstring = _fix_multiline_docstring(docstring, indent) if "\n" in text else docstring.strip()
+    trailing_backslash = ends_with_quote = False
+    if docstring:
+        if docstring[0] == quote_char:
+            docstring = f" {docstring}"
+        if ends_with_quote := docstring[-1] == quote_char:
+            docstring += " "
+        if (len(docstring) - len(docstring.rstrip("\\"))) % 2:
+            docstring += " "
+            trailing_backslash = True
+    elif not started_empty:
+        docstring = " "
+    quote = quote_char * quote_length
+    lines = docstring.splitlines()
+    if (
+        quote_length == 3  # noqa: PLR0916, PLR2004
+        and len(lines) > 1
+        and len(lines[-1]) + quote_length > line_length
+        and len(indent) + quote_length <= line_length
+        and not trailing_backslash
+        and text[-1 - quote_length] != "\n"
+    ):
+        return f"{prefix}{quote}{docstring[:-1] if ends_with_quote else docstring}\n{indent}{quote}"
+    return f"{prefix}{quote}{docstring}{quote}"
+
+
+def _strip_line_ends(code: str, line_length: int) -> str:
+    """Strip the end of each line outside string literals, and lay out docstrings as black does.
+
+    A line that ends inside a string keeps its end, which is part of the string's value.
+    """
+    if '"""' not in code and "'''" not in code:
+        return "\n".join(line.rstrip() for line in code.split("\n"))
+    line_starts = [0]
+    for line in code.split("\n"):
+        line_starts.append(line_starts[-1] + len(line) + 1)
+    try:
+        spans = [
+            span for span in string_token_spans(code, template_strings=False) if span[0].type not in _NON_CODE_TOKENS
+        ]
+    except (tokenize.TokenError, SyntaxError):
+        return "\n".join(line.rstrip() for line in code.split("\n"))
+    pieces: list[str] = []
+    cursor = 0
+    for index, (first, last) in enumerate(spans):
+        if not (first is not last or first.type == tokenize.STRING):
+            continue
+        is_docstring = (
+            first is last
+            and not set(first.string[: len(first.string) - len(first.string.lstrip(_STRING_PREFIX_CHARACTERS))])
+            & set("bBfF")
+            and (not index or spans[index - 1][0].type == tokenize.INDENT)
+            and index + 1 < len(spans)
+            and spans[index + 1][0].type == tokenize.NEWLINE
+        )
+        if first.start[0] == last.end[0] and not is_docstring:
+            continue
+        start = line_starts[first.start[0] - 1] + first.start[1]
+        end = line_starts[last.end[0] - 1] + last.end[1]
+        pieces.append(_strip_ends_before_last(code[cursor:start]))
+        text = code[start:end]
+        pieces.append(_laid_out_docstring(text, " " * first.start[1], line_length) if is_docstring else text)
+        cursor = end
+    pieces.append("\n".join(line.rstrip() for line in code[cursor:].split("\n")))
+    return "".join(pieces)
+
+
+_COMMENT_EXCEPTIONS = " !:#'"
+_FMT_DIRECTIVES = frozenset({
+    "# fmt: off",
+    "# fmt:off",
+    "# yapf: disable",
+    "# fmt: skip",
+    "# fmt:skip",
+    "# fmt: on",
+    "# fmt:on",
+    "# yapf: enable",
+})
+_F_STRING_STARTS = frozenset(
+    getattr(tokenize, name) for name in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, name)
+)
+_F_STRING_ENDS = frozenset(
+    getattr(tokenize, name) for name in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, name)
+)
+
+
+def _is_type_comment(text: str) -> bool:
+    return text.startswith("#") and text[1:].lstrip().startswith("type:")
+
+
+def _has_fmt_directive(comment: str) -> bool:
+    """Return whether ``comment`` holds a ``fmt``/``yapf`` directive, alone or among others, as black reads it."""
+    return (
+        comment in _FMT_DIRECTIVES
+        or any(f"# {part.strip()}" in _FMT_DIRECTIVES for part in comment.split("# ")[1:])
+        or any(f"# {part.strip()}" in _FMT_DIRECTIVES for part in comment.strip("# ").split(";"))
+    )
+
+
+def _black_comment(comment: str) -> str:
+    """Return ``comment`` as black writes it: one space after the hash, except before ``!``, ``:``, ``#``, ``'``.
+
+    A type comment is spelled ``# type: <value>`` and a leading no-break space becomes a space.
+    """
+    content = comment[1:]
+    if content[:1] == "\N{NO-BREAK SPACE}" and not _is_type_comment(f"# {content.lstrip()}"):
+        content = f" {content[1:]}"
+    if "\N{NO-BREAK SPACE}" not in content and _is_type_comment(f"#{content}"):
+        type_part, value_part = content.split(":", 1)
+        content = f"{type_part.strip()}: {value_part.strip()}"
+    if content and content[0] not in _COMMENT_EXCEPTIONS:
+        content = f" {content}"
+    return f"#{content}"
+
+
+def _normalize_comments(code: str) -> str:
+    """Write each comment as black does, with two spaces between code and a comment after it.
+
+    A comment in an f-string's replacement field, and the spacing before a comment with a ``fmt`` directive, stay as
+    they are. Code the tokenizer rejects stays as it is.
+    """
+    if "#" not in code:
+        return code
+    lines = code.split("\n")
+    f_string_depth = 0
+    try:
+        for token in tokenize.generate_tokens(StringIO(code).readline):
+            if token.type in _F_STRING_STARTS:
+                f_string_depth += 1
+            elif token.type in _F_STRING_ENDS:
+                f_string_depth -= 1
+            elif token.type == tokenize.COMMENT and not f_string_depth:
+                if _has_fmt_directive(token.string):
+                    continue
+                row, column = token.start
+                line = lines[row - 1]
+                comment = _black_comment(token.string)
+                code_before = line[:column].rstrip()
+                lines[row - 1] = f"{code_before}  {comment}" if code_before else f"{line[:column]}{comment}"
+    except (tokenize.TokenError, SyntaxError):
+        return code
+    return "\n".join(lines)
+
+
+_INDENT = "    "
+
+
+def _is_misindented(tree: ast.Module, lines: list[str]) -> bool:
+    """Return whether a logical line of ``tree`` is not indented by four spaces for each block it is in."""
+    previous_end = 0
+    for start, end, depth, _ in _logical_lines(tree.body, lines, 0):
+        if start > previous_end and (
+            not (line := lines[start - 1]).startswith(_INDENT * depth) or line[len(_INDENT) * depth] in " \t"
+        ):
+            return True
+        previous_end = max(previous_end, end)
+    return False
+
+
+def _reindented(code: str) -> str:
+    """Indent ``code``, which parses, by four spaces for each block, as black does.
+
+    The lines that continue a statement move with its first line, a comment line between statements takes the indent
+    of the deepest open block it is indented as far as, and the lines inside a string stay as they are.
+    """
+    lines = code.split("\n")
+    columns = [0]
+    first_row = delta = 0
+    string_rows: set[int] = set()
+    f_string_rows: list[int] = []
+    for token in tokenize.generate_tokens(StringIO(code).readline):
+        kind, (row, column) = token.type, token.start
+        if kind == tokenize.INDENT:
+            columns.append(len(token.string))
+        elif kind == tokenize.DEDENT:
+            columns.pop()
+        elif kind in _F_STRING_STARTS:
+            f_string_rows.append(row)
+        elif kind in _F_STRING_ENDS or kind == tokenize.STRING:
+            string_rows.update(range((f_string_rows.pop() if kind in _F_STRING_ENDS else row) + 1, token.end[0] + 1))
+        if kind in _LAYOUT_TOKENS:
+            continue
+        if first_row:
+            if kind == tokenize.NEWLINE:
+                _shift_lines(lines, range(first_row, row), delta, string_rows)
+                first_row = 0
+        elif kind == tokenize.COMMENT:
+            lines[row - 1] = f"{_INDENT * sum(1 for indent in columns[1:] if indent <= column)}{token.string}"
+        else:
+            first_row = row
+            delta = len(_INDENT) * (len(columns) - 1) - column
+            lines[row - 1] = f"{_INDENT * (len(columns) - 1)}{lines[row - 1][column:]}"
+    return "\n".join(lines)
+
+
+_LAYOUT_TOKENS = frozenset({tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.ENDMARKER})
+
+
+def _shift_lines(lines: list[str], indexes: range, delta: int, string_rows: AbstractSet[int]) -> None:
+    """Move the lines at ``indexes`` right by ``delta`` columns, but not those a string continues on."""
+    for index in indexes:
+        if index + 1 not in string_rows and (line := lines[index]):
+            lead = len(line) - len(line.lstrip(" \t"))
+            lines[index] = f"{' ' * max(0, lead + delta)}{line[lead:]}"
+
+
+def _strip_ends_before_last(text: str) -> str:
+    """Strip the end of every line of ``text`` but the last, which a string literal continues."""
+    *complete, last = text.split("\n")
+    return "".join(f"{line.rstrip()}\n" for line in complete) + last
+
+
+def _apply_builtin_formatter(  # noqa: PLR0914
+    code: str,
+    *,
+    line_length: int,
+    known_first_party: frozenset[str],
+    wrap_string_literal: bool,
+    string_normalization: bool,
+    names: _ImportNames,
+    lent: HostIdentifiers | None,
+) -> str:
+    python_version = names.python_version
+    stripped = _strip_line_ends(normalize_newlines(code), line_length)
+    lines = _split_python_lines(_normalize_comments(stripped))
     start = 0
     while start < len(lines) and not lines[start]:
         start += 1
@@ -2329,40 +1800,64 @@ def apply_builtin_formatter(  # noqa: PLR0913, PLR0914
 
     tree, source_is_valid = _parse_builtin_code_with_source_validity(code, python_version)
     if tree is None:
-        return f"{code}\n"
+        # Code that does not parse (also newer-target syntax the running Python cannot read) keeps its comments as
+        # written: the tokenizer may read part of a string as a comment.
+        written = "\n".join(_split_python_lines(stripped)).strip("\n")
+        return f"{written}\n"
+    if _is_misindented(tree, lines):
+        reindented = _strip_line_ends(_reindented(code), line_length)
+        reindented_tree, reindented_is_valid = _parse_builtin_code_with_source_validity(reindented, python_version)
+        if reindented_tree is not None:
+            code, tree, source_is_valid = reindented, reindented_tree, reindented_is_valid
+            lines = _split_python_lines(code)
+    if (
+        string_normalization
+        and (normalized := _normalize_string_quotes_if_needed(code, source_is_valid=source_is_valid)) != code
+        and (normalized_tree := _parse_builtin_code_with_source_validity(normalized, python_version)[0]) is not None
+    ):
+        code, tree = normalized, normalized_tree
+        lines = _split_python_lines(code)
+    if lent is not None:
+        _rename_lent_identifiers(tree, lent)
 
+    import_nodes = _iter_module_import_nodes(tree)
+    comments_above, moved_comments = _import_block_comments(import_nodes, lines)
     replacements = _collect_builtin_replacements(
         tree,
         lines,
         line_length,
-        code,
         known_first_party,
         wrap_string_literal=wrap_string_literal,
+        names=names,
+        import_block=(import_nodes[0].lineno, import_nodes[-1].end_lineno or import_nodes[-1].lineno)
+        if import_nodes
+        else (0, 0),
+        moved_comments=moved_comments,
     )
-    if _needs_pep695_type_alias_placeholders(python_version):
-        replacements.extend(_collect_pep695_type_alias_replacements(lines, line_length))
-    import_nodes = _iter_module_import_nodes(tree)
 
     if not import_nodes:
         formatted_lines = _apply_line_replacements(lines, replacements)
         return _finalize_builtin_code(
             "\n".join(formatted_lines),
-            string_normalization=string_normalization,
+            string_normalization=string_normalization and wrap_string_literal,
             source_is_valid=source_is_valid,
+            blank_lines_placed=True,
         )
 
     first_line = import_nodes[0].lineno
     last_line = import_nodes[-1].end_lineno or import_nodes[-1].lineno
-    leading = "\n".join(_leading_lines_before_imports(lines, first_line, tree))
+    leading = "\n".join(
+        _apply_line_replacements(lines[: first_line - 1], [item for item in replacements if item[1] < first_line])
+    )
     body_lines = _apply_line_replacements(lines[last_line:], replacements, offset=last_line)
-    body = "\n".join(body_lines).strip("\n")
-    import_block = _build_builtin_import_block(import_nodes, line_length, lines, known_first_party)
+    body = "\n".join(body_lines).rstrip("\n")
+    import_block = _build_builtin_import_block(
+        import_nodes, line_length, lines, known_first_party, names, comments_above=comments_above
+    )
     formatted_code = f"{leading}\n{import_block}" if leading else import_block
-    if body:
-        separator = "\n\n\n" if body.startswith(("class ", "def ", "async def ", "@")) else "\n\n"
-        formatted_code = f"{formatted_code}{separator}{body}" if formatted_code else body
     return _finalize_builtin_code(
-        formatted_code,
-        string_normalization=string_normalization,
+        f"{formatted_code}\n{body}" if body else formatted_code,
+        string_normalization=string_normalization and wrap_string_literal,
         source_is_valid=source_is_valid,
+        blank_lines_placed=True,
     )

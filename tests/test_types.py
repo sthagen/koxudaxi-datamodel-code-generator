@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
+from functools import reduce
 from pathlib import Path
+from pprint import pformat
 from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from pydantic import TypeAdapter
 
+from datamodel_code_generator import PythonVersion
 from datamodel_code_generator.imports import IMPORT_ANY, IMPORT_DECIMAL, IMPORT_TUPLE, Import
 from datamodel_code_generator.python_literal import (
     PythonCode,
@@ -18,10 +21,13 @@ from datamodel_code_generator.python_literal import (
     represent_python_value,
     represent_untrusted_public_type_name,
     represent_untrusted_python_value,
+    stable_pformat,
+    stable_repr,
 )
 from datamodel_code_generator.reference import Reference
 from datamodel_code_generator.types import (
     DataType,
+    Types,
     UnionIntFloat,
     _contains_decimal,
     _remove_none_from_union,
@@ -51,7 +57,6 @@ def test_union_int_float_conversion_after_json_round_trip() -> None:
     }
     assert_output(
         json.dumps(result, indent=2) + "\n",
-        data_path / "expected" / "types" / "union_int_float.txt",
     )
 
 
@@ -114,7 +119,6 @@ def test_data_type_accepts_explicit_empty_python_type_context() -> None:
     ],
 )
 def test_get_optional_type(input_: str, use_union_operator: bool, expected: str) -> None:
-    """Test get_optional_type function with various type strings."""
     assert get_optional_type(input_, use_union_operator) == expected
 
 
@@ -152,7 +156,6 @@ def test_is_data_model_field_matches_structural_type_contract() -> None:
 @pytest.mark.parametrize(
     ("type_str", "use_union_operator", "expected"),
     [
-        # Traditional Union syntax
         ("Union[str, None]", False, "str"),
         ("Union[str, int, None]", False, "Union[str, int]"),
         ("Union[None, str]", False, "str"),
@@ -180,14 +183,12 @@ def test_is_data_model_field_matches_structural_type_contract() -> None:
             False,
             "constr(regex=r'^\\d+,\\w+$')",
         ),
-        # Union operator syntax
         ("str | None", True, "str"),
         ("int | str | None", True, "int | str"),
         ("None | str", True, "str"),
         ("None | None", True, "None"),
         ("constr(pattern='0|1') | None", True, "constr(pattern='0|1')"),
         ("constr(pattern='0  |1') | int | None", True, "constr(pattern='0  |1') | int"),
-        # Complex nested types - traditional syntax
         ("Union[str, int] | None", True, "Union[str, int]"),
         (
             "Optional[List[Dict[str, Any]]] | None",
@@ -205,7 +206,6 @@ def test_is_data_model_field_matches_structural_type_contract() -> None:
             False,
             "Union[constr(regex=r'\\['), str, int]",
         ),
-        # Complex nested types - union operator syntax
         ("List[str | None] | None", True, "List[str | None]"),
         (
             "List[constr(pattern='0|1') | None] | None",
@@ -234,7 +234,6 @@ def test_is_data_model_field_matches_structural_type_contract() -> None:
     ],
 )
 def test_remove_none_from_union(type_str: str, use_union_operator: bool, expected: str) -> None:
-    """Test _remove_none_from_union function with various type strings."""
     assert _remove_none_from_union(type_str, use_union_operator=use_union_operator) == expected
 
 
@@ -278,7 +277,6 @@ def test_datatype_deepcopy_with_circular_references() -> None:
     # This should not cause infinite recursion
     copied_parent = deepcopy(parent)
 
-    # Verify the copy was successful
     assert copied_parent.type == "ParentType"
     # parent and children should be None in the copy (excluded from deepcopy)
     assert copied_parent.parent is None
@@ -298,8 +296,35 @@ def test_datatype_remove_reference_detaches_compatibility_child() -> None:
     assert [child is data_type for child in reference.children] == []
 
 
+def test_datatype_replace_reference_requires_a_reference() -> None:
+    """Refuse to replace the reference of a type that holds none."""
+    with pytest.raises(Exception, match=r"`DataType.replace_reference\(\)` can't be called"):
+        DataType().replace_reference(None)
+
+
+def test_datatype_swap_with_leaves_a_type_without_a_parent_alone() -> None:
+    """Swapping a type that has no parent only detaches it: nothing holds the new type."""
+    old, new = DataType(type="int"), DataType(type="str")
+
+    old.swap_with(new)
+
+    assert old.parent is None
+    assert new.parent is None
+
+
+def test_union_int_float_public_conversions() -> None:
+    """Convert a UnionIntFloat to int, and validate instances, numeric strings and other values."""
+    value = UnionIntFloat(3.7)
+
+    assert int(value) == 3
+    assert UnionIntFloat.validate(value) is value
+    assert UnionIntFloat.validate("5").value == "5"
+    assert UnionIntFloat.validate("2.5").value == "2.5"
+    with pytest.raises(TypeError, match="x is not int or float"):
+        UnionIntFloat.validate("x")
+
+
 def test_hostname_regex_aliases_canonical_data_type_manager() -> None:
-    """Test model modules reuse the canonical hostname regex."""
     from datamodel_code_generator.model import types as model_types
     from datamodel_code_generator.model.pydantic_v2 import types as pydantic_v2_types
     from datamodel_code_generator.types import DataTypeManager as BaseDataTypeManager
@@ -307,7 +332,6 @@ def test_hostname_regex_aliases_canonical_data_type_manager() -> None:
     assert model_types.HOSTNAME_REGEX is BaseDataTypeManager.HOSTNAME_REGEX
     assert model_types.DataTypeManager.HOSTNAME_REGEX is BaseDataTypeManager.HOSTNAME_REGEX
     assert pydantic_v2_types.HOSTNAME_REGEX is BaseDataTypeManager.HOSTNAME_REGEX
-    assert pydantic_v2_types._PydanticDataTypeManager.HOSTNAME_REGEX is BaseDataTypeManager.HOSTNAME_REGEX
     assert pydantic_v2_types.DataTypeManager.HOSTNAME_REGEX is BaseDataTypeManager.HOSTNAME_REGEX
 
 
@@ -327,7 +351,6 @@ def test_common_data_type_manager_declares_only_decimal_value_semantics() -> Non
 
 
 def test_python_literal_helpers_render_code_and_tuple_values() -> None:
-    """Test Python literal rendering for raw code and tuple containers."""
     raw = PythonCode("datetime_module.date.fromisoformat('2026-01-01')", "2026-01-01")
 
     assert repr(raw) == "datetime_module.date.fromisoformat('2026-01-01')"
@@ -407,6 +430,44 @@ def test_python_literal_helpers_render_code_and_tuple_values() -> None:
     assert represent_untrusted_python_value(EvilSet({EvilInt(1)})) == "{1}"
 
 
+@pytest.mark.parametrize(
+    ("target", "is_name", "rendered"),
+    [
+        pytest.param(None, True, "mypkg.\U0001e4d0T", id="newest"),
+        pytest.param(PythonVersion.PY_312, True, "mypkg.\U0001e4d0T", id="python-3.12"),
+        pytest.param(PythonVersion.PY_311, False, "'mypkg.\U0001e4d0T'", id="python-3.11"),
+    ],
+)
+def test_public_type_names_are_names_of_the_target(target: PythonVersion | None, is_name: bool, rendered: str) -> None:
+    """A public type name is a name of the target Python, the newest by default; U+1E4D0 is a letter from 3.12 on."""
+    assert is_safe_public_type_name("mypkg.\U0001e4d0T", target=target) is is_name
+    assert represent_untrusted_public_type_name("mypkg.\U0001e4d0T", target=target) == rendered
+
+
+_LIST_INSIDE_ITSELF: list[object] = [1]
+_LIST_INSIDE_ITSELF.append(_LIST_INSIDE_ITSELF)
+_DICT_INSIDE_ITSELF: dict[str, object] = {}
+_DICT_INSIDE_ITSELF["self"] = _DICT_INSIDE_ITSELF
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(_LIST_INSIDE_ITSELF, id="list-inside-itself"),
+        pytest.param(_DICT_INSIDE_ITSELF, id="dict-inside-itself"),
+        pytest.param({"key": "word " * 30}, id="long-string-in-a-dict"),
+        pytest.param({"word", "other", ("a", 1)}, id="set-in-iteration-order"),
+        pytest.param("short line\n" + "word " * 30, id="long-string-with-a-short-line"),
+        pytest.param("x" * 100, id="word-longer-than-a-line"),
+        pytest.param(["y" * 100], id="word-longer-than-a-line-in-a-list"),
+        pytest.param(reduce(lambda inner, _: [inner], range(45), [""]), id="empty-string-deeper-than-a-line"),
+    ],
+)
+def test_stable_repr_and_pformat_write_ascii_text_as_repr_and_pprint(value: object) -> None:
+    """``stable_repr`` and ``stable_pformat`` write a value whose text is ASCII as ``repr()`` and ``pprint`` do."""
+    assert (stable_repr(value), stable_pformat(value)) == (repr(value), pformat(value))
+
+
 def test_decimal_detection_and_integer_constraint_edges() -> None:
     """Test Decimal detection and integer constraint normalization edge cases."""
     sentinel = object()
@@ -419,21 +480,18 @@ def test_decimal_detection_and_integer_constraint_edges() -> None:
 
 
 def test_datatype_deepcopy_with_nested_data_types() -> None:
-    """Test that DataType.__deepcopy__ properly copies nested data_types."""
     from copy import deepcopy
 
     # Import DataModelFieldBase first to trigger model_rebuild
     from datamodel_code_generator.model.base import DataModelFieldBase  # noqa: F401
     from datamodel_code_generator.types import DataType
 
-    # Create nested DataTypes
     inner = DataType(type="InnerType", is_optional=True)
     outer = DataType(type="OuterType", data_types=[inner], is_list=True)
 
     # Deepcopy should work and create independent copies
     copied_outer = deepcopy(outer)
 
-    # Verify the structure is preserved
     assert copied_outer.type == "OuterType"
     assert copied_outer.is_list is True
     assert len(copied_outer.data_types) == 1
@@ -462,13 +520,11 @@ def test_datatype_deepcopy_memo_prevents_duplicate_copies() -> None:
     # Deepcopy should handle the shared reference
     copied_root = deepcopy(root)
 
-    # Verify structure is correct
     assert copied_root.type == "Root"
     assert len(copied_root.data_types) == 2
     assert copied_root.data_types[0].type == "Container1"
     assert copied_root.data_types[1].type == "Container2"
 
-    # Both containers should have copies of the shared type
     assert copied_root.data_types[0].data_types[0].type == "SharedType"
     assert copied_root.data_types[1].data_types[0].type == "SharedType"
 
@@ -550,6 +606,23 @@ def test_external_datatype_subclass_keeps_legacy_rendering_contract() -> None:
     assert data_type.base_type_hint == "Union[bytes, int]"
 
 
+def test_type_map_factory_validates_external_datatype_subclass() -> None:
+    """Type maps built from an external DataType subclass run its validators on every entry."""
+    from pydantic import field_validator
+
+    from datamodel_code_generator.model.pydantic_v2 import types as pydantic_v2_types
+
+    class ExternalDataType(DataType):
+        @field_validator("type")
+        @classmethod
+        def _prefix(cls, value: str | None) -> str | None:
+            return value and f"external_{value}"
+
+    type_map = pydantic_v2_types.type_map_factory(ExternalDataType, (), "pattern", False)
+
+    assert (type_map[Types.integer].type, type_map[Types.password].type) == ("external_int", "external_SecretStr")
+
+
 def test_datatype_type_hint_uses_dict_key_render_selector() -> None:
     """Pin dict key rendering for constrained key types."""
     from datamodel_code_generator.model.base import DataModelFieldBase  # noqa: F401
@@ -581,13 +654,7 @@ def test_datatype_type_hint_without_container_flag_returns_inner_type() -> None:
     data_type = DataType(data_types=[DataType(type="str")])
 
     assert data_type.type_hint == "str"
-    wrapped_type_hint = data_type._wrap_container_type_hint(
-        "str",
-        ("list",),
-        use_base_type_hint=False,
-    )
-    assert wrapped_type_hint == "str"
-    data_type._apply_nullable_from_reference()
+    data_type._materialize_render_state("reference-null")
     assert data_type.is_optional is False
 
 
@@ -644,7 +711,7 @@ def test_datatype_nullable_reference_keeps_alias_non_optional() -> None:
     )
     data_type = DataType(reference=reference)
 
-    data_type._apply_nullable_from_reference()
+    data_type._materialize_render_state("reference-null")
 
     assert data_type.is_optional is False
 
@@ -701,12 +768,12 @@ def test_datatype_union_rendering_preserves_order_and_base_selector(
         ("base_type_hint", "Optional[str]", "Optional[str]"),
     ],
 )
-def test_datatype_repeated_property_access_preserves_mutation_carryover(
+def test_datatype_repeated_property_access_writes_no_nullability(
     first_hint: str,
     expected_first: str,
     expected_second: str,
 ) -> None:
-    """Pin mutation carryover when child type hints are evaluated repeatedly."""
+    """Pin repeated hint rendering: a union renders its members' None without writing it."""
     from datamodel_code_generator.model.base import DataModelFieldBase  # noqa: F401
 
     child = DataType(data_types=[DataType(type="str"), DataType(type="None")])
@@ -719,7 +786,7 @@ def test_datatype_repeated_property_access_preserves_mutation_carryover(
         assert data_type.base_type_hint == expected_first
         assert data_type.type_hint == expected_second
     assert data_type.is_optional is False
-    assert child.is_optional is True
+    assert child.is_optional is False
 
 
 @pytest.mark.parametrize(
@@ -773,19 +840,15 @@ def test_datatype_deepcopy_memo_cache_hit() -> None:
 @pytest.mark.parametrize(
     ("type_str", "expected"),
     [
-        # Simple types
         ("str", "str"),
         ("int", "int"),
         ("List", "List"),
-        # Subscripted types
         ("List[str]", "List"),
         ("Dict[str, int]", "Dict"),
         ("Optional[int]", "Optional"),
         ("Union[str, int]", "Union"),
-        # Qualified names
         ("foo.bar.Baz", "Baz"),
         ("datamodel_code_generator.model.base.DataModel", "DataModel"),
-        # Subscripted with qualified names
         ("type[foo.bar.Baz]", "type"),
         ("List[foo.Bar]", "List"),
         # Preserve the legacy first-generic fallback for a union root
@@ -796,82 +859,64 @@ def test_datatype_deepcopy_memo_cache_hit() -> None:
     ],
 )
 def test_get_type_base_name(type_str: str, expected: str) -> None:
-    """Test get_type_base_name extracts base type correctly."""
     assert get_type_base_name(type_str) == expected
 
 
 @pytest.mark.parametrize(
     ("type_str", "expected"),
     [
-        # Simple types (no subscript)
         ("str", []),
         ("int", []),
-        # Single argument
         ("List[str]", ["str"]),
         ("Optional[int]", ["int"]),
         ("type[Foo]", ["Foo"]),
-        # Multiple arguments
         ("Dict[str, int]", ["str", "int"]),
         ("Union[str, int, None]", ["str", "int", "None"]),
         ("Tuple[int, str, float]", ["int", "str", "float"]),
-        # Union operator syntax
         ("str | int", ["str", "int"]),
         ("str | int | None", ["str", "int", "None"]),
         ("List[str] | None", ["List[str]", "None"]),
         ("tuple[()] | None", ["tuple[()]", "None"]),
-        # Complex nested types
         ("Dict[str, List[int]]", ["str", "List[int]"]),
         ("Union[List[str], Dict[str, int]]", ["List[str]", "Dict[str, int]"]),
-        # Qualified names in arguments
         ("type[foo.bar.Baz]", ["foo.bar.Baz"]),
         ("Dict[a.B, c.D]", ["a.B", "c.D"]),
         # Variadics and canonicalized non-finite numeric literals
         ("tuple[*Ts]", ["*Ts"]),
         ("Literal[1e309, -1e309]", ["1e309", "-1e309"]),
-        # Invalid syntax
         ("List[", []),
         ("[invalid", []),
     ],
 )
 def test_get_subscript_args(type_str: str, expected: list[str]) -> None:
-    """Test get_subscript_args extracts type arguments correctly."""
     assert get_subscript_args(type_str) == expected
 
 
 @pytest.mark.parametrize(
     ("type_str", "expected"),
     [
-        # No qualified names
         ("str", []),
         ("List[str]", []),
         ("Union[str, int]", []),
-        # Single qualified name
         ("foo.Bar", ["foo.Bar"]),
         ("foo.bar.Baz", ["foo.bar.Baz"]),
         ("datamodel_code_generator.model.base.DataModel", ["datamodel_code_generator.model.base.DataModel"]),
-        # Qualified names in subscript
         ("type[foo.bar.Baz]", ["foo.bar.Baz"]),
         ("List[foo.Bar]", ["foo.Bar"]),
         ("Optional[a.b.C]", ["a.b.C"]),
-        # Multiple qualified names
         ("Dict[a.B, c.D]", ["a.B", "c.D"]),
         ("Union[foo.Bar, baz.Qux]", ["foo.Bar", "baz.Qux"]),
-        # Mixed with simple types
         ("Dict[str, foo.Bar]", ["foo.Bar"]),
         ("Union[int, a.B, None]", ["a.B"]),
-        # Union operator syntax
         ("foo.Bar | None", ["foo.Bar"]),
         ("a.B | c.D", ["a.B", "c.D"]),
-        # Complex nested
         ("Dict[str, List[foo.Bar]]", ["foo.Bar"]),
         ("type[datamodel_code_generator.types.DataTypeManager]", ["datamodel_code_generator.types.DataTypeManager"]),
         # Attribute on non-Name (function call result) - should not extract
         ("foo().bar", []),
         ("func().attr.name", []),
-        # Invalid syntax
         ("foo.Bar[", []),
     ],
 )
 def test_extract_qualified_names(type_str: str, expected: list[str]) -> None:
-    """Test extract_qualified_names finds all fully qualified names."""
     assert extract_qualified_names(type_str) == expected

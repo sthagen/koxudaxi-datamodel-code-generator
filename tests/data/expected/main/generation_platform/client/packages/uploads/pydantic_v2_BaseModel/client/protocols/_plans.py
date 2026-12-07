@@ -7,7 +7,14 @@ from __future__ import annotations
 
 from typing import Final
 
-from .. import _operations
+from .._operations import (
+    OPERATION_0,
+    OPERATION_1,
+    OPERATION_2,
+    OPERATION_3,
+    OPERATION_4,
+    OPERATION_5,
+)
 from .._runtime.protocols.pagination import PageBinding
 from .._runtime.protocols.records import BodySelector, HeaderSelector, ParameterTarget
 from .._runtime.protocols.references import OperationRef
@@ -17,19 +24,38 @@ from ..types.files import CompleteFileResponse, CreateFileResponse
 PLAN_0: Final[UploadPlan[None, CreateFileResponse]] = UploadPlan(
     helper_id='files.upload',
     operation=OperationRef(pointer='/paths/~1files/post'),
-    create=_operations.OPERATION_0,
+    create=OPERATION_0,
     probe_operation=OperationRef(pointer='/paths/~1files~1{fileId}/head'),
-    probe=_operations.OPERATION_1,
+    probe=OPERATION_1,
     remote_offset=HeaderSelector(name='Upload-Offset'),
     append_operation=OperationRef(pointer='/paths/~1files~1{fileId}/patch'),
-    append=_operations.OPERATION_2,
+    append=OPERATION_2,
     offset=ParameterTarget(location='header', name='Upload-Offset'),
-    max_chunk_bytes=4,
     partial_commit=True,
     size=ParameterTarget(location='header', name='Upload-Length'),
     expires_at=HeaderSelector(name='Upload-Expires'),
-    probe_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')), PageBinding(target=ParameterTarget(location='header', name='Tus-Resumable'), literal='1.0.0')),
-    append_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')), PageBinding(target=ParameterTarget(location='header', name='Tus-Resumable'), literal='1.0.0')),
+    probe_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+        PageBinding(
+            target=ParameterTarget(location='header', name='Tus-Resumable'),
+            literal='1.0.0',
+        ),
+    ),
+    append_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+        PageBinding(
+            target=ParameterTarget(location='header', name='Tus-Resumable'),
+            literal='1.0.0',
+        ),
+    ),
     length=ParameterTarget(location='header', name='X-Chunk-Length'),
     checksum=ParameterTarget(location='header', name='Upload-Checksum'),
     checksum_algorithm='sha1',
@@ -41,39 +67,77 @@ PLAN_0: Final[UploadPlan[None, CreateFileResponse]] = UploadPlan(
 PLAN_1: Final[UploadPlan[CompleteFileResponse, CreateFileResponse]] = UploadPlan(
     helper_id='files.finish',
     operation=OperationRef(pointer='/paths/~1files/post'),
-    create=_operations.OPERATION_0,
+    create=OPERATION_0,
     probe_operation=OperationRef(pointer='/paths/~1files~1{fileId}~1status/get'),
-    probe=_operations.OPERATION_4,
+    probe=OPERATION_4,
     remote_offset=BodySelector(pointer='/offset'),
     append_operation=OperationRef(pointer='/paths/~1files~1{fileId}/patch'),
-    append=_operations.OPERATION_2,
+    append=OPERATION_2,
     offset=ParameterTarget(location='header', name='Upload-Offset'),
-    max_chunk_bytes=8,
     partial_commit=False,
     size=ParameterTarget(location='header', name='Upload-Length'),
     expires_at=BodySelector(pointer='/expires'),
-    probe_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')),),
-    append_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')), PageBinding(target=ParameterTarget(location='header', name='Tus-Resumable'), literal='1.0.0')),
-    completion_operation=OperationRef(pointer='/paths/~1files~1{fileId}~1complete/post'),
-    completion=_operations.OPERATION_5,
-    completion_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')),),
+    probe_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+    ),
+    append_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+        PageBinding(
+            target=ParameterTarget(location='header', name='Tus-Resumable'),
+            literal='1.0.0',
+        ),
+    ),
+    completion_operation=OperationRef(
+        pointer='/paths/~1files~1{fileId}~1complete/post'
+    ),
+    completion=OPERATION_5,
+    completion_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+    ),
 )
 
 
 PLAN_2: Final[UploadPlan[None, CreateFileResponse]] = UploadPlan(
     helper_id='files.put',
     operation=OperationRef(pointer='/paths/~1files/post'),
-    create=_operations.OPERATION_0,
+    create=OPERATION_0,
     probe_operation=OperationRef(pointer='/paths/~1files~1{fileId}/head'),
-    probe=_operations.OPERATION_1,
+    probe=OPERATION_1,
     remote_offset=HeaderSelector(name='Upload-Offset'),
     append_operation=OperationRef(pointer='/paths/~1files~1{fileId}/put'),
-    append=_operations.OPERATION_3,
+    append=OPERATION_3,
     offset=ParameterTarget(location='query', name='offset'),
-    max_chunk_bytes=4,
     partial_commit=False,
-    probe_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')), PageBinding(target=ParameterTarget(location='header', name='Tus-Resumable'), literal='1.0.0')),
-    append_bindings=(PageBinding(target=ParameterTarget(location='path', name='fileId'), source='initial', selector=BodySelector(pointer='/id')),),
+    probe_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+        PageBinding(
+            target=ParameterTarget(location='header', name='Tus-Resumable'),
+            literal='1.0.0',
+        ),
+    ),
+    append_bindings=(
+        PageBinding(
+            target=ParameterTarget(location='path', name='fileId'),
+            source='initial',
+            selector=BodySelector(pointer='/id'),
+        ),
+    ),
     checksum=ParameterTarget(location='query', name='checksum'),
     checksum_algorithm='sha256',
     checksum_encoding='hex',

@@ -9,10 +9,12 @@ then carries an HTTPX2 WebSocket session, through which the typed session sends 
 from __future__ import annotations
 
 import base64
+import operator
 import os
 import socket
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -21,10 +23,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Generic, Literal, cast, final
 
 import anyio
+from httpcore2 import NetworkStream
 from httpx2.websockets import AsyncWebSocketSession as _AsyncNative
 from httpx2.websockets import WebSocketDisconnect
 from httpx2.websockets import WebSocketSession as _Native
-from typing_extensions import Self, TypeVar
+from typing_extensions import Self, TypeVar, override
 from wsproto.connection import ConnectionState
 from wsproto.events import TextMessage
 from wsproto.utilities import LocalProtocolError
@@ -35,23 +38,30 @@ from ..client.errors import (
     ConfigurationError,
     DecodeError,
     SDKError,
+    bounded_body,
     is_client_closed,
     is_phase_timeout,
+    request_failure,
 )
-from ..client.operations import request_errors
-from ..client.options import RequestOptions
-from ..client.raw import afinished, finished
-from ..client.timing import SYSTEM_CLOCK, Budget, Clock
-from ..model_codecs.unset import UNSET
-from .errors import HELPER_ERRORS, MAX_CLOSE_REASON, MAX_RAW_PREFIX, ProtocolDataError, WebSocketClosedError
-from .options import WSOptions
+from ..client.operations import codec_condition, request_errors
+from ..client.raw import Closing, afinished, finished
+from ..client.timing import Budget, earliest
+from .errors import (
+    HELPER_ERRORS,
+    MAX_CLOSE_REASON,
+    ProtocolDataError,
+    WebSocketClosedError,
+    state_error,
+)
+from .options import HelperLimits, WSOptions, layered, new_session
+from .records import SessionState
+from .routes import Unrouted, route
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Mapping
-    from types import TracebackType
+    import builtins
+    from collections.abc import AsyncGenerator, Callable
 
     import httpx2
-    from httpcore2 import NetworkStream
     from wsproto.events import BytesMessage, Event
 
     from ..client.logical import LogicalCallContext, OperationSession
@@ -59,13 +69,14 @@ if TYPE_CHECKING:
     from ..client.raw import AsyncRawResponse, RawResponse
     from ..client.responses import HeadersView, ResponseInfo
     from .client import AsyncClientCore, ClientCore
-    from .records import ProtocolProgress
+    from .records import BodySelector, ProtocolProgress
     from .references import OperationRef
 
 __all__ = (
     "AsyncWebSocketSession",
     "ChannelPlan",
     "Message",
+    "MessageRoute",
     "PingReceipt",
     "WebSocketSession",
     "aconnect_socket",
@@ -75,7 +86,6 @@ __all__ = (
 SendT = TypeVar("SendT")
 RecvT = TypeVar("RecvT")
 T_co = TypeVar("T_co", covariant=True, default=object)
-V = TypeVar("V")
 ErrorT = TypeVar("ErrorT", bound=SDKError)
 
 _MANAGED: Final = frozenset({
@@ -101,24 +111,49 @@ _MAX_PING: Final = 125
 
 @final
 @dataclass(frozen=True, slots=True, kw_only=True)
+class MessageRoute:
+    """One message of a direction that carries several: its frame, its codec and model codec, and what tells it apart.
+
+    A received text message among several JSON ones is the one whose body discriminator reads its `tag`. A sent value
+    takes the message whose `type` comes first in its class's MRO (its own class, else its nearest base), so a string
+    takes the `utf8` message and bytes the `bytes` one; then a mapping, such as a TypedDict's, the message whose `tag`
+    it holds under `key`; and any other value the JSON message with neither.
+    """
+
+    frame: Literal["text", "binary"] = "text"
+    codec: Literal["json", "utf8", "bytes"] = "json"
+    encoder: OutboundModelCodec | None = None
+    decoder: InboundModelCodec[object] | None = None
+    tag: str | None = None
+    type: builtins.type | None = None
+    key: str | None = None
+
+
+@final
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ChannelPlan(Generic[SendT, RecvT]):
     """Everything fixed about one generated WebSocket helper: its identity, handshake call, and messages.
 
-    A message's codec is `json`, decoded or encoded by the message's schema, `utf8` text, or `bytes`; its frame is the
-    kind every message of that direction uses.
+    A message's codec is `json`, decoded or encoded by the message's schema, `utf8` text, `bytes`, or `none` for a
+    direction that carries no message; its frame is the kind every message of that direction uses. A direction of
+    several messages lists them in its routes instead, and the received text messages among them are told apart by the
+    string `discriminator` reads from their JSON.
     """
 
     helper_id: str
     operation: OperationRef
     call: OperationPlan[object]
     fingerprint: str
-    send_codec: Literal["json", "utf8", "bytes"] = "json"
+    send_codec: Literal["json", "utf8", "bytes", "none"] = "json"
     send_frame: Literal["text", "binary"] = "text"
     encoder: OutboundModelCodec | None = None
-    receive_codec: Literal["json", "utf8", "bytes"] = "json"
+    receive_codec: Literal["json", "utf8", "bytes", "none"] = "json"
     receive_frame: Literal["text", "binary"] = "text"
     decoder: InboundModelCodec[RecvT] | None = None
     subprotocols: tuple[str, ...] = ()
+    send_routes: tuple[MessageRoute, ...] = ()
+    receive_routes: tuple[MessageRoute, ...] = ()
+    discriminator: BodySelector | None = None
 
 
 @final
@@ -144,25 +179,14 @@ class PingReceipt:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class _Limits:
+class _Limits(HelperLimits):
     """The effective WebSocket limits, session limits, and call options of one connect."""
 
     open_timeout: float | None
     idle_timeout: float | None
-    max_message_bytes: int
+    max_message_bytes: int | None
     ping_interval: float | None
     pong_timeout: float | None
-    total_timeout: float | None = None
-    options: RequestOptions | None = None
-    clock: Clock = SYSTEM_CLOCK
-
-
-def _first(layers: tuple[object, ...], name: str, default: V) -> V:
-    """Return a limit from the first options layer that sets it, or its default."""
-    for layer in layers:
-        if layer is not None and layer is not UNSET and (value := getattr(layer, name)) is not UNSET:
-            return cast("V", value)
-    return default
 
 
 def _limits(
@@ -173,33 +197,25 @@ def _limits(
 ) -> _Limits:
     """Check the call's option types and merge each limit: the call's, the client's helper defaults, the kind's.
 
-    An idle timeout neither layer sets is the call's merged native read timeout.
+    An idle timeout neither layer sets is the call's merged native read timeout, and a message size neither sets is
+    left to HTTPX2.
     """
-    for name, value, kind in (
-        ("ws_options", ws_options, WSOptions),
-        ("options", options, RequestOptions),
-    ):
-        if value is not None and not isinstance(value, kind):
-            raise ConfigurationError(field_path=(name,), reason="invalid_value", helper_id=plan.helper_id)
-    request = options if isinstance(options, RequestOptions) else None
-    kinds = (ws_options, core.helper_defaults(plan.helper_id))
+    request, kinds = core.helper_layers(plan.helper_id, "ws_options", ws_options, WSOptions, options)
     return _Limits(
-        open_timeout=_first(kinds, "open_timeout", 5.0),
-        idle_timeout=_first(kinds, "idle_timeout", core.call_settings(request, plan.call).timeout.read),
-        max_message_bytes=_first(kinds, "max_message_bytes", 1048576),
-        ping_interval=_first(kinds, "ping_interval", 20.0),
-        pong_timeout=_first(kinds, "pong_timeout", 20.0),
-        total_timeout=_first(kinds, "total_timeout", None),
+        open_timeout=layered(kinds, "open_timeout", 5.0),
+        idle_timeout=layered(kinds, "idle_timeout", core.call_settings(request, plan.call).timeout.read),
+        max_message_bytes=layered(kinds, "max_message_bytes", None),
+        ping_interval=layered(kinds, "ping_interval", 20.0),
+        pong_timeout=layered(kinds, "pong_timeout", 20.0),
+        total_timeout=layered(kinds, "total_timeout", None),
         options=request,
         clock=core.clock,
     )
 
 
-def _session(limits: _Limits) -> OperationSession:
-    """Start the socket's session."""
-    from ..client.logical import OperationSession  # noqa: PLC0415 - Only a connect loads the call runtime.
-
-    return OperationSession(total_timeout=limits.total_timeout, clock=limits.clock)
+def _message_size(limits: _Limits) -> dict[str, int]:
+    """Return the message size limit as HTTPX2's keyword, or nothing, so that HTTPX2's own default applies."""
+    return {} if (size := limits.max_message_bytes) is None else {"max_message_size_bytes": size}
 
 
 def _checked_headers(headers: HeadersView) -> None:
@@ -222,28 +238,85 @@ def _upgrade(subprotocols: tuple[str, ...]) -> Mapping[str, str]:
     return headers
 
 
+def _selected(info: ResponseInfo) -> str | None:
+    """Return the subprotocol a handshake's 101 response selected, or None."""
+    return info.headers.get("sec-websocket-protocol")
+
+
 def _negotiated(offered: tuple[str, ...], info: ResponseInfo) -> None:
     """Refuse a 101 that selected no subprotocol the helper offered, or selected one it did not offer."""
-    selected = info.headers.get("sec-websocket-protocol")
+    selected = _selected(info)
     if (selected is None and offered) or (selected is not None and selected not in offered):
         raise APIConnectionError(reason="negotiation_failed")
 
 
-def _encoded(plan: ChannelPlan[SendT, RecvT], value: object) -> str | bytes:
-    """Return a value as the plan's sent message: text for a text frame, else bytes."""
+def _routes(
+    codec: Literal["json", "utf8", "bytes", "none"],
+    frame: Literal["text", "binary"],
+    encoder: OutboundModelCodec | None = None,
+    decoder: InboundModelCodec[object] | None = None,
+) -> tuple[MessageRoute, ...]:
+    """Return the one message of a direction as its route, or none for a direction that carries no message."""
+    if codec == "none":
+        return ()
+    return (MessageRoute(frame=frame, codec=codec, encoder=encoder, decoder=decoder),)
+
+
+def _classes(route: MessageRoute) -> tuple[type, ...]:
+    """Return the classes of the values a sent message carries by class."""
+    match route.codec:
+        case "utf8":
+            return (str,)
+        case "bytes":
+            return (bytes, bytearray)
+        case _:
+            pass
+    return () if route.type is None else (route.type,)
+
+
+def _tag_value(value: object) -> object:
+    """Return a sent tag as the JSON value it is written as: an enum member's value, else the value itself."""
+    return value.value if isinstance(value, Enum) else value
+
+
+def _sent_route(routes: tuple[MessageRoute, ...], value: object) -> MessageRoute:
+    """Return the message a sent value takes: the only one, else as `MessageRoute` tells them apart."""
+    if not routes:
+        msg = "The channel sends no message"
+        raise TypeError(msg)
+    if len(routes) == 1:
+        return routes[0]
+    kind = type(value)
+    classes = [(item, _classes(item)) for item in routes]
+    found = next((item for base in kind.__mro__ for item, kinds in classes if base in kinds), None)
+    mapping = cast("Mapping[str, object]", value) if isinstance(value, Mapping) else None
+    if found is None and mapping is not None:
+        found = next(
+            (item for item in routes if item.key is not None and _tag_value(mapping.get(item.key)) == item.tag), None
+        )
+    if found is None:
+        found = next((item for item in routes if item.codec == "json" and item.type is None and item.key is None), None)
+    if found is None:
+        msg = f"No message of the channel carries a {kind.__name__}"
+        raise TypeError(msg)
+    return found
+
+
+def _encoded(route: MessageRoute, value: object) -> str | bytes:
+    """Return a value as a sent message: text for a text frame, else bytes."""
     data: str | bytes
-    match plan.send_codec:
+    match route.codec:
         case "json":
-            assert plan.encoder is not None
-            data = plan.encoder.encode(value)
+            assert route.encoder is not None
+            data = route.encoder.encode(value)
         case "utf8" if isinstance(value, str):
             data = value
         case "bytes" if isinstance(value, (bytes, bytearray)):
             data = bytes(value)
         case _:
-            msg = f"A {plan.send_codec} message cannot carry a {type(value).__name__}"
+            msg = f"A {route.codec} message cannot carry a {type(value).__name__}"
             raise TypeError(msg)
-    if plan.send_frame == "text" and isinstance(data, bytes):
+    if route.frame == "text" and isinstance(data, bytes):
         return data.decode("utf-8")
     return data
 
@@ -263,26 +336,20 @@ def _reason(value: str) -> str:
     return value.encode("utf-8")[:MAX_CLOSE_REASON].decode("utf-8", "ignore")
 
 
-class _State(Enum):
-    OPEN = "open"
-    ENDED = "ended"
-    FAILED = "failed"
-    CLOSED = "closed"
-
-
 class _Sockets(Generic[SendT, RecvT]):
     """What the synchronous and asyncio sessions share: the plan, the limits, the state, and the message codecs."""
 
     __slots__ = (
         "_call",
         "_closed",
+        "_frames",
         "_info",
         "_limits",
         "_lock",
         "_plan",
-        "_prefix",
         "_received",
         "_receiving",
+        "_sends",
         "_sent",
         "_session",
         "_state",
@@ -297,19 +364,27 @@ class _Sockets(Generic[SendT, RecvT]):
         call: LogicalCallContext,
     ) -> None:
         """Start an open session on the connection a 101 handed over."""
+        super().__init__()
         self._plan = plan
+        self._sends = plan.send_routes or _routes(plan.send_codec, plan.send_frame, encoder=plan.encoder)
+        received = plan.receive_routes or _routes(
+            plan.receive_codec, plan.receive_frame, decoder=cast("InboundModelCodec[object] | None", plan.decoder)
+        )
+        self._frames: Mapping[str, tuple[MessageRoute, ...]] = {
+            kind: tuple(item for item in received if item.frame == kind) for kind in ("text", "binary")
+        }
         self._limits = limits
         self._session = session
         self._info = info
         self._call = call
-        self._prefix = min(limits.max_message_bytes, MAX_RAW_PREFIX)
         self._lock = threading.Lock()
         self._receiving = threading.Lock()
-        self._state = _State.OPEN
+        self._state = SessionState.OPEN
         self._closed: tuple[int | None, str, bool] = (None, "", False)
         self._sent = 0
         self._received = 0
 
+    @override
     def __repr__(self) -> str:
         """Name the helper, the state, and the selected subprotocol, never a message or a URL."""
         return (
@@ -325,7 +400,7 @@ class _Sockets(Generic[SendT, RecvT]):
     @property
     def subprotocol(self) -> str | None:
         """Return the subprotocol the server selected, or None."""
-        return self._info.headers.get("sec-websocket-protocol")
+        return _selected(self._info)
 
     @property
     def progress(self) -> ProtocolProgress:
@@ -337,27 +412,14 @@ class _Sockets(Generic[SendT, RecvT]):
         if isinstance(error, HELPER_ERRORS):
             error.helper_id = self._plan.helper_id
             error.operation = self._plan.operation
-        failure = self._call.snapshot_error(error)
-        failure.info = self._info
-        return failure
+        return self._call.snapshot_error(error).with_info(self._info)
 
     def _lost(self, error: BaseException) -> APIConnectionError:
         """Return a failure of the HTTPX2 session, such as its network error, as the session's lost connection."""
         return self._stamped(APIConnectionError(cause=error))
 
-    def _halted(self) -> Exception | None:
-        """Return the session deadline's failure once it passed, or None."""
-        return self._call.expired()
-
-    def _checked(self) -> None:
-        self._call.check()
-
-    def _state_error(self, action: str) -> ConfigurationError:
-        return self._stamped(
-            ConfigurationError(
-                field_path=(action, self._state.value), reason="invalid_state", helper_id=self._plan.helper_id
-            )
-        )
+    def _state_error(self, action: str, state: str | None = None) -> ConfigurationError:
+        return self._stamped(state_error(self._plan.helper_id, action, self._state.value if state is None else state))
 
     def _close_error(self) -> WebSocketClosedError:
         code, reason, clean = self._closed
@@ -369,20 +431,17 @@ class _Sockets(Generic[SendT, RecvT]):
 
     def _usable(self, action: str) -> None:
         """Refuse an action once the session ended: the server's closure again, else the state it ended in."""
-        if (state := self._state) is _State.OPEN:
+        if (state := self._state) is SessionState.OPEN:
             return
-        if state is _State.ENDED:
+        if state is SessionState.ENDED:
             raise self._close_error()
         raise self._state_error(action)
 
     def _enter_receive(self) -> None:
         """Take the session's one receive, refusing a concurrent one and an ended session."""
         if not self._receiving.acquire(blocking=False):
-            raise self._stamped(
-                ConfigurationError(
-                    field_path=("receive", "receiving"), reason="invalid_state", helper_id=self._plan.helper_id
-                )
-            )
+            msg = "receive"
+            raise self._state_error(msg, "receiving")
         try:
             self._usable("receive")
         except BaseException:
@@ -391,12 +450,12 @@ class _Sockets(Generic[SendT, RecvT]):
 
     def _closed_here(self) -> bool:
         """Return whether this session's own close ended it, which a wait in progress learns only afterwards."""
-        return self._state is _State.CLOSED
+        return self._state is SessionState.CLOSED
 
-    def _ending(self, state: _State) -> bool:
+    def _ending(self, state: SessionState) -> bool:
         """Leave the open state for an end once; return whether this call ended it."""
         with self._lock:
-            if self._state is not _State.OPEN:
+            if self._state is not SessionState.OPEN:
                 return False
             self._state = state
             return True
@@ -405,62 +464,75 @@ class _Sockets(Generic[SendT, RecvT]):
         """Return what a received closure means: a message over the limit, or the server's closure.
 
         HTTPX2 closes with 1009 itself before reporting a message over the limit, so the closure is this end's own then.
+        The code is kept as a plain int, as wsproto reports the codes it knows as `CloseReason` members.
         """
         if connection is ConnectionState.LOCAL_CLOSING:
             return self._stamped(ProtocolDataError(reason="too_large", cause=closed))
-        code = int(closed.code)
+        code = operator.index(closed.code)
         self._closed = (code, _reason(closed.reason), code in _CLEAN)
         return self._close_error()
 
     def _payload(self, value: object) -> str | bytes:
-        """Return a value's message, refusing a value the codec cannot carry."""
-        plan = self._plan
+        """Return a value's message, refusing a value no message's codec carries."""
+        chosen: MessageRoute | None = None
         try:
-            return _encoded(plan, value)
-        except request_errors(plan.encoder) as error:
-            raise self._stamped(
-                DecodeError(reason="unencodable", direction="request", location=("message",), cause=error)
-            ) from None
+            chosen = _sent_route(self._sends, value)
+            return _encoded(chosen, value)
+        except request_errors(None if chosen is None else chosen.encoder) as error:
+            raise self._stamped(request_failure(("message",), cause=error)) from None
 
     def _message(self, event: Event) -> Message[RecvT]:
         """Return a received message decoded as declared, raising DecodeError for one that is not."""
         self._received += 1
-        plan = self._plan
         if text := isinstance(event, TextMessage):
             data = event.data.encode("utf-8")
         else:
             binary: BytesMessage = cast("BytesMessage", event)
             data = bytes(binary.data)
         kind: Literal["text", "binary"] = "text" if text else "binary"
-        if kind != plan.receive_frame:
+        if not (members := self._frames[kind]):
             raise self._decode_error(data, "type")
+        chosen = members[0] if len(members) == 1 else self._routed(members, data)
         value: object = data
-        match plan.receive_codec:
+        match chosen.codec:
             case "json":
-                codec = plan.decoder
+                codec = chosen.decoder
                 assert codec is not None
                 try:
                     value = codec.decode(data)
                 except codec.errors as error:
-                    condition: Literal["value", "malformed"] = "malformed" if codec.malformed(error) else "value"
-                    raise self._decode_error(data, condition, error) from None
+                    raise self._decode_error(data, codec_condition(codec, error), error) from None
             case "utf8":
                 value = cast("TextMessage", event).data
             case _:
                 pass
         return Message(data=cast("RecvT", value), frame=kind, sequence=self._received, raw=data)
 
+    def _routed(self, members: tuple[MessageRoute, ...], data: bytes) -> MessageRoute:
+        """Return the JSON message whose tag a received body's discriminator reads, raising DecodeError for none."""
+        selector = self._plan.discriminator
+        assert selector is not None
+        if isinstance(found := route(data, selector), Unrouted):
+            raise self._decode_error(data, found.reason, found.cause)
+        _, key = found
+        if (chosen := next((item for item in members if item.tag == key), None)) is None:
+            raise self._decode_error(data, "value")
+        return chosen
+
     def _decode_error(
-        self, data: bytes, condition: Literal["type", "value", "malformed"], cause: BaseException | None = None
+        self,
+        data: bytes,
+        condition: Literal["missing", "null", "type", "value", "malformed"],
+        cause: BaseException | None = None,
     ) -> DecodeError:
         """Return the decode failure of a message, keeping at most the message limit or 64 KiB of its bytes."""
-        limit = self._prefix
+        body, truncated = bounded_body(data, self._limits.max_message_bytes)
         return self._stamped(
             DecodeError(
                 reason=condition,
                 location=("message", self._received),
-                body_bytes=data[:limit],
-                truncated=len(data) > limit,
+                body_bytes=body,
+                truncated=truncated,
                 cause=cause,
             )
         )
@@ -480,20 +552,20 @@ class _Sockets(Generic[SendT, RecvT]):
         A wait without a timeout of its own ended at the deadline: by the client's clock, or by the real time it
         measured when it began when that clock lags behind.
         """
-        if (halt := self._halted()) is not None:
+        if (halt := self._call.expired()) is not None:
             return halt
         if timeout is None and self._call.deadline is not None:
             return self._stamped(APITimeoutError(reason="deadline_exceeded"))
         return self._stamped(APITimeoutError(reason="phase_timeout"))
 
-    def _ended_as(self, error: Exception) -> tuple[_State, int, str, BaseException | None]:
+    def _ended_as(self, error: Exception) -> tuple[SessionState, int, str, BaseException | None]:
         """Return how a failure or a received closure ends the session: its state, close code and reason, and error.
 
         The server's closure is answered with its code and reason, and only one that was not normal is a failure.
         """
         if isinstance(error, WebSocketClosedError):
-            return _State.ENDED, error.code or _NORMAL, error.reason, None if error.clean else error
-        return _State.FAILED, self._close_code(error), "", error
+            return SessionState.ENDED, error.code or _NORMAL, error.reason, None if error.clean else error
+        return SessionState.FAILED, self._close_code(error), "", error
 
     def _undelivered(self, error: Exception) -> APIConnectionError:
         """Return how a send in progress ended: a message that may have gone is undelivered and never sent again."""
@@ -501,10 +573,8 @@ class _Sockets(Generic[SendT, RecvT]):
 
     def _wait(self, cap: float | None) -> float | None:
         """Return how long a native wait may block: the earlier of a cap and the session's deadline, never negative."""
-        deadline = self._call.deadline
-        if cap is not None:
-            capped = Budget.after(cap, clock=self._call.settings.clock)
-            deadline = capped if deadline is None or capped.at < deadline.at else deadline
+        capped = None if cap is None else Budget.after(cap, clock=self._call.settings.clock)
+        deadline = earliest(self._call.deadline, capped)
         return None if deadline is None else max(0.0, deadline.remaining())
 
     def _checked_close(self, code: object, reason: object) -> None:
@@ -520,7 +590,7 @@ class _Sockets(Generic[SendT, RecvT]):
 
 
 @final
-class _Stream:
+class _Stream(NetworkStream):
     """A handed-over connection that HTTPX2's synchronous session releases only once no read of it is in progress.
 
     HTTPX2 closes the connection while its reader may still wait in a read on another thread, which closing a socket
@@ -536,6 +606,7 @@ class _Stream:
         self._reads = 0
         self._closed = False
 
+    @override
     def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         with self._idle:
             reading = not self._closed
@@ -547,9 +618,11 @@ class _Stream:
                 self._reads -= reading
                 self._idle.notify_all()
 
+    @override
     def write(self, buffer: bytes, timeout: float | None = None) -> None:
         self._stream.write(buffer, timeout)
 
+    @override
     def close(self) -> None:
         with self._idle:
             if self._closed:
@@ -559,12 +632,12 @@ class _Stream:
             with suppress(OSError):
                 socket.socket.shutdown(connection, socket.SHUT_RDWR)
             with self._idle:
-                self._idle.wait_for(lambda: not self._reads)
+                _ = self._idle.wait_for(lambda: not self._reads)
         self._stream.close()
 
 
 @final
-class WebSocketSession(_Sockets[SendT, RecvT]):
+class WebSocketSession(_Sockets[SendT, RecvT], Closing):
     """A synchronous WebSocket session: send typed messages, and receive them or iterate over them.
 
     The session owns its connection until it closes or fails; the connection belongs to the HTTP client's pool, which
@@ -591,8 +664,8 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
         self._response = response
         self._held = held
         self._native = _Native(
-            cast("NetworkStream", _Stream(upgraded.extensions["network_stream"])),
-            max_message_size_bytes=limits.max_message_bytes,
+            _Stream(upgraded.extensions["network_stream"]),
+            **_message_size(limits),
             queue_size=0,
             keepalive_ping_interval_seconds=limits.ping_interval,
             keepalive_ping_timeout_seconds=limits.pong_timeout,
@@ -622,7 +695,7 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
         """Send one whole message; a message that may have gone is final."""
         data = self._payload(value)
         self._usable("send")
-        self._checked()
+        self._call.check()
         try:
             if isinstance(data, str):
                 self._native.send_text(data)
@@ -642,7 +715,7 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
             self._receiving.release()
 
     def _receive(self) -> Message[RecvT]:
-        self._checked()
+        self._call.check()
         native = self._native
         try:
             event = native.receive(self._wait(self._limits.idle_timeout))
@@ -665,7 +738,7 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
         """
         self._checked_ping(payload)
         self._usable("ping")
-        self._checked()
+        self._call.check()
         started = time.monotonic()
         try:
             pong = self._native.ping(payload)
@@ -676,10 +749,11 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
             raise self._end(self._phase_timeout(timeout), "ping")
         return PingReceipt(latency=time.monotonic() - started)
 
+    @override
     def close(self, code: int = 1000, reason: str = "") -> None:
         """Close with a code and a reason; closing again does nothing."""
         self._checked_close(code, reason)
-        if self._ending(_State.CLOSED):
+        if self._ending(SessionState.CLOSED):
             try:
                 self._shut(code, reason)
             finally:
@@ -703,16 +777,6 @@ class WebSocketSession(_Sockets[SendT, RecvT]):
             if self._closed_here():
                 raise StopIteration from None
             raise
-
-    def __enter__(self) -> Self:
-        """Return this session, which leaving the block closes."""
-        return self
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        """Close the session."""
-        self.close()
 
 
 @final
@@ -740,7 +804,7 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
         self._response = response
         self._native = _AsyncNative(
             upgraded.extensions["network_stream"],
-            max_message_size_bytes=limits.max_message_bytes,
+            **_message_size(limits),
             keepalive_ping_interval_seconds=limits.ping_interval,
             keepalive_ping_timeout_seconds=limits.pong_timeout,
             response=upgraded,
@@ -794,14 +858,14 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
         """Send one whole message; a message that may have gone is final."""
         data = self._payload(value)
         self._usable("send")
-        self._checked()
+        self._call.check()
         try:
             await (self._native.send_text(data) if isinstance(data, str) else self._native.send_bytes(data))
         except Exception as error:  # noqa: BLE001
             closing = isinstance(error, LocalProtocolError)
             raise self._closing() if closing else await self._end(self._undelivered(error), "send") from None
         except BaseException:
-            await self._end(self._state_error("send"), "send")
+            _ = await self._end(self._state_error("send"), "send")
             raise
         self._sent += 1
 
@@ -814,7 +878,7 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
             self._receiving.release()
 
     async def _receive(self) -> Message[RecvT]:
-        self._checked()
+        self._call.check()
         native = self._native
         try:
             event = await native.receive(self._wait(self._limits.idle_timeout))
@@ -834,7 +898,7 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
         """Send a ping, beside any send, and wait at most the pong timeout for its pong."""
         self._checked_ping(payload)
         self._usable("ping")
-        self._checked()
+        self._call.check()
         started = time.monotonic()
         try:
             pong = await self._native.ping(payload)
@@ -844,7 +908,7 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
             closing = isinstance(error, LocalProtocolError)
             raise self._closing() if closing else await self._end(self._lost(error), "ping") from None
         except BaseException:
-            await self._end(self._state_error("ping"), "ping")
+            _ = await self._end(self._state_error("ping"), "ping")
             raise
         if waited.cancelled_caught:
             raise await self._end(self._phase_timeout(timeout), "ping")
@@ -853,7 +917,7 @@ class AsyncWebSocketSession(_Sockets[SendT, RecvT]):
     async def aclose(self, code: int = 1000, reason: str = "") -> None:
         """Close with a code and a reason; closing again does nothing."""
         self._checked_close(code, reason)
-        if self._ending(_State.CLOSED):
+        if self._ending(SessionState.CLOSED):
             try:
                 await self._shut(code, reason)
             finally:
@@ -889,7 +953,7 @@ def connect_socket(
 ) -> WebSocketSession[SendT, RecvT]:
     """Open a helper's WebSocket in a session of its own, returning once its handshake got a valid 101."""
     limits = _limits(core, plan, ws_options, options)
-    session = _session(limits)
+    session = new_session(limits)
     response, call, upgraded = core.open_socket(
         plan.call,
         arguments,
@@ -917,7 +981,7 @@ async def aconnect_socket(
     The session runs in the task that enters the block and closes when it leaves.
     """
     limits = _limits(core, plan, ws_options, options)
-    session = _session(limits)
+    session = new_session(limits)
     response, call, upgraded = await core.open_socket(
         plan.call,
         arguments,

@@ -7,18 +7,19 @@ code generation.
 
 from __future__ import annotations
 
-import builtins
 import contextlib
+import importlib
 import operator
-import os.path
 import re
-import sys
 from abc import ABC, abstractmethod
-from collections import Counter, OrderedDict, defaultdict
-from copy import deepcopy
-from dataclasses import dataclass
-from functools import cache, partial
-from itertools import chain, groupby, pairwise
+from collections import Counter as Counter
+from collections import (
+    defaultdict,
+)
+from contextvars import ContextVar
+from copy import deepcopy as deepcopy
+from functools import cached_property, partial
+from itertools import chain
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -26,7 +27,6 @@ from typing import (
     ClassVar,
     Final,
     Generic,
-    Literal,
     NamedTuple,
     Optional,
     TypeAlias,
@@ -37,174 +37,296 @@ from urllib.parse import ParseResult
 from warnings import warn
 
 from pydantic import BaseModel, ConfigDict
-from typing_extensions import Unpack
+from typing_extensions import Unpack, final
 
-from datamodel_code_generator import (
+from datamodel_code_generator._caches import cached_path_exists as cached_path_exists
+from datamodel_code_generator._constraint_applicability import (
+    overridden_declared_constraints as overridden_declared_constraints,
+)
+from datamodel_code_generator._constraint_applicability import (
+    resplit_overridden_constraints as resplit_overridden_constraints,
+)
+from datamodel_code_generator._constraint_applicability import untaken_minimums as untaken_minimums
+from datamodel_code_generator._container_kinds import CONTAINERS
+from datamodel_code_generator._context_scope import context_values
+from datamodel_code_generator._graph import reaching
+from datamodel_code_generator._internal_utils import HashableComparable
+from datamodel_code_generator._internal_utils import get_most_of_parent as _get_most_of_parent
+from datamodel_code_generator._json_pointer import fragment_tokens
+from datamodel_code_generator._lazy_exports import module_hooks as _module_hooks
+from datamodel_code_generator._model_keys import ModelKey, is_item_counts_site, model_key_of
+from datamodel_code_generator._module_paths import (
+    dotted_module,
+    expanded_path,
+    is_below,
+    is_package_init,
+    join_module,
+    normalized_path,
+    relative,
+    written_names,
+)
+from datamodel_code_generator._mro import c3_merge as c3_merge
+from datamodel_code_generator._name_words import pascal_words
+from datamodel_code_generator._parse_memo import PARSE_MEMO, MemoTable
+from datamodel_code_generator._parser_context import ParserSourceContext
+from datamodel_code_generator._paths import absolute_form, input_files_under, working_directory
+from datamodel_code_generator._python_syntax import normalize_newlines as normalize_newlines
+from datamodel_code_generator._python_target_names import target_builtin_names
+from datamodel_code_generator._records import mutable_record, record
+from datamodel_code_generator._reference_graph import (
+    EdgeKind,
+    GraphSnapshot,
+)
+from datamodel_code_generator._requirements import REQUIREMENTS as REQUIREMENTS
+from datamodel_code_generator._shared_types import (
+    DefaultPutDict,
+    Error,
+    LiteralType,
+)
+from datamodel_code_generator._source import YamlValue as YamlValue
+from datamodel_code_generator._source import (
+    _is_parsed_source_cache_enabled,
+    _read_parser_source_data_from_path,
+)
+from datamodel_code_generator._source import input_text as _input_text
+from datamodel_code_generator._target_unicode import title
+from datamodel_code_generator._template_data import copy_extra_template_data
+from datamodel_code_generator._url_redaction import named_location, redact_reference
+from datamodel_code_generator._user_keys import (
+    ClassScope,
+    ConstructionKeys,
+    ModelNameKeys,
+    class_field_key,
+    field_keys,
+    first_given,
+    first_present,
+    mapped_base_class,
+    model_level_type_override,
+    scoped_key,
+)
+from datamodel_code_generator._user_keys import RecordedOverrides as _RecordedOverrides
+from datamodel_code_generator._user_keys import TypeOverrideLookups as _TypeOverrideLookups
+from datamodel_code_generator._user_keys import class_scope as _class_scope_of
+from datamodel_code_generator._warning_control import quiet
+from datamodel_code_generator.base_config import (
+    _check_config_named_paths,
+    _schema_validator_base_class_name_error,
+    _validate_additional_import_paths,
+)
+from datamodel_code_generator.enums import (
     AllExportsCollisionStrategy,
     AllExportsScope,
     AllOfClassHierarchy,
     AllOfMergeMode,
-    CollapseRootModelsNameStrategy,
-    DefaultValueTypeWarning,
-    Error,
+    ConstructorFieldOrder,
+    DefaultValueType,
     FieldTypeCollisionStrategy,
     ModuleSplitMode,
+    NamingStrategy,
     ReadOnlyWriteOnlyModelType,
     ReuseScope,
-    cached_path_exists,
+    StrictTypes,
 )
-from datamodel_code_generator._format_types import Formatter, PythonVersion
-from datamodel_code_generator._graph import stable_toposort
-from datamodel_code_generator._internal_utils import (
-    HashableComparable,
-    get_most_of_parent,
-)
-from datamodel_code_generator._parser_context import ParserSourceContext
-from datamodel_code_generator._shared_types import (
-    DefaultPutDict,
-    LiteralType,
-    _CollapseRootModelsRecursionError,
-)
-from datamodel_code_generator._source import (
-    YamlValue,
-    _is_parsed_source_cache_enabled,
-    _read_parser_source_data_from_path,
-)
-from datamodel_code_generator._template_data import copy_extra_template_data
-from datamodel_code_generator._url_redaction import redact_reference
-from datamodel_code_generator.enums import DefaultValueType, StrictTypes, _is_pydantic_version_at_least
 from datamodel_code_generator.imports import (
     IMPORT_ANNOTATIONS,
-    IMPORT_LITERAL,
-    IMPORT_OPTIONAL,
-    IMPORT_UNION,
     Import,
     Imports,
+    _iter_import_bindings,
 )
+from datamodel_code_generator.model._decisions.enum_kind import enum_is_open, open_enum_base
+from datamodel_code_generator.model._render_plan import RENDER_READY, NestedFactoryMetadata, RenderReady
+from datamodel_code_generator.model.base import ALL_MODEL as ALL_MODEL
+from datamodel_code_generator.model.base import BaseClassDataType as BaseClassDataType
+from datamodel_code_generator.model.base import ConstraintsBase as ConstraintsBase
 from datamodel_code_generator.model.base import (
-    ALL_MODEL,  # noqa: F401  # Preserve the established parser.base export.
-    GENERIC_BASE_CLASS_NAME,
-    GENERIC_BASE_CLASS_PATH,
-    UNDEFINED,
-    BaseClassDataType,
-    ConstraintsBase,
     DataModel,
     DataModelFieldBase,
-    _find_base_classes,
-    _refresh_custom_template_paths,
+    _bind_bare_loads,
+    _build_for_target,
+    _class_body_fields,
+    _default_named_types,
+    _has_root_field_constraints,
+    _hint_replaced_alias_types,
+    _keep_inherited_dataclass_config,
+    _merge_config_of_generated_bases,
+    _model_of_reference,
+    _model_package_class,
     _set_nested_model_default_factory_order,
-    c3_merge,
-    get_inherited_fields,
+    forget_model_memos,
     get_resolve_reference_action_capabilities,
-    linearize_data_models,
-    sort_data_models_for_mro,
 )
-from datamodel_code_generator.model.enum import Enum, Member, get_raw_enum_member_value
+from datamodel_code_generator.model.enum import (
+    Enum,
+    enum_class_base,
+)
 from datamodel_code_generator.model.enum import escape_characters as _enum_escape_characters
 from datamodel_code_generator.model.output import (
-    _expression_names,  # noqa: F401  # Preserve the existing parser helper export.
-    _model_field_name_collisions,
+    OutputModelContext,
     prepare_output_model_config,
 )
-from datamodel_code_generator.model.type_alias import TypeAliasBase, TypeStatement
-from datamodel_code_generator.parser._scc import find_circular_sccs, strongly_connected_components
-from datamodel_code_generator.parser.generation import GenerationIndex, GenerationStore, set_model_base_classes
-from datamodel_code_generator.parser.schema_version import SchemaFeaturesT
-from datamodel_code_generator.python_literal import (
-    PythonCode,
-    PythonRuntimeExpression,
-    _semantic_value_text,
-    rewrite_runtime_expressions,
-    rewrite_runtime_imports,
-    runtime_expression_imports,
+from datamodel_code_generator.parser import _inheritance_check, _init_exports, _stdout_repair, _type_overrides
+from datamodel_code_generator.parser._field_copies import (
+    _copy_data_model_field,
+    _copy_resolved_inherited_field,
 )
+from datamodel_code_generator.parser._field_rows import (
+    FIELD_OPTIONS_LEFT_OUT,
+    FIELD_ROWS_BUILT_WITHOUT_VALIDATION,
+    FIELD_ROWS_WITHOUT_VALIDATION_ALIASES,
+    field_options_left_out,
+    uses_default_with_required,
+)
+from datamodel_code_generator.parser._graph_ids import (
+    keyed_models,
+)
+from datamodel_code_generator.parser._held_null import OMIT_HELD_NULL
+from datamodel_code_generator.parser._imports_plan import (
+    ImportProducer,
+    ModuleImportLedger,
+)
+from datamodel_code_generator.parser._incomplete_defaults import OMIT_INCOMPLETE_MODEL_DEFAULTS
+from datamodel_code_generator.parser._model_shapes import (
+    KeySlot,
+    ModelShapes,
+    ReuseGroups,
+    ShapeRow,
+)
+from datamodel_code_generator.parser._model_shapes import stdout_fingerprint as stdout_fingerprint
+from datamodel_code_generator.parser._naming import NamingFrames, NamingPlan, NamingRules, rw_variant_class_name
+from datamodel_code_generator.parser._passes import _shared, _state, settle, structure
+from datamodel_code_generator.parser._passes import modules as _modules
+from datamodel_code_generator.parser._passes import plans as _plans
+from datamodel_code_generator.parser._passes import render_prep as _render_prep
+from datamodel_code_generator.parser._passes._import_aliases import alias_shadowed_imports
+from datamodel_code_generator.parser._passes._import_edges import NO_IMPORT_CYCLE_SEEDS, ImportCycleSeeds
+from datamodel_code_generator.parser._passes._name_allocation import scheme_resolver
+from datamodel_code_generator.parser._passes._shared import (
+    DiscriminatorValue,
+    _assign_module_name,
+    _data_types_beside_fields,
+    _forward_enum_member_literals,
+    _hidden_type_names,
+    _ModelPositions,
+    _parsed_rule_data_types,
+    _ReuseOptimizationContext,
+    _string_or_identifier_pattern,
+    apply_inherited_field_default,
+    enum_discriminator_literal,
+    enum_discriminator_members,
+    field_name_model_type_of,
+    normalize_default_value_constraints,
+    register_runtime_expression,
+    unique_items_positions,
+)
+from datamodel_code_generator.parser._passes._shared import add_model_path_to_list as add_model_path_to_list
+from datamodel_code_generator.parser._passes._shared import enum_site_override_import as enum_site_override_import
+from datamodel_code_generator.parser._passes._shared import placeholder_identity as placeholder_identity
+from datamodel_code_generator.parser._passes._state import (
+    ForwarderMap,
+    ModuleModels,
+    ModulePath,
+    RecursionFacts,
+    SortedDataModels,
+    _ConstNarrowing,
+    _FinalizeState,
+    _KeptParentRoot,
+    _ModuleState,
+    _ParseArgs,
+    _PipelineRun,
+    _PreparedModule,
+    _StructureState,
+)
+from datamodel_code_generator.parser._passes._tables import FINALIZE_SEGMENTS, MODULE_BODY, PIPELINE, STRUCTURE_BODY
+from datamodel_code_generator.parser._passes.imports import (
+    _FUTURE_IMPORTS,
+    builtin_name_bindings,
+    reject_unimportable_imports,
+)
+from datamodel_code_generator.parser._pipeline import PARSE_CALLER, Runner, parse_caller
+from datamodel_code_generator.parser._schema_graph import SCHEMA_GRAPH
+from datamodel_code_generator.parser._serialize_as_any import SERIALIZE_AS_ANY_FOR_EVERY_SUBCLASS
+from datamodel_code_generator.parser._stdout_repair import _TOP_LEVEL_FUTURE_IMPORT_PATTERN
+from datamodel_code_generator.parser._str_like_unions import MERGE_MSGSPEC_STR_LIKE_UNION_MEMBERS
+from datamodel_code_generator.parser._tag_plan import (
+    TagCapabilities,
+    TagPlan,
+    declared_variant_tags,
+    field_namer,
+    tag_capabilities,
+    writes_member_values,
+)
+from datamodel_code_generator.parser._union_constraints import OMIT_UNTAKEN_UNION_CONSTRAINTS
+from datamodel_code_generator.parser._union_member_order import ORDER_BOOL_BEFORE_FLOAT_UNION_MEMBERS
+from datamodel_code_generator.parser._unique_sets import WRITE_UNIQUE_ITEMS_AS_SETS
+from datamodel_code_generator.parser.generation import GenerationStore
+from datamodel_code_generator.parser.schema_version import SchemaFeaturesT
+from datamodel_code_generator.python_literal import runtime_expression_imports, stable_repr
 from datamodel_code_generator.reference import (
-    _ALIAS_RESOLUTION_CLASS_NAME_KEY,
     ModelResolver,
     ModelType,
     Reference,
-    split_module_name,
+    SchemaLocation,
+    _rw_suffix,
+    _rw_variant_of,
+    location_of,
 )
+from datamodel_code_generator.reference import split_module_name as split_module_name
+from datamodel_code_generator.types import NONE as NONE
 from datamodel_code_generator.types import (
-    ANY,
-    NONE,
     DataType,
     DataTypeManager,
-    DefaultValueDescriptor,
-    DefaultValueRecipe,
+    _copy_data_type,
 )
-from datamodel_code_generator.util import camel_to_snake, record_watch_dependency
+from datamodel_code_generator.types import build_union as build_union
+from datamodel_code_generator.types import union_members as union_members
+from datamodel_code_generator.util import record_watch_dependency, yaml_number_reading
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Generator, Hashable, Iterable, Iterator, Mapping, Sequence
+    from types import ModuleType
 
+    from datamodel_code_generator._format_types import Formatter, PythonVersion
+    from datamodel_code_generator._python_type_annotation import PythonTypeExpr
+    from datamodel_code_generator._python_type_binding import BoundPythonType
     from datamodel_code_generator._types import ParserConfigDict
     from datamodel_code_generator.config import ParserConfig
     from datamodel_code_generator.format import CodeFormatter
     from datamodel_code_generator.http import _HTTPFetchSession
+    from datamodel_code_generator.model._decisions.enum_kind import OpenEnumSetting
     from datamodel_code_generator.model_metadata import GeneratedModelMetadata, ModelFieldMetadata, ModelMetadata
-    from datamodel_code_generator.parser._scc import ModuleGraph
+    from datamodel_code_generator.parser._facts import Phase
+    from datamodel_code_generator.parser._field_rows import FieldAliasRow, FieldFacts, FieldIdentity, FieldRow
+    from datamodel_code_generator.parser._phases import DecisionPass
+    from datamodel_code_generator.parser._schema_graph import SchemaGraphBuilder
+    from datamodel_code_generator.parser.generation import GraphBuilder
 
 
 # Preserve the existing parser.base export while sharing one canonical escape table.
 escape_characters = _enum_escape_characters
+MAX_RECURSION_COUNT = settle.MAX_RECURSION_COUNT
+sort_base_classes_for_mro = settle.sort_base_classes_for_mro
+sort_data_models = settle.sort_data_models
+get_module_directory = structure.get_module_directory
+get_most_of_parent = _get_most_of_parent
+modules = _modules
+plans = _plans
+render_prep = _render_prep
+override_required_field = _shared.override_required_field
+SPECIAL_PATH_FORMAT: str = _shared.SPECIAL_PATH_FORMAT
+get_special_path = _shared.get_special_path
+PydanticFloors = _state.PydanticFloors
+pydantic_floors_recorded = _state.pydantic_floors_recorded
+settle_diagnostics_reported_once = _state.settle_diagnostics_reported_once
 
 ParserConfigT = TypeVar("ParserConfigT", bound="ParserConfig")
-_ConstructorFieldAdjustment: TypeAlias = Literal["assignment", "keyword_only"]
+_ModelT = TypeVar("_ModelT", bound="DataModel | None")
 
 
-# Keep these as module-name checks so non-pydantic-v2 outputs do not import the
-# pydantic_v2 generator package and its runtime feature gates.
-_PYDANTIC_V2_BASE_MODEL_MODULE: Final = "datamodel_code_generator.model.pydantic_v2.base_model"
-_MODEL_MODULE_PREFIX: Final = "datamodel_code_generator.model."
-_CLASS_NAME_SEPARATOR_PATTERN: Final = re.compile(r"[^A-Za-z0-9]+")
-_STRING_OR_IDENTIFIER_PATTERN: Final = re.compile(
-    r"""'''[\s\S]*?'''|\"\"\"[\s\S]*?\"\"\"|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|"""
-    r"""^[ \t]*[A-Za-z_]\w*(?=:)|([A-Za-z_]\w*)""",
-    re.MULTILINE,
-)
-_TOP_LEVEL_FUTURE_IMPORT_PATTERN: Final = re.compile(r"(?m)^from __future__ import ")
 _TOP_LEVEL_RELATIVE_IMPORT_PATTERN: Final = re.compile(r"(?m)^from \.")
 
-_DEFERRED_INHERITED_CLASS_KEY: Final = "_deferred_inherited_class"
-_DEFERRED_INHERITED_FIELD_KEY: Final = "_deferred_inherited_field"
-_DEFERRED_INHERITED_TYPE_KEY: Final = "_deferred_inherited_type"
-_RAW_SCHEMA_DEFAULT_KEY: Final = "_raw_schema_default"
-_RAW_SCHEMA_DEFAULT_UNDEFINED: Final = object()
-_SOURCE_REFERENCE_PATH_KEY: Final = "_source_reference_path"
-_DECIMAL_WARNING_EXAMPLE_LIMIT: Final = 5
-_TYPE_ALIAS_MODULE_NAMESPACE_PYDANTIC_MINIMUM: Final = "2.10"
 
-
-@dataclass(frozen=True, slots=True)
-class _InheritedTypeModifiers:
-    """Compact deferred state for a partial inherited field."""
-
-    excludes_null: bool
-    is_optional: bool
-    is_dict: bool
-    is_list: bool
-    is_set: bool
-    is_frozen_set: bool
-    is_mapping: bool
-    is_sequence: bool
-    is_tuple: bool
-    tuple_item_count: int | None
-    kwargs: dict[str, Any] | None
-    list_wrapper: DataType | None
-
-
-@cache
-def _type_mro_contains_type(model_type: type[object], *, module: str, name: str) -> bool:
-    return any(base.__module__ == module and base.__name__ == name for base in model_type.__mro__)
-
-
-def _model_type(value: object | type[object]) -> type[object]:
-    return value if isinstance(value, type) else value.__class__
-
-
-def _is_pydantic_v2_data_model_field(value: object) -> bool:
-    return _type_mro_contains_type(_model_type(value), module=_PYDANTIC_V2_BASE_MODEL_MODULE, name="DataModelField")
+_ADDITIONAL_IMPORTS: Final = ImportProducer("additional-imports")
+_DEFERRED_ANNOTATIONS: Final = ImportProducer("deferred-annotations")
 
 
 def _get_model_field_constructor(
@@ -216,259 +338,60 @@ def _get_model_field_constructor(
     return field_type
 
 
-def _source_context_from_config(config: ParserConfig) -> ParserSourceContext:
-    """Adapt a public parser config to the neutral source policy."""
-    remote_lock = getattr(config, "remote_lock", None)
-    response_observer = remote_lock.record_response if remote_lock is not None else None
-    return ParserSourceContext(
-        base_path=config.base_path,
-        encoding=config.encoding,
-        remote_text_cache=config.remote_text_cache,
-        allow_remote_refs=config.allow_remote_refs,
-        strict_refs=config.strict_refs,
-        allow_private_network=config.allow_private_network,
-        http_backend=config.http_backend,
-        http_headers=config.http_headers,
-        http_local_ref_path=config.http_local_ref_path,
-        http_ignore_tls=config.http_ignore_tls,
-        http_query_parameters=config.http_query_parameters,
-        http_timeout=config.http_timeout,
-        external_ref_mapping=config.external_ref_mapping,
-        remote_response_observer=response_observer,
-    )
-
-
-def _get_builtin_pydantic_v2_field_constructor(
-    field_type: type[DataModelFieldBase],
-) -> Callable[..., DataModelFieldBase] | None:
-    """Return a declared exact-class constructor through the legacy helper."""
-    constructor = _get_model_field_constructor(field_type)
-    return None if constructor is field_type else constructor
-
-
 def _get_field_dependency_ordering_model_type(model_type: type[DataModel]) -> type[DataModel] | None:
     """Return the configured model type when its fields require dependency ordering."""
     return model_type if model_type.REQUIRES_FIELD_DEPENDENCY_ORDERING else None
 
 
-def _get_pydantic_v2_root_model_type(model_type: type[DataModel]) -> type[DataModel] | None:
-    """Return the field-ordering model type through the legacy compatibility helper."""
-    return _get_field_dependency_ordering_model_type(model_type)
+def _dataclass_model() -> ModuleType:
+    """Return the dataclass model module, imported on the first read of ``dataclass_model``."""
+    from datamodel_code_generator.model import dataclass as dataclass_model  # noqa: PLC0415
+
+    return dataclass_model
 
 
-def _is_pydantic_v2_root_model(model: DataModel, root_model_type: type[DataModel] | None) -> bool:
-    return root_model_type is not None and isinstance(model, root_model_type)
+def _msgspec_model() -> ModuleType:
+    """Return the msgspec model module, imported on the first read of ``msgspec_model``."""
+    from datamodel_code_generator.model import msgspec as msgspec_model  # noqa: PLC0415
+
+    return msgspec_model
 
 
-def _is_pydantic_v2_dump_resolve_reference_action(value: object) -> bool:
-    """Query the output-owned action capability through the legacy helper."""
-    capabilities = get_resolve_reference_action_capabilities(value)
-    return capabilities.filter_forward_references and capabilities.generated_formatter_safe
-
-
-def __getattr__(name: str) -> Any:
-    """Return compatibility model modules without importing them on parser load."""
-    match name:
-        case "dataclass_model":
-            from datamodel_code_generator.model import dataclass as dataclass_model  # noqa: PLC0415
-
-            return dataclass_model
-        case "msgspec_model":
-            from datamodel_code_generator.model import msgspec as msgspec_model  # noqa: PLC0415
-
-            return msgspec_model
-        case "Child" | "T" | "to_hashable":
-            from datamodel_code_generator._internal_utils import Child, T, to_hashable  # noqa: PLC0415
-
-            match name:
-                case "Child":
-                    return Child
-                case "T":
-                    return T
-                case _:
-                    return to_hashable
-    raise AttributeError(name)
-
-
-ModelName: TypeAlias = str
-ModelNames: TypeAlias = set[ModelName]
-ModelDeps: TypeAlias = dict[ModelName, set[ModelName]]
-OrderIndex: TypeAlias = dict[ModelName, int]
-DiscriminatorValue: TypeAlias = str | int | bool
-
-_BUILTIN_NAMES: frozenset[str] = frozenset(name for name in builtins.__dict__ if not name.startswith("_"))
-_BUILTIN_NAMES_INTRODUCED_IN: dict[PythonVersion, frozenset[str]] = {
-    PythonVersion.PY_311: frozenset({"BaseExceptionGroup", "ExceptionGroup"}),
-    PythonVersion.PY_313: frozenset({"PythonFinalizationError"}),
+_LAZY_EXPORTS = {
+    "dataclass_model": _dataclass_model,
+    "msgspec_model": _msgspec_model,
+    "Child": "datamodel_code_generator._internal_utils",
+    "T": "datamodel_code_generator._internal_utils",
+    "to_hashable": "datamodel_code_generator._internal_utils",
 }
-_BUILTIN_CONTAINER_COLLISION_FLAGS: dict[str, str] = {
-    "list": "is_list",
-    "dict": "is_dict",
-    "set": "is_set",
-    "frozenset": "is_frozen_set",
-    "tuple": "is_tuple",
-}
+__getattr__, __dir__ = _module_hooks(__name__, _LAZY_EXPORTS, missing_message="name")
 
 
-def _get_builtin_names_for_target(target_python_version: PythonVersion) -> frozenset[str]:
-    builtin_names = set(_BUILTIN_NAMES)
-    target_key = target_python_version.version_key
-
-    for introduced_version, names in _BUILTIN_NAMES_INTRODUCED_IN.items():
-        if target_key >= introduced_version.version_key:
-            builtin_names.update(names)
-        else:
-            builtin_names.difference_update(names)
-
-    return frozenset(builtin_names)
+DroppedConstraintFields: TypeAlias = frozenset[tuple[ModulePath, str]]
+DocumentRoles: TypeAlias = tuple[tuple[str, tuple[str, ...]], ...]
+"""The OpenAPI object roles that references held each document's root as, by document (``hold_document_root``)."""
 
 
-def _is_builtin_type_collision(current_name: str, data_type: DataType) -> bool:
-    if data_type.type == current_name and not data_type.import_:
-        return True
+@mutable_record(slots=True)
+class DroppedConstraints:
+    """The dropped-constraint warnings of the parse whose models a generation returns, each with its module."""
 
-    if flag := _BUILTIN_CONTAINER_COLLISION_FLAGS.get(current_name):
-        return bool(getattr(data_type, flag))
-
-    return False
+    warnings: DroppedConstraintFields = frozenset()
 
 
-ComponentId: TypeAlias = int
-Components: TypeAlias = list[list[ModelName]]
-ComponentOf: TypeAlias = dict[ModelName, ComponentId]
-ComponentEdges: TypeAlias = dict[ComponentId, set[ComponentId]]
-
-ClassNode: TypeAlias = tuple[ModelName, ...]
-ClassGraph: TypeAlias = dict[ClassNode, set[ClassNode]]
-
-ModulePath: TypeAlias = tuple[str, ...]
-ModuleModels: TypeAlias = list[tuple[ModulePath, list[DataModel]]]
-ForwarderMap: TypeAlias = dict[ModulePath, tuple[ModulePath, list[tuple[str, str]]]]
+_DROPPED_CONSTRAINTS: ContextVar[DroppedConstraints | None] = ContextVar("dropped_constraints", default=None)
 
 
-def _module_key(data_model: DataModel, module_split_mode: ModuleSplitMode | None) -> ModulePath:
-    if module_split_mode == ModuleSplitMode.Single:
-        return (*data_model.module_path, camel_to_snake(data_model.class_name))
-    return tuple(data_model.module_path)
+@contextlib.contextmanager
+def dropped_constraints_recorded() -> Generator[DroppedConstraints]:
+    """Record the dropped-constraint warnings of the generations run inside, for the parse whose models they return.
 
-
-def _group_models_by_module(
-    data_models: Iterable[DataModel], module_split_mode: ModuleSplitMode | None
-) -> ModuleModels:
-    """Group models by output module and include required empty package levels."""
-
-    def sort_key(data_model: DataModel) -> tuple[int, ModulePath]:
-        key = _module_key(data_model, module_split_mode)
-        return (len(key), key)
-
-    grouped_models = groupby(
-        sorted(data_models, key=sort_key, reverse=True),
-        key=lambda model: _module_key(model, module_split_mode),
-    )
-    module_models: ModuleModels = []
-    previous_module: ModulePath = ()
-    for module, models in ((key, [*values]) for key, values in grouped_models):
-        if len(previous_module) - len(module) > 1:
-            module_models.extend(
-                (previous_module[:parts], []) for parts in range(len(previous_module) - 1, len(module), -1)
-            )
-        module_models.append((module, models))
-        previous_module = module
-    return module_models
-
-
-def _index_module_models(
-    module_models: ModuleModels, module_split_mode: ModuleSplitMode | None
-) -> tuple[dict[DataModel, tuple[ModulePath, list[DataModel]]], dict[str, str]]:
-    """Build model lookups for already-grouped output modules."""
-    model_to_module_models: dict[DataModel, tuple[ModulePath, list[DataModel]]] = {}
-    model_path_to_module_name: dict[str, str] = {}
-    for module, models in module_models:
-        for model in models:
-            model_to_module_models[model] = module, models
-            if module_split_mode == ModuleSplitMode.Single:
-                model_path_to_module_name[model.path] = ".".join(module)
-    return model_to_module_models, model_path_to_module_name
-
-
-def _expand_result_module_path(input_tuple: tuple[str, ...]) -> tuple[str, ...]:
-    """Expand dotted result paths without changing result identity or ordering."""
-    r = []
-    for item in input_tuple:
-        p = item.split(".")
-        if len(p) > 1:
-            r.extend(p[:-1])
-            r.append(p[-1])
-        else:
-            r.append(item)
-
-    if len(r) >= 2:  # noqa: PLR2004
-        r = [*r[:-2], f"{r[-2]}.{r[-1]}"]
-    return tuple(r)
-
-
-def _normalize_result_module_path(module: ModulePath, *, treat_dot_as_module: bool | None) -> ModulePath:
-    """Apply the module-key normalization used by the public parser result."""
-    normalized = tuple(part.replace("-", "_") for part in module)
-    if treat_dot_as_module:
-        return normalized
-    return tuple(part[: part.rfind(".")].replace(".", "_") + part[part.rfind(".") :] for part in normalized)
-
-
-def _bind_module_field_names(models: list[DataModel], imports: Imports) -> None:
-    """Allocate aliases only where a property hides an emitted expression name."""
-    field_names = {field.name for model in models for field in model.fields if field.name is not None}
-    shadowable_imports = {
-        effective_name: (from_, name)
-        for from_, names in imports.items()
-        for name in names
-        if (effective_name := imports.get_effective_name(from_, name)) in field_names
-    }
-    if "list" in field_names and "list" not in shadowable_imports:
-        shadowable_imports["list"] = ("builtins", "list")
-    if not shadowable_imports:
-        return
-    collisions: set[str] = set()
-    reserved_names = field_names | {model.class_name for model in models}
-    for model in models:
-        collisions.update(_model_field_name_collisions(model, shadowable_imports))
-    if not collisions:
-        return
-    reserved_names.update(imports.get_effective_name(from_, name) for from_, names in imports.items() for name in names)
-    bindings: dict[str, str] = {}
-    for name, (from_, imported_name) in shadowable_imports.items():
-        if name not in collisions:
-            continue
-        alias = f"{name}_aliased"
-        suffix = 1
-        while alias in reserved_names:
-            alias = f"{name}_aliased_{suffix}"
-            suffix += 1
-        reserved_names.add(alias)
-        aliased_import = Import(from_=from_, import_=imported_name, alias=alias)
-        bindings[name] = alias
-        if from_ == "builtins":
-            imports.append(aliased_import)
-        else:
-            imports.apply_alias(aliased_import)
-    for model in models:
-        model.set_field_name_bindings(bindings)
-
-
-def _expand_export_module_path(module: ModulePath) -> ModulePath:
-    """Expand dotted module components while preserving the Python file suffix."""
-    parts = ".".join(module).split(".")
-    return (*parts[:-2], f"{parts[-2]}.{parts[-1]}")
-
-
-def _iter_import_bindings(imports: Imports) -> Iterator[str]:
-    """Yield names bound by one generated import block."""
-    for from_, imported_names in imports.items():
-        for imported_name in imported_names:
-            effective_name = imports.get_effective_name(from_, imported_name)
-            yield (
-                imported_name.partition(".")[0] if from_ is None and effective_name == imported_name else effective_name
-            )
+    A warning counts once per module and message, so same-named fields of different modules count apart, and a parse
+    a generation discards, such as a compatibility retry it does not take, adds nothing.
+    """
+    record = DroppedConstraints()
+    with context_values({_DROPPED_CONSTRAINTS: record}):
+        yield record
 
 
 class ModuleContext(NamedTuple):
@@ -501,53 +424,12 @@ class StdoutBindingContext(NamedTuple):
     treat_dot_as_module: bool | None
 
 
-def _decode_json_pointer_part(value: str) -> str:
-    return value.replace("~1", "/").replace("~0", "~")
-
-
 def _source_path_from_reference_path(reference_path: str) -> list[str] | None:
     _, separator, fragment = reference_path.partition("#")
-    return (
-        None
-        if not separator or (fragment and not fragment.startswith("/"))
-        else []
-        if not fragment
-        else [_decode_json_pointer_part(part) for part in fragment[1:].split("/")]
-    )
+    return list(tokens) if separator and (tokens := fragment_tokens(fragment)) is not None else None
 
 
-def _module_name_from_module_path(module: ModulePath) -> str:
-    if module == ("__init__.py",):
-        return ""
-
-    parts = [*module]
-    if parts and parts[-1].endswith(".py"):  # pragma: no branch - Module paths are Python files.
-        parts[-1] = parts[-1][:-3]
-    return ".".join(parts[:-1] if parts[-1:] == ["__init__"] else parts)
-
-
-class _KeepModelOrderDeps(NamedTuple):
-    strong: ModelDeps
-    all: ModelDeps
-
-
-class _KeepModelOrderComponents(NamedTuple):
-    components: Components
-    comp_of: ComponentOf
-
-
-class _InheritedConstructorInfo(NamedTuple):
-    required_assignment_names: frozenset[str]
-    ordering_conflicts: frozenset[str]
-
-
-class _ConstructorFieldPolicy(NamedTuple):
-    has_assignment: Callable[[DataModelFieldBase], bool]
-    classify_default: Callable[[DataModelFieldBase], tuple[bool, bool]]
-    participates: Callable[[DataModelFieldBase], bool]
-
-
-@dataclass(frozen=True, slots=True)
+@record
 class ParserRunContext:
     """Immutable parser settings scoped to one facade-managed run."""
 
@@ -556,1241 +438,110 @@ class ParserRunContext:
     formatter_cwd: Path | None = None
     preserve_circular_root_models: bool = False
     suppress_parse_warnings: bool = False
+    untyped_nullable_maps: bool = False
+    yielding_names: tuple[tuple[str, tuple[str, str | None]], ...] = ()
+    document_roles: DocumentRoles = ()
+    read_yaml_numbers_where_strings_required: bool = False
+    """Whether the YAML 1.1-only numbers read as text where a string is required: in a run they refused as numbers."""
+    model_name_keys: ModelNameKeys | None = None
+    records_model_names: bool = False
+    final_name_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    import_cycle_seeds: ImportCycleSeeds = NO_IMPORT_CYCLE_SEEDS
+    planned_names: tuple[tuple[str, tuple[str, str | None]], ...] = ()
+    """The name and duplicate name of every reference that a naming plan gave in an earlier parse, by path."""
+    """What an earlier attempt of the run found to fail as the output is imported, which this one lays out otherwise."""
 
 
 _DEFAULT_PARSER_RUN_CONTEXT = ParserRunContext()
+_RESOLVER_NAMING_METHODS: Final = (
+    "add",
+    "add_ref",
+    "get_class_name",
+    "_get_unique_name",
+    "default_class_name_generator",
+)
+"""The methods of ``ModelResolver`` that name models, which a resolver class outside the package may override."""
 
 
-@dataclass(frozen=True, slots=True)
-class _ReuseOptimizationContext:
-    """Parser-owned semantic constraints for model reuse optimizations."""
+def _naming_rules_of(
+    naming_strategy: NamingStrategy | None, resolver_class: type[ModelResolver], *, allof_union_members: bool
+) -> NamingRules:
+    """Return the naming rules the options turn on, for the models a resolver of ``resolver_class`` names.
 
-    type_override_model_names: frozenset[str] = frozenset()
-
-    @classmethod
-    def from_type_overrides(cls, type_overrides: Mapping[str, str]) -> _ReuseOptimizationContext:
-        """Build reuse constraints without importing output-backend policy."""
-        if not type_overrides:
-            return cls()
-
-        return cls(frozenset(override_key.partition(".")[0] for override_key in type_overrides))
-
-    def allows_model(self, model: DataModel) -> bool:
-        """Return whether reuse can preserve all pending parser semantics."""
-        return model.class_name not in self.type_override_model_names
-
-    def eligible_models(self, models: Iterable[DataModel]) -> Iterable[DataModel]:
-        """Return models eligible for reuse without allocating on the fast path."""
-        if not self.type_override_model_names:
-            return models
-        return (model for model in models if self.allows_model(model))
-
-
-def _apply_constructor_field_adjustments(
-    model: DataModel,
-    first_adjustment: tuple[DataModelFieldBase, _ConstructorFieldAdjustment],
-    adjustments: Iterable[tuple[DataModelFieldBase, _ConstructorFieldAdjustment]],
-) -> None:
-    """Apply exact required-field assignments and keyword-only ordering fixes."""
-    enable_model_keyword_only = False
-    for field, adjustment in chain((first_adjustment,), adjustments):
-        match adjustment:
-            case "assignment":
-                field.force_field_assignment()
-            case _:
-                assert adjustment == "keyword_only"
-                if model.REQUIRES_MODEL_LEVEL_KW_ONLY:
-                    enable_model_keyword_only = True
-                else:
-                    field.mark_as_keyword_only()
-    if enable_model_keyword_only:
-        model.enable_model_keyword_only()
-
-
-def _collect_keep_model_order_deps(
-    model: DataModel,
-    *,
-    model_names: ModelNames,
-    imported: ModelNames,
-    pydantic_v2_root_model_type: type[DataModel] | None,
-    use_deferred_annotations: bool,
-) -> tuple[set[ModelName], set[ModelName]]:
-    """Collect (strong_deps, all_deps) used by keep_model_order sorting.
-
-    - strong_deps: base class references (within-module, non-imported)
-    - all_deps: base class refs + (optionally) field refs (within-module, non-imported)
+    They are ``--naming-strategy`` and ``--name-allof-union-members-after-branches`` (``allof_union_members``). A
+    resolver class outside the package that overrides how ``ModelResolver`` names models keeps the names it gives:
+    the rules stay off, with a warning that names the options.
     """
-    class_name = model.class_name
-    base_class_refs = {b.reference.short_name for b in model.base_classes if b.reference}
-    field_refs = {t.reference.short_name for f in model.fields for t in f.data_type.all_data_types if t.reference}
-
-    if (
-        use_deferred_annotations
-        and not isinstance(model, TypeAliasBase)
-        and not _is_pydantic_v2_root_model(model, pydantic_v2_root_model_type)
+    rules = NamingRules(
+        definitions_first=naming_strategy is NamingStrategy.DefinitionsFirst,
+        enclosing_model=naming_strategy is NamingStrategy.EnclosingModel,
+        allof_union_members=allof_union_members,
+    )
+    if rules.legacy or not (
+        overridden := [
+            name
+            for name in _RESOLVER_NAMING_METHODS
+            if (owner := next(cls for cls in resolver_class.__mro__ if name in vars(cls))) is not ModelResolver
+            and not owner.__module__.startswith("datamodel_code_generator.")
+        ]
     ):
-        field_refs = set()
-
-    strong = {r for r in base_class_refs if r in model_names and r not in imported and r != class_name}
-    deps = {r for r in (base_class_refs | field_refs) if r in model_names and r not in imported and r != class_name}
-    return strong, deps
-
-
-def _build_keep_model_order_dependency_maps(
-    models: list[DataModel],
-    *,
-    model_names: ModelNames,
-    imported: ModelNames,
-    pydantic_v2_root_model_type: type[DataModel] | None,
-    use_deferred_annotations: bool,
-) -> _KeepModelOrderDeps:
-    strong_deps: ModelDeps = {}
-    all_deps: ModelDeps = {}
-    for model in models:
-        strong, deps = _collect_keep_model_order_deps(
-            model,
-            model_names=model_names,
-            imported=imported,
-            pydantic_v2_root_model_type=pydantic_v2_root_model_type,
-            use_deferred_annotations=use_deferred_annotations,
-        )
-        strong_deps[model.class_name] = strong
-        all_deps[model.class_name] = deps
-    return _KeepModelOrderDeps(strong=strong_deps, all=all_deps)
-
-
-def _build_keep_model_order_components(
-    all_deps: ModelDeps,
-    order_index: OrderIndex,
-) -> _KeepModelOrderComponents:
-    graph: ClassGraph = {(name,): {(dep,) for dep in deps} for name, deps in all_deps.items()}
-    sccs = strongly_connected_components(graph)
-    components: Components = [sorted((node[0] for node in scc), key=order_index.__getitem__) for scc in sccs]
-    components.sort(key=lambda members: min(order_index[n] for n in members))
-    comp_of: ComponentOf = {name: i for i, members in enumerate(components) for name in members}
-    return _KeepModelOrderComponents(components=components, comp_of=comp_of)
-
-
-def _build_keep_model_order_component_edges(
-    all_deps: ModelDeps,
-    comp_of: ComponentOf,
-    num_components: int,
-) -> ComponentEdges:
-    comp_edges: ComponentEdges = {i: set() for i in range(num_components)}
-    for name, deps in all_deps.items():
-        name_comp = comp_of[name]
-        for dep in deps:
-            if (dep_comp := comp_of[dep]) != name_comp:
-                comp_edges[dep_comp].add(name_comp)
-    return comp_edges
-
-
-def _build_keep_model_order_component_order(
-    components: Components,
-    comp_edges: ComponentEdges,
-    order_index: OrderIndex,
-) -> list[ComponentId]:
-    comp_key = [min(order_index[n] for n in members) for members in components]
-    return stable_toposort(
-        list(range(len(components))),
-        comp_edges,
-        key=lambda component_id: comp_key[component_id],
+        return rules
+    options = [
+        *((f"--naming-strategy {cast('NamingStrategy', naming_strategy).value}",) if rules.strategy else ()),
+        *(("--name-allof-union-members-after-branches",) if allof_union_members else ()),
+    ]
+    warn(
+        f"{', '.join(options)}: {resolver_class.__qualname__} overrides {', '.join(overridden)} of ModelResolver, so "
+        "the models keep the names it gives",
+        UserWarning,
+        stacklevel=2,
     )
-
-
-def _build_keep_model_ordered_names(
-    ordered_comp_ids: list[ComponentId],
-    components: Components,
-    strong_deps: ModelDeps,
-    order_index: OrderIndex,
-) -> list[ModelName]:
-    ordered_names: list[ModelName] = []
-    for component_id in ordered_comp_ids:
-        members = components[component_id]
-        if len(members) > 1:
-            strong_edges: dict[ModelName, set[ModelName]] = {n: set() for n in members}
-            member_set = set(members)
-            for base in members:
-                derived_members = {member for member in members if base in strong_deps.get(member, set()) & member_set}
-                strong_edges[base].update(derived_members)
-            members = stable_toposort(members, strong_edges, key=order_index.__getitem__)
-        ordered_names.extend(members)
-    return ordered_names
-
-
-def _reorder_models_keep_model_order(
-    models: list[DataModel],
-    imports: Imports,
-    *,
-    pydantic_v2_root_model_type: type[DataModel] | None,
-    use_deferred_annotations: bool,
-) -> None:
-    """Reorder models deterministically based on their dependencies.
-
-    Starts from class_name order and only moves models when required to satisfy dependencies.
-    Cycles are kept as SCC groups; within each SCC, base-class dependencies are prioritized.
-    """
-    models.sort(key=lambda x: x.class_name)
-    imported: ModelNames = {i for v in imports.values() for i in v}
-    model_by_name = {m.class_name: m for m in models}
-    model_names: ModelNames = set(model_by_name)
-    order_index: OrderIndex = {m.class_name: i for i, m in enumerate(models)}
-
-    deps = _build_keep_model_order_dependency_maps(
-        models,
-        model_names=model_names,
-        imported=imported,
-        pydantic_v2_root_model_type=pydantic_v2_root_model_type,
-        use_deferred_annotations=use_deferred_annotations,
-    )
-    comps = _build_keep_model_order_components(deps.all, order_index)
-    comp_edges = _build_keep_model_order_component_edges(deps.all, comps.comp_of, len(comps.components))
-    ordered_comp_ids = _build_keep_model_order_component_order(comps.components, comp_edges, order_index)
-    ordered_names = _build_keep_model_ordered_names(ordered_comp_ids, comps.components, deps.strong, order_index)
-    models[:] = [model_by_name[name] for name in ordered_names]
-
-
-def _sort_internal_module_models(
-    models: list[DataModel],
-    pydantic_v2_root_model_type: type[DataModel] | None,
-) -> list[DataModel]:
-    """Order models moved to _internal.py so runtime base classes are defined first."""
-    model_paths = {model.path for model in models}
-    order_index = {model.path: index for index, model in enumerate(models)}
-    edges: dict[str, set[str]] = {model.path: set() for model in models}
-
-    def add_dependency(model: DataModel, reference_path: str | None) -> None:
-        if reference_path in model_paths and reference_path != model.path:
-            edges[reference_path].add(model.path)
-
-    for model in models:
-        for base_class in model.base_classes:
-            add_dependency(model, base_class.reference.path if base_class.reference else None)
-        if _is_pydantic_v2_root_model(model, pydantic_v2_root_model_type):
-            for field in model.fields:
-                for data_type in field.data_type.all_data_types:
-                    add_dependency(model, data_type.reference.path if data_type.reference else None)
-
-    sorted_paths = stable_toposort(list(order_index), edges, key=order_index.__getitem__)
-    model_by_path = {model.path: model for model in models}
-    return [model_by_path[path] for path in sorted_paths]
-
-
-SPECIAL_PATH_FORMAT: str = "#-datamodel-code-generator-#-{}-#-special-#"
-
-
-def get_special_path(keyword: str, path: list[str]) -> list[str]:
-    """Create a special path marker for internal reference tracking."""
-    return [*path, SPECIAL_PATH_FORMAT.format(keyword)]
+    return NamingRules()
 
 
 def dump_templates(templates: list[DataModel]) -> str:
     """Join model templates into a single code string."""
-    return "\n\n\n".join(str(m) for m in templates)
+    return _joined_models(str(m) for m in templates)
 
 
-def iter_models_field_data_types(
-    models: Iterable[DataModel],
-) -> Iterator[tuple[DataModel, DataModelFieldBase, DataType]]:
-    """Yield (model, field, data_type) for all models, fields, and nested data types."""
-    for model in models:
-        for field in model.fields:
-            for data_type in field.data_type.all_data_types:
-                yield model, field, data_type
+def _hint_data_types(model: DataModel) -> Iterator[tuple[DataModelFieldBase, DataType]]:
+    """Yield each field the class body of a model writes with the type its hint writes (``_hint_data_type``)."""
+    for field in _class_body_fields(model):
+        yield field, field._hint_data_type()  # noqa: SLF001
 
 
-def _replace_default_enum_list_members(
-    default: list[Any],
-    enum_source: Enum,
-    alias: str | None,
-    enum_members: list[Any] | None,
-) -> list[Any] | None:
-    """Replace matching list values without changing the original default list."""
-    values = default if enum_members is None else enum_members
-    for index, value in enumerate(values):
-        if isinstance(value, Member):
-            continue
-        if (enum_member := enum_source.find_member(value)) is None:
-            continue
-        if enum_members is None:
-            enum_members = default.copy()
-        enum_members[index] = enum_member
-        if alias:
-            enum_member.alias = alias
-    return enum_members
+def _joined_models(texts: Iterable[str]) -> str:
+    return "\n\n\n".join(texts)
 
 
-_PythonTypeImportKey: TypeAlias = tuple[str | None, str]
+def _forward_root_model_aliases(models: Sequence[DataModel], positions: _ModelPositions) -> set[ModelKey]:
+    """Return the keys of the RootModel aliases of a module whose value names a model at their own or a later position.
 
-
-def _ordinary_field_shadow_aliases(
-    models: list[DataModel],
-    all_model_field_names: set[str],
-) -> tuple[dict[_PythonTypeImportKey, Import], bool, bool]:
-    """Run the narrow fast path and report whether structured imports exist."""
-    aliases: dict[_PythonTypeImportKey, Import] = {}
-    has_python_type = False
-    has_runtime_expressions = False
-    for model in models:
-        for field in model.fields:
-            if not has_runtime_expressions and field.runtime_expression_imports:
-                has_runtime_expressions = True
-            for data_type in field.data_type.all_data_types:
-                if data_type.python_type:
-                    has_python_type = True
-                if not has_runtime_expressions and data_type.runtime_expression_imports:
-                    has_runtime_expressions = True
-                if data_type.import_ and data_type.type in all_model_field_names:
-                    key = (data_type.import_.from_, data_type.import_.import_)
-                    aliases.setdefault(
-                        key,
-                        Import(
-                            from_=data_type.import_.from_,
-                            import_=data_type.import_.import_,
-                            alias=f"{data_type.type}_aliased",
-                            reference_path=data_type.import_.reference_path,
-                        ),
-                    )
-    return aliases, has_python_type, has_runtime_expressions
-
-
-def _apply_structured_import_aliases(
-    models: list[DataModel],
-    aliased_imports: dict[_PythonTypeImportKey, Import],
-    *,
-    can_retain_cache: bool,
-) -> None:
-    """Rewrite every identity-carrying structured consumer of selected imports."""
-    for model in models:
-        changed = False
-        for field in model.fields:
-            changed = _alias_field_runtime_expressions(field, aliased_imports) or changed
-            for data_type in field.data_type.all_data_types:
-                changed = _alias_data_type_structured_imports(data_type, aliased_imports) or changed
-        if _alias_additional_imports(model, aliased_imports):
-            changed = True
-        if changed:
-            _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    for model in models:
-        if _alias_base_class_imports(model, aliased_imports):
-            _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-    if not can_retain_cache:
-        _clear_model_imports_cache(models)
-
-
-def _alias_field_runtime_expressions(
-    field: DataModelFieldBase,
-    aliased_imports: dict[_PythonTypeImportKey, Import],
-) -> bool:
-    """Rewrite a field only when its producer registered a runtime expression."""
-    imports = field.runtime_expression_imports
-    if not imports or (rewritten_imports := rewrite_runtime_imports(imports, aliased_imports)) is imports:
-        return False
-    field.default = rewrite_runtime_expressions(field.default, aliased_imports)
-    field.extras = cast("dict[str, Any]", rewrite_runtime_expressions(field.extras, aliased_imports))
-    field._set_runtime_expression_imports(rewritten_imports)  # noqa: SLF001
-    return True
-
-
-def _alias_data_type_structured_imports(
-    data_type: DataType,
-    aliased_imports: dict[_PythonTypeImportKey, Import],
-) -> bool:
-    """Apply aliases to type, annotation, and producer-registered kwargs expressions."""
-    changed = False
-    if (
-        data_type.import_
-        and (aliased_import := aliased_imports.get((data_type.import_.from_, data_type.import_.import_))) is not None
-        and aliased_import is not data_type.import_
-    ):
-        data_type.type = aliased_import.alias
-        data_type.import_ = aliased_import
-        changed = True
-    if data_type.python_type:
-        alias_bound_python_type, render_python_type_expr = _python_type_import_alias_helpers()
-        bound_type = alias_bound_python_type(data_type.python_type, aliased_imports)
-        if bound_type is not data_type.python_type:
-            data_type.python_type = bound_type
-            data_type.type = render_python_type_expr(bound_type.expression)
-            changed = True
-    imports = data_type.runtime_expression_imports
-    if not imports:
-        return changed
-    if (rewritten_imports := rewrite_runtime_imports(imports, aliased_imports)) is imports:
-        return changed
-    data_type.kwargs = cast("dict[str, Any]", rewrite_runtime_expressions(data_type.kwargs, aliased_imports))
-    data_type._set_runtime_expression_imports(rewritten_imports)  # noqa: SLF001
-    return True
-
-
-@cache
-def _python_type_import_alias_helpers() -> tuple[Any, Any]:
-    """Load annotation alias helpers only for the structured annotation path."""
-    from datamodel_code_generator._python_type_annotation import render_python_type_expr  # noqa: PLC0415
-    from datamodel_code_generator._python_type_binding import alias_bound_python_type  # noqa: PLC0415
-
-    return alias_bound_python_type, render_python_type_expr
-
-
-def _unwrap_type_alias(data_type: DataType) -> DataType:
-    """Follow type alias references to the underlying data type."""
-    current = data_type
-    seen: set[int] = set()
-    while current.reference and isinstance(current.reference.source, TypeAliasBase):
-        source = current.reference.source
-        if id(source) in seen or not source.fields:
-            break
-        seen.add(id(source))
-        current = source.fields[0].data_type
-    return current
-
-
-def _contains_model_reference(data_type: DataType) -> bool:
-    """Check if a data type tree contains any reference to a non-alias model."""
-    stack = [data_type]
-    seen: set[int] = set()
-    while stack:
-        resolved = _unwrap_type_alias(stack.pop())
-        resolved_id = id(resolved)
-        if resolved_id in seen:
-            continue
-        seen.add(resolved_id)
-        if (
-            resolved.reference
-            and isinstance(resolved.reference.source, DataModel)
-            and not isinstance(resolved.reference.source, Enum)
-            and not resolved.reference.source.is_alias
-        ):
-            return True
-        if resolved.dict_key:
-            stack.append(resolved.dict_key)
-        stack.extend(resolved.data_types)
-    return False
-
-
-def _needs_validate_default(data_type: DataType) -> bool:
-    """Check if a field needs validate_default=True to coerce defaults into model instances."""
-    resolved = _unwrap_type_alias(data_type)
-    return _contains_model_reference(resolved)
-
-
-def _is_default_value_container(data_type: DataType) -> bool:
-    """Return whether a data type wraps a collection default rather than one scalar."""
-    return any((
-        data_type.is_dict,
-        data_type.is_list,
-        data_type.is_set,
-        data_type.is_frozen_set,
-        data_type.is_mapping,
-        data_type.is_sequence,
-        data_type.is_tuple,
-    ))
-
-
-def _unwrap_default_scalar_data_type(data_type: DataType) -> DataType:
-    """Unwrap aliases and nullable scalar wrappers without traversing unions or containers."""
-    if data_type.reference and isinstance(data_type.reference.source, TypeAliasBase):
-        data_type = _unwrap_type_alias(data_type)
-    while (
-        data_type.type is None
-        and data_type.reference is None
-        and len(data_type.data_types) == 1
-        and not _is_default_value_container(data_type)
-        and not data_type.literals
-        and not data_type.enum_member_literals
-    ):
-        data_type = data_type.data_types[0]
-        if data_type.reference and isinstance(data_type.reference.source, TypeAliasBase):
-            data_type = _unwrap_type_alias(data_type)
-    return data_type
-
-
-def _resolve_default_scalar_data_type(data_type: DataType) -> DataType | None:
-    """Resolve one backend-neutral scalar leaf without traversing unions or containers."""
-    if _is_default_value_container(data_type):
-        return None
-    if data_type.reference or data_type.data_types:
-        data_type = _unwrap_default_scalar_data_type(data_type)
-    if (
-        data_type.reference
-        or data_type.data_types
-        or _is_default_value_container(data_type)
-        or data_type.literals
-        or data_type.enum_member_literals
-    ):
-        return None
-    return data_type
-
-
-def _alias_base_class_imports(
-    model: DataModel,
-    aliased_imports: dict[tuple[str | None, str], Import],
-) -> bool:
-    """Apply aliased imports to a model's base classes."""
-    changed = False
-    for base_class in model.base_classes:
-        if not base_class.import_:
-            continue
-        key = (base_class.import_.from_, base_class.import_.import_)
-        if key not in aliased_imports:
-            continue
-        aliased_import = aliased_imports[key]
-        if aliased_import is base_class.import_:
-            continue
-        base_class.type = aliased_import.alias
-        base_class.import_ = aliased_import
-        changed = True
-    return changed
-
-
-def _alias_additional_imports(
-    model: DataModel,
-    aliased_imports: dict[tuple[str | None, str], Import],
-) -> bool:
-    """Replace every additional import with the module's canonical identity binding."""
-    changed = False
-    for index, import_ in enumerate(model._additional_imports):  # noqa: SLF001
-        if (
-            aliased_import := aliased_imports.get((import_.from_, import_.import_))
-        ) is None or aliased_import is import_:
-            continue
-        model._additional_imports[index] = aliased_import  # noqa: SLF001
-        changed = True
-    return changed
-
-
-def _clear_model_imports_cache(models: Iterable[DataModel]) -> None:
-    """Clear per-model imports caches after import-affecting mutations."""
-    # Parser post-processing rewrites fields, data types, and aliases in bulk.
-    # Clear at the end of those rewrite steps so later imports are recomputed.
-    for model in models:
-        model.clear_imports_cache()
-
-
-def _clear_model_imports_cache_if_retained(model: DataModel, *, can_retain_cache: bool) -> None:
-    """Clear a changed built-in model without invoking external cache hooks."""
-    if can_retain_cache and type(model).__module__.startswith(_MODEL_MODULE_PREFIX):
-        model.clear_imports_cache()
-
-
-def _can_retain_model_imports_cache(
-    models: list[DataModel],
-    *,
-    configured_types_are_builtin: bool,
-) -> bool:
-    """Return whether all configured and materialized generation types are built in."""
-    if not configured_types_are_builtin:
-        return False
-
-    for model in models:
-        if type(model).__module__.startswith(_MODEL_MODULE_PREFIX):
-            continue
-        return False
-    return True
+    The module writes such a name quoted, and Pydantic resolves it only when the alias is rebuilt: the alias is no
+    class, so no class of the module rebuilds it, and every use of it fails as not fully defined until then.
+    ``positions`` indexes ``models``.
+    """
+    return {
+        model_key_of(model.reference)
+        for index, model in enumerate(models)
+        if model.is_alias
+        and model.REQUIRES_FIELD_DEPENDENCY_ORDERING
+        and any(
+            positions.names_at_or_after(reference, index, view="model-key")
+            for field in model.fields
+            for data_type in field.data_type.all_data_types
+            if (reference := data_type.reference) is not None
+        )
+    }
 
 
 ReferenceMapSet = dict[str, set[str]]
-SortedDataModels = dict[str, DataModel]
-
-MAX_RECURSION_COUNT: int = sys.getrecursionlimit()
-
-
-def add_model_path_to_list(
-    paths: list[str] | None,
-    model: DataModel,
-    /,
-) -> list[str]:
-    """
-    Auxiliary method which adds model path to list, provided the following hold.
-
-    - model is not a type alias
-    - path is not already in the list.
-
-    """
-    if paths is None:
-        paths = []
-    if model.is_alias:
-        return paths
-    if (path := model.path) in paths:
-        return paths
-    paths.append(path)
-    return paths
-
-
-def sort_data_models(  # noqa: PLR0912, PLR0913, PLR0914, PLR0915
-    unsorted_data_models: list[DataModel],
-    sorted_data_models: SortedDataModels | None = None,
-    require_update_action_models: list[str] | None = None,
-    recursion_count: int = MAX_RECURSION_COUNT,
-    generation_index: GenerationIndex | None = None,
-    *,
-    pydantic_v2_root_model_type: type[DataModel] | None = None,
-) -> tuple[list[DataModel], SortedDataModels, list[str]]:
-    """Sort data models by dependency order for correct forward references."""
-    if sorted_data_models is None:
-        sorted_data_models = OrderedDict()
-
-    if require_update_action_models is None:
-        require_update_action_models = []
-    require_update_action_model_paths = set(require_update_action_models)
-
-    def add_require_update_action_model(model: DataModel) -> None:
-        if model.is_alias:
-            return
-        path = model.path
-        if path in require_update_action_model_paths:
-            return
-        require_update_action_models.append(path)
-        require_update_action_model_paths.add(path)
-
-    def get_reference_classes(model: DataModel) -> frozenset[str]:
-        if generation_index is None:
-            return model.reference_classes
-        return generation_index.reference_classes_for_model(model)
-
-    sorted_model_count: int = len(sorted_data_models)
-    sorted_model_paths = set(sorted_data_models)
-
-    unresolved_references: list[DataModel] = []
-    for model in unsorted_data_models:
-        reference_classes = get_reference_classes(model)
-        if not reference_classes:
-            sorted_data_models[model.path] = model
-            sorted_model_paths.add(model.path)
-        elif model.path in reference_classes and len(reference_classes) == 1:  # only self-referencing
-            sorted_data_models[model.path] = model
-            sorted_model_paths.add(model.path)
-            add_require_update_action_model(model)
-        elif not reference_classes - {model.path} - sorted_model_paths:  # reference classes have been resolved
-            sorted_data_models[model.path] = model
-            sorted_model_paths.add(model.path)
-            if model.path in reference_classes:
-                add_require_update_action_model(model)
-        else:
-            unresolved_references.append(model)
-
-    if unresolved_references:
-        if sorted_model_count != len(sorted_data_models) and recursion_count:
-            try:
-                return sort_data_models(
-                    unresolved_references,
-                    sorted_data_models,
-                    require_update_action_models,
-                    recursion_count - 1,
-                    generation_index,
-                    pydantic_v2_root_model_type=pydantic_v2_root_model_type,
-                )
-            except RecursionError:  # pragma: no cover
-                pass
-
-        # sort on base_class dependency
-        seen_orderings: set[tuple[str, ...]] = set()
-        while True:
-            ordered_models: list[tuple[int, DataModel]] = []
-            # Build lookup dict for O(1) index access instead of O(n) list.index()
-            path_to_index = {m.path: idx for idx, m in enumerate(unresolved_references)}
-            for model in unresolved_references:
-                if _is_pydantic_v2_root_model(model, pydantic_v2_root_model_type):
-                    indexes = [
-                        path_to_index[ref_path]
-                        for f in model.fields
-                        for t in f.data_type.all_data_types
-                        if t.reference and (ref_path := t.reference.path) in path_to_index
-                    ]
-                else:
-                    indexes = [
-                        path_to_index[b.reference.path]
-                        for b in model.base_classes
-                        if b.reference and b.reference.path in path_to_index
-                    ]
-
-                if indexes:
-                    ordered_models.append((
-                        max(indexes),
-                        model,
-                    ))
-                else:
-                    ordered_models.append((
-                        -1,
-                        model,
-                    ))
-
-            sorted_unresolved_models = [m[1] for m in sorted(ordered_models, key=operator.itemgetter(0))]
-            if sorted_unresolved_models == unresolved_references:
-                break
-
-            sig = tuple(m.path for m in sorted_unresolved_models)
-            if sig in seen_orderings:
-                # Base-class dependency order has no fixed point (e.g. cyclic inheritance with
-                # discriminators). Further iterations only permute the list; use stable order.
-                unresolved_references.sort(key=lambda m: m.path)
-                break
-
-            seen_orderings.add(sig)
-            unresolved_references = sorted_unresolved_models
-
-        # circular reference
-        unsorted_data_model_names = set(path_to_index.keys())
-        for model in unresolved_references:
-            reference_classes = get_reference_classes(model)
-            unresolved_model = reference_classes - {model.path} - sorted_model_paths
-            base_models = [getattr(s.reference, "path", None) for s in model.base_classes]
-            update_action_parent = require_update_action_model_paths.intersection(base_models)
-            if not unresolved_model:
-                sorted_data_models[model.path] = model
-                sorted_model_paths.add(model.path)
-                if update_action_parent:
-                    add_require_update_action_model(model)
-                continue
-
-            if not unresolved_model - unsorted_data_model_names:
-                sorted_data_models[model.path] = model
-                sorted_model_paths.add(model.path)
-                add_require_update_action_model(model)
-                continue
-
-            # unresolved
-            unresolved_classes = ", ".join(
-                f"[class: {redact_reference(item.path)} references: "
-                f"{frozenset(map(redact_reference, get_reference_classes(item)))}]"
-                for item in unresolved_references
-            )
-            msg = f"A Parser can not resolve classes: {unresolved_classes}."
-            raise Exception(msg)  # noqa: TRY002
-
-    return unresolved_references, sorted_data_models, require_update_action_models
-
-
-def sort_base_classes_for_mro(
-    sorted_data_models: SortedDataModels,
-    generation_store: GenerationStore | None = None,
-) -> None:
-    """Sort base classes in each model to ensure valid Python MRO.
-
-    When a class inherits from multiple base classes where some bases inherit
-    from others, Python's C3 linearization requires that child classes appear
-    before their parent classes in the inheritance list.
-
-    For example, if B inherits from A, then class C(A, B) is invalid but
-    class C(B, A) is valid.
-    """
-    for model in sorted_data_models.values():
-        base_classes = model.base_classes
-        if len(base_classes) <= 1:
-            continue
-
-        source_models = [
-            source_model
-            for base_class in base_classes
-            if base_class.reference
-            and (
-                source_model := (
-                    base_class.reference.source
-                    if isinstance(base_class.reference.source, DataModel)
-                    else sorted_data_models.get(base_class.reference.path)
-                )
-            )
-            is not None
-        ]
-        model_order = {
-            source_model.path: index for index, source_model in enumerate(sort_data_models_for_mro(source_models))
-        }
-        sorted_base_classes = sorted(
-            base_classes,
-            key=lambda base_class: model_order.get(base_class.reference.path, 0) if base_class.reference else 0,
-        )
-        if all(
-            sorted_base_class is base_class
-            for sorted_base_class, base_class in zip(sorted_base_classes, base_classes, strict=True)
-        ):
-            continue
-        set_model_base_classes(model, sorted_base_classes, generation_store)
-
-
-def relative(
-    current_module: str,
-    reference: str,
-    *,
-    reference_is_module: bool = False,
-    current_is_init: bool = False,
-) -> tuple[str, str]:
-    """Find relative module path.
-
-    Args:
-        current_module: Current module path (e.g., "foo.bar")
-        reference: Reference path (e.g., "foo.baz.ClassName" or "foo.baz" if reference_is_module)
-        reference_is_module: If True, treat reference as a module path (not module.class)
-        current_is_init: If True, treat current_module as a package __init__.py (adds depth)
-
-    Returns:
-        Tuple of (from_path, import_name) for constructing import statements
-    """
-    if current_is_init:
-        current_module_path = [*current_module.split("."), "__init__"] if current_module else ["__init__"]
-    else:
-        current_module_path = current_module.split(".") if current_module else []
-
-    if reference_is_module:
-        reference_path = reference.split(".") if reference else []
-        name = reference_path[-1] if reference_path else ""
-    else:
-        *reference_path, name = reference.split(".")
-
-    if current_module_path == reference_path:
-        return "", ""
-
-    i = 0
-    for x, y in zip(current_module_path, reference_path, strict=False):
-        if x != y:
-            break
-        i += 1
-
-    left = "." * (len(current_module_path) - i)
-    right = ".".join(reference_path[i:])
-
-    if not left:
-        left = "."
-    if not right:
-        right = name
-    elif "." in right:
-        extra, right = right.rsplit(".", 1)
-        left += extra
-
-    return left, right
-
-
-def is_ancestor_package_reference(current_module: str, reference: str) -> bool:
-    """Check if reference is in an ancestor package (__init__.py).
-
-    When the reference's module path is an ancestor (prefix) of the current module,
-    the reference is in an ancestor package's __init__.py file.
-
-    Args:
-        current_module: The current module path (e.g., "v0.mammal.canine")
-        reference: The full reference path (e.g., "v0.Animal")
-
-    Returns:
-        True if the reference is in an ancestor package, False otherwise.
-
-    Examples:
-        - current="v0.animal", ref="v0.Animal" -> True (immediate parent)
-        - current="v0.mammal.canine", ref="v0.Animal" -> True (grandparent)
-        - current="v0.animal", ref="v0.animal.Dog" -> False (same or child)
-        - current="pets", ref="Animal" -> True (root package is immediate parent)
-        - current="v0.mammal.canine", ref="Animal" -> True (root package is an ancestor)
-    """
-    current_path = current_module.split(".") if current_module else []
-    *reference_path, _ = reference.split(".")
-
-    if not current_path:
-        return False
-
-    # Case 1: Direct parent package (includes root package when reference_path is empty)
-    # e.g., current="pets", ref="Animal" -> current_path[:-1]=[] == reference_path=[]
-    if current_path[:-1] == reference_path:
-        return True
-
-    # Case 2: Deeper ancestor package (reference_path must be a proper prefix)
-    # e.g., current="v0.mammal.canine", ref="v0.Animal" -> ["v0"] is prefix of ["v0","mammal","canine"]
-    # An empty reference_path is the root package, which is an ancestor of every nested module.
-    return len(reference_path) < len(current_path) and current_path[: len(reference_path)] == reference_path
-
-
-def exact_import(from_: str, import_: str, short_name: str) -> tuple[str, str]:
-    """Create exact import path to avoid relative import issues."""
-    if from_ == len(from_) * ".":
-        # Prevents "from . import foo" becoming "from ..foo import Foo"
-        # or "from .. import foo" becoming "from ...foo import Foo"
-        # when our imported module has the same parent
-        return f"{from_}{import_}", short_name
-    return f"{from_}.{import_}", short_name
-
-
-def _resolve_exact_import(
-    current_module: str,
-    target_full_name: str,
-    from_: str,
-    import_: str,
-    short_name: str,
-) -> tuple[str, str]:
-    """Keep package imports intact while resolving exact module imports."""
-    if is_ancestor_package_reference(current_module, target_full_name):
-        return from_, import_
-    return exact_import(from_, import_, short_name)
-
-
-def get_module_directory(module: tuple[str, ...]) -> tuple[str, ...]:
-    """Get the directory portion of a module tuple.
-
-    Note: Module tuples in module_models do NOT include .py extension.
-    The last element is either the module name (e.g., "issuing") or empty for root.
-
-    Examples:
-        ("pkg",) -> ("pkg",) - root module
-        ("pkg", "issuing") -> ("pkg",) - submodule
-        ("foo", "bar", "baz") -> ("foo", "bar") - deeply nested module
-    """
-    if not module:
-        return ()
-    if len(module) == 1:
-        return module
-    return module[:-1]
+_NO_RECURSION: Final = RecursionFacts(require_update=frozenset(), circular_roots=frozenset())
 
 
 def title_to_class_name(title: str) -> str:
     """Convert a schema title to a valid Python class name."""
-    classname = _CLASS_NAME_SEPARATOR_PATTERN.sub(" ", title)
-    return "".join(x for x in classname.title() if not x.isspace())
-
-
-def _find_field(field_name: str, models: list[DataModel]) -> DataModelFieldBase | None:
-    """Find a field using generated models' C3 inheritance order."""
-    return get_inherited_fields(models).get(field_name)
-
-
-def _copy_data_type(data_type: DataType, *, register_references: bool = True) -> DataType:
-    """Copy a DataType tree without detaching its model references."""
-    copied_data_type = data_type.model_copy()
-    copied_data_type.parent = None
-    copied_data_type.children = []
-    copied_data_type.literals = list(data_type.literals)
-    copied_data_type.enum_member_literals = list(data_type.enum_member_literals)
-    if (kwargs := data_type.kwargs) is not None:
-        copied_data_type.kwargs = deepcopy(kwargs)
-
-    data_types = data_type.data_types
-    dict_key = data_type.dict_key
-    match data_types, dict_key:
-        case [], None:
-            copied_data_type.data_types = []
-        case _:
-            copied_data_type.data_types = _copy_data_types(data_types, register_references=register_references)
-            for nested_data_type in copied_data_type.data_types:
-                nested_data_type.parent = copied_data_type
-            if dict_key is not None:
-                copied_data_type.dict_key = _copy_data_type(dict_key, register_references=register_references)
-                copied_data_type.dict_key.parent = copied_data_type
-
-    if register_references:
-        copied_data_type.register_reference()
-    return copied_data_type
-
-
-def _copy_data_types(data_types: list[DataType], *, register_references: bool = True) -> list[DataType]:
-    """Copy DataType trees while preserving shared model references."""
-    return [_copy_data_type(data_type, register_references=register_references) for data_type in data_types]
-
-
-def _has_preservable_root_constraints(model: DataModel, *, seen_models: set[int] | None = None) -> bool:
-    """Return whether flattening a root wrapper would discard field-owned constraints."""
-    if not model.fields:
-        return False
-    if seen_models is None:
-        seen_models = set()
-    if id(model) in seen_models:
-        return False
-    seen_models.add(id(model))
-
-    root_field = model.fields[0]
-    constraints = root_field.constraints
-    if isinstance(constraints, ConstraintsBase) and any(
-        value is not None for name, value in constraints.model_dump().items() if name != "unique_items"
-    ):
-        return True
-
-    for data_type in root_field.data_type.all_data_types:
-        if (
-            data_type.reference
-            and isinstance(source_model := data_type.reference.source, DataModel)
-            and _has_preservable_root_constraints(source_model, seen_models=seen_models)
-        ):
-            return True
-    return False
-
-
-def _copy_data_model_field(
-    field: DataModelFieldBase,
-    *,
-    data_type: DataType | None = None,
-    register_references: bool = True,
-) -> DataModelFieldBase:
-    """Copy a field and its mutable state without copying model references."""
-    copied_data_type = data_type or _copy_data_type(
-        field.data_type,
-        register_references=register_references,
-    )
-    copied_field = field.model_copy(
-        update={
-            "data_type": copied_data_type,
-            "parent": None,
-        }
-    )
-    copied_field.extras = deepcopy(field.extras)
-    if field.validation_aliases is not None:
-        copied_field.validation_aliases = list(field.validation_aliases)
-    match field.default:
-        case dict() | list() | set():
-            copied_field.default = deepcopy(field.default)
-    copied_data_type.parent = copied_field
-    return copied_field
-
-
-def _get_inherited_type_modifiers(
-    data_type: DataType,
-    *,
-    excludes_null: bool = False,
-) -> _InheritedTypeModifiers:
-    """Compress a partial type before replacing its forward placeholder."""
-    list_wrapper = (
-        _copy_data_type(data_type, register_references=False)
-        if not data_type.is_list and len(data_type.data_types) == 1 and data_type.data_types[0].is_list
-        else None
-    )
-    return _InheritedTypeModifiers(
-        excludes_null=excludes_null,
-        is_optional=data_type.is_optional,
-        is_dict=data_type.is_dict,
-        is_list=data_type.is_list,
-        is_set=data_type.is_set,
-        is_frozen_set=data_type.is_frozen_set,
-        is_mapping=data_type.is_mapping,
-        is_sequence=data_type.is_sequence,
-        is_tuple=data_type.is_tuple,
-        tuple_item_count=data_type.tuple_item_count,
-        kwargs=deepcopy(data_type.kwargs),
-        list_wrapper=list_wrapper,
-    )
-
-
-def _detach_deferred_inherited_field_parents(field: DataModelFieldBase) -> None:
-    """Break parent cycles on a deferred field that is about to be discarded."""
-    field.parent = None
-    for data_type in field.data_type.all_data_types:
-        data_type.parent = None
-    match field.__dict__.get(_DEFERRED_INHERITED_TYPE_KEY):
-        case DataType() as deferred_type:
-            for data_type in deferred_type.all_data_types:
-                data_type.parent = None
-        case _InheritedTypeModifiers(list_wrapper=DataType() as list_wrapper):
-            for data_type in list_wrapper.all_data_types:
-                data_type.parent = None
-
-
-def _merge_data_type_modifiers(
-    new_type: DataType,
-    current_type: DataType | _InheritedTypeModifiers,
-    *,
-    preserve_container_shape: bool = False,
-    preserve_optional: bool = False,
-    preserve_inherited_kwargs: bool = False,
-) -> None:
-    """Merge an overriding type's container modifiers into an inherited type."""
-    if preserve_optional:
-        new_type.is_optional = new_type.is_optional or current_type.is_optional
-    if isinstance(current_type, _InheritedTypeModifiers) and current_type.excludes_null:
-        new_type.is_optional = False
-    inherited_is_container = any((
-        new_type.is_dict,
-        new_type.is_list,
-        new_type.is_set,
-        new_type.is_frozen_set,
-        new_type.is_mapping,
-        new_type.is_sequence,
-        new_type.is_tuple,
-    ))
-    if preserve_container_shape or inherited_is_container or not (new_type.reference or new_type.type):
-        new_type.is_dict = new_type.is_dict or current_type.is_dict
-        new_type.is_list = new_type.is_list or current_type.is_list
-        new_type.is_set = new_type.is_set or current_type.is_set
-        new_type.is_frozen_set = new_type.is_frozen_set or current_type.is_frozen_set
-        new_type.is_mapping = new_type.is_mapping or current_type.is_mapping
-        new_type.is_sequence = new_type.is_sequence or current_type.is_sequence
-        new_type.is_tuple = new_type.is_tuple or current_type.is_tuple
-        if new_type.tuple_item_count is None:
-            new_type.tuple_item_count = current_type.tuple_item_count
-    if preserve_inherited_kwargs or current_type.kwargs is None:
-        return
-    if new_type.kwargs is None:
-        new_type.kwargs = deepcopy(current_type.kwargs)
-        return
-    for name, value in current_type.kwargs.items():
-        new_type.kwargs[name] = deepcopy(value)
-
-
-def _intersect_constraints(
-    inherited: ConstraintsBase | None,
-    overriding: ConstraintsBase | None,
-) -> ConstraintsBase | None:
-    """Overlay a partial field's constraints on its inherited field constraints."""
-    constraints_class = type(inherited or overriding)
-    if not issubclass(constraints_class, ConstraintsBase):
-        return None  # pragma: no cover
-    inherited_values = inherited.model_dump(by_alias=True, exclude_none=True) if inherited else {}
-    overriding_values = overriding.model_dump(by_alias=True, exclude_none=True) if overriding else {}
-    merged_values = inherited_values.copy()
-    merged_values.update(overriding_values)
-    return constraints_class.model_validate(merged_values)
-
-
-def _apply_inherited_field_nullability(
-    field: DataModelFieldBase,
-    inherited_field: DataModelFieldBase,
-    copied_field: DataModelFieldBase,
-    current_type: DataType | _InheritedTypeModifiers,
-) -> None:
-    """Keep omission optionality separate from the schema's null intersection."""
-    if not copied_field.required and current_type.is_optional:
-        copied_field.data_type.is_optional = True
-
-    match current_type:
-        case _InheritedTypeModifiers(excludes_null=True):
-            copied_field.nullable = False if copied_field.required or field.nullable is False else None
-            copied_field.type_has_null = False
-        case _:
-            copied_field.nullable = inherited_field.nullable
-            copied_field.type_has_null = inherited_field.type_has_null
-
-
-def _copy_resolved_inherited_field(  # noqa: PLR0913, PLR0915
-    field: DataModelFieldBase,
-    inherited_field: DataModelFieldBase,
-    *,
-    force_optional: bool = False,
-    partial_merge_mode: AllOfMergeMode = AllOfMergeMode.All,
-    register_references: bool = True,
-    reserved_names: set[str] | None = None,
-) -> DataModelFieldBase | None:
-    """Resolve a deferred inherited field without copying its reference graph."""
-    deferred_type = field.__dict__.get(_DEFERRED_INHERITED_TYPE_KEY)
-    deferred_field = field.__dict__.get(_DEFERRED_INHERITED_FIELD_KEY)
-    match deferred_type, deferred_field:
-        case (DataType() | _InheritedTypeModifiers()) as current_type, _:
-            metadata_source = field if partial_merge_mode == AllOfMergeMode.NoMerge else inherited_field
-            copied_data_type = _copy_data_type(
-                inherited_field.data_type,
-                register_references=register_references,
-            )
-            wrapper_template = (
-                current_type.list_wrapper
-                if isinstance(current_type, _InheritedTypeModifiers)
-                else (
-                    current_type
-                    if not current_type.is_list
-                    and len(current_type.data_types) == 1
-                    and current_type.data_types[0].is_list
-                    else None
-                )
-            )
-            if wrapper_template is not None and copied_data_type.is_list:
-                wrapper = _copy_data_type(wrapper_template, register_references=register_references)
-                wrapper.data_types[0] = copied_data_type
-                copied_data_type.parent = wrapper
-                copied_data_type = wrapper
-            else:
-                _merge_data_type_modifiers(
-                    copied_data_type,
-                    current_type,
-                    preserve_inherited_kwargs=partial_merge_mode == AllOfMergeMode.NoMerge,
-                )
-            copied_field = _copy_data_model_field(
-                metadata_source,
-                data_type=copied_data_type,
-                register_references=False,
-            )
-            copied_field.name = field.name
-            copied_field.required = False if force_optional else inherited_field.required or field.required
-            _apply_inherited_field_nullability(field, inherited_field, copied_field, current_type)
-            copied_field.original_name = field.original_name
-            copied_field.alias = field.alias
-            copied_field.validation_aliases = (
-                list(field.validation_aliases) if field.validation_aliases is not None else None
-            )
-            copied_field.serialization_alias = field.serialization_alias
-            copied_field.use_serialization_alias = field.use_serialization_alias
-            if partial_merge_mode != AllOfMergeMode.NoMerge:
-                copied_field.constraints = _intersect_constraints(
-                    inherited_field.constraints,
-                    field.constraints,
-                )
-                copied_field.extras.update(deepcopy(field.extras))
-                copied_field.read_only = inherited_field.read_only or field.read_only
-                copied_field.write_only = inherited_field.write_only or field.write_only
-            if field.has_default:
-                copied_field.default = deepcopy(field.default)
-                copied_field.has_default = True
-                copied_field.use_default_with_required = field.use_default_with_required
-                if _RAW_SCHEMA_DEFAULT_KEY in field.__dict__:
-                    copied_field.__dict__[_RAW_SCHEMA_DEFAULT_KEY] = field.__dict__[_RAW_SCHEMA_DEFAULT_KEY]
-            elif partial_merge_mode != AllOfMergeMode.All:
-                copied_field.default = field.default
-                copied_field.has_default = False
-                copied_field.use_default_with_required = False
-                if _RAW_SCHEMA_DEFAULT_KEY in field.__dict__:
-                    copied_field.__dict__[_RAW_SCHEMA_DEFAULT_KEY] = field.__dict__[_RAW_SCHEMA_DEFAULT_KEY]
-        case _, str():
-            copied_field = _copy_data_model_field(inherited_field, register_references=register_references)
-            copied_field.required = field.required
-            copied_field.original_name = field.original_name
-            copied_field.alias = field.alias
-            copied_field.validation_aliases = (
-                list(field.validation_aliases) if field.validation_aliases is not None else None
-            )
-            copied_field.serialization_alias = field.serialization_alias
-            copied_field.use_serialization_alias = field.use_serialization_alias
-            if inherited_field.name and (
-                inherited_field.name == field.name
-                or reserved_names is None
-                or inherited_field.name not in reserved_names
-            ):
-                copied_field.name = inherited_field.name
-            else:
-                copied_field.name = field.name
-        case _:
-            return None
-
-    copied_field.__dict__.pop(_DEFERRED_INHERITED_FIELD_KEY, None)
-    copied_field.__dict__.pop(_DEFERRED_INHERITED_CLASS_KEY, None)
-    copied_field.__dict__.pop(_DEFERRED_INHERITED_TYPE_KEY, None)
-    return copied_field
-
-
-def _restore_inherited_field_names_for_unique_aliases(
-    fields: list[DataModelFieldBase],
-    inherited_fields: Mapping[str, DataModelFieldBase],
-) -> bool:
-    """Keep a required inherited field's Python name when wire aliases must be unique."""
-    for field in fields:
-        if not (original_name := field.original_name):  # pragma: no cover - msgspec fields come from named properties
-            continue
-        inherited_field = inherited_fields.get(original_name)
-        if (
-            inherited_field is None
-            or inherited_field.original_name != original_name
-            or not (inherited_name := inherited_field.name)
-            or field.name == inherited_name
-        ):
-            continue
-        for colliding_field in fields:
-            if colliding_field is field or colliding_field.name != inherited_name:
-                continue
-            if (  # pragma: no cover - each schema object owns one field per wire name
-                colliding_field.original_name == original_name or field.name is None
-            ):
-                continue
-            colliding_field.name = field.name
-            if colliding_field.alias is None:
-                colliding_field.alias = colliding_field.original_name
-            field.name = inherited_name
-            return True
-    return False
-
-
-def _rename_field_preserving_alias(field: DataModelFieldBase, new_name: str) -> None:
-    """Rename a Python field without losing an existing source-name alias."""
-    if field.alias is None:
-        field.alias = field.name
-    field.name = new_name
+    return pascal_words(title, title=str.title)
 
 
 class Result(BaseModel):
@@ -1800,7 +551,7 @@ class Result(BaseModel):
 
     body: str
     future_imports: str = ""
-    source: Optional[Path] = None  # noqa: UP045
+    source: Optional[Path] = None
 
 
 class Source(BaseModel):
@@ -1825,11 +576,7 @@ class Source(BaseModel):
         record_watch_dependency(path)
         return cls(
             path=path.relative_to(base_path),
-            text=(
-                path.read_text(encoding=encoding)
-                if data is None
-                else data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-            ),
+            text=_input_text(path, encoding, data),
         )
 
     @classmethod
@@ -1850,417 +597,96 @@ class Source(BaseModel):
         return cls(path=Path(), raw_data=data)
 
 
-def _is_any_variant(data_type: DataType) -> bool:
-    return data_type.type == ANY or (
-        not data_type.reference and not data_type.data_types and not data_type.literals and not data_type.type
-    )
+@final
+@record
+class _ModelShapeSource:
+    """What the dedup and reuse keys of ``parser/_model_shapes.py`` read off the live models.
 
-
-_ModelShape: TypeAlias = tuple[tuple[Any, ...], list[Reference]]
-
-
-def _model_references(model: DataModel) -> list[Reference]:
-    """Return the references of a model's data types in render order."""
-    return [reference for data_type in model.all_data_types if (reference := data_type.reference)]
-
-
-def _model_shape(model: DataModel, shapes: dict[DataModel, _ModelShape]) -> _ModelShape:
-    """Return a model's dedup key with referenced model names masked, and its references in order.
-
-    The key is rendered afresh, since cached keys keep the names that references had when they were
-    cached, and memoized in shapes for one comparison pass. Names are masked outside string literals and
-    field declarations only, so defaults, descriptions and field names that spell a referenced model name
-    still tell models apart.
+    A model writes what its rendering decides before it renders for a key (``DataModel._prepare_dedup_key``), so the
+    rendering writes nothing.
     """
-    if (shape := shapes.get(model)) is not None:
-        return shape
-    references = _model_references(model)
-    masks: dict[str, str] = {}
-    for reference in references:
-        masks.setdefault(reference.short_name, f"<{len(masks)}>")
-    rendered, imports = model._render_dedup_key("M")  # noqa: SLF001
-    masked = _STRING_OR_IDENTIFIER_PATTERN.sub(
-        lambda match: masks.get(name, name) if (name := match[1]) else match[0], rendered
-    )
-    shapes[model] = shape = (type(model), masked, imports, len(references)), references
-    return shape
 
+    target_python_version: PythonVersion
+    naming_plan: NamingPlan
+    unique_items: bool = False
+    """Under --use-unique-items-as-set-by-value, the keys hold the positions of the arrays whose schemas declare
+    ``uniqueItems`` (``unique_items_positions``), as the decision on the final types writes sets there; without it
+    (row ``legacy-dedup-keys-without-unique-items``) they hold the rendering alone, in which such an array is the list
+    it still is, as 0.89.0 compared them."""
+    numbered_variant_name: Callable[[Reference], str] | None = None
+    """Under --dedupe-numbered-request-response-variants, the name a read or write variant of a numbered model was
+    numbered from (``Parser._numbered_rw_variant_name``)."""
 
-def _referenced_models_match(left: DataModel, right: DataModel, shapes: dict[DataModel, _ModelShape]) -> bool:
-    """Return whether equally rendered models also reference models of the same shape.
+    def own_class_name(self, model: DataModel) -> str | None:
+        """Return the class name the model shares with its duplicates, or None for the name it renders under.
 
-    Type hints carry only reference names, and references from different sources can share a
-    name until module-level renaming, so equal render output does not prove equal field types.
-    Referenced models are compared pairwise with the names of their own references masked, so
-    models that differ only in how deeper references are named still match. Reference pairs
-    already under comparison are assumed to match, which keeps recursive models finite, and models
-    that reference the very same models match without rendering them again.
-    """
-    left_references, right_references = _model_references(left), _model_references(right)
-    if len(left_references) == len(right_references) and all(map(operator.is_, left_references, right_references)):
-        return True
-    pending: list[tuple[object, object]] = [(left, right)]
-    assumed_pairs: set[tuple[str, str]] = set()
-    while pending:
-        left_model, right_model = pending.pop()
-        if not (
-            isinstance(left_model, DataModel)
-            and isinstance(right_model, DataModel)
-            and (left_shape := _model_shape(left_model, shapes))[0]
-            == (right_shape := _model_shape(right_model, shapes))[0]
-        ):
-            return False
-        for left_reference, right_reference in zip(left_shape[1], right_shape[1], strict=True):
-            pair = (left_reference.path, right_reference.path)
-            if left_reference is right_reference or pair in assumed_pairs:
-                continue
-            assumed_pairs.add(pair)
-            pending.append((left_reference.source, right_reference.source))
-    return True
+        It is the name the model was numbered from (``NamingPlan.base_of``), for a read or write variant of a numbered
+        model under ``numbered_variant_name`` the one it gives (``Page1Request`` shares ``PageRequest``).
+        """
+        if self.numbered_variant_name is not None and (name := self.numbered_variant_name(model.reference)):
+            return name
+        return self.naming_plan.base_of(model)
 
+    def render(self, model: DataModel, class_name: str | None) -> tuple[str, Hashable, tuple[Hashable, ...]]:
+        """Return the model rendered under a class name, its imports and its values as written, uncached."""
+        rendered, imports, *written = model._fresh_dedup_key(class_name)  # noqa: SLF001
+        return rendered, imports, (*written, *self._key_facts(model))
 
-def _referenced_shapes(model: DataModel, shapes: dict[DataModel, _ModelShape]) -> tuple[object, ...]:
-    """Return the shapes of the models a model references in order, which models that match share.
+    def dedup_key(self, model: DataModel, slot: KeySlot) -> tuple[Any, ...]:
+        """Return the dedup key the memo keeps for the model in a slot, rendering and keeping it for an empty slot."""
+        class_name, use_default = slot
+        return (*model.get_dedup_key(class_name, use_default=use_default), *self._key_facts(model))
 
-    A reference to anything other than a model matches only itself, so it stands for itself.
-    """
-    return tuple(
-        _model_shape(source, shapes)[0] if isinstance(source := reference.source, DataModel) else id(reference)
-        for reference in _model_references(model)
-    )
+    def _key_facts(self, model: DataModel) -> tuple[Hashable, ...]:
+        """Return what the keys add to the rendering: the mark of an item-count alias and the uniqueItems positions.
 
+        The type alias of an item-count site (``ITEM_COUNTS_SITE_KEY``), an array that was inline up to 0.89.0, is
+        compared only with other such aliases, so deduplication and reuse group the models those releases wrote as
+        they did: none of them becomes a duplicate of such an alias, which a root model naming it would then reach.
+        The uniqueItems positions of the fields are added where they hold any (``unique_items``); without it, none are
+        (row ``legacy-dedup-keys-without-unique-items``).
+        """
+        site = (("item-counts-site",),) if is_item_counts_site(model.reference) else ()
+        return (*site, ("unique-items", unique_items_positions(model))) if self.unique_items else site
 
-def _iter_matching_duplicates(
-    models: Iterable[DataModel],
-    shapes: dict[DataModel, _ModelShape],
-    key_fn: Callable[[DataModel], tuple[HashableComparable, ...]] | None = None,
-) -> Iterator[tuple[DataModel, DataModel]]:
-    """Pair each model with the earlier model of the same key whose content and references both match.
+    def forget_dedup_keys(self, model: DataModel) -> None:  # noqa: PLR6301
+        """Drop the dedup keys the parse's memo keeps for the model."""
+        forget_model_memos(model, MemoTable.DEDUP_KEYS)
 
-    Earlier unmatched models of a key never match each other, so at most one matches. A model that
-    references the very same models as one of them is paired at once. Otherwise it is compared in full
-    only with those whose referenced models render alike, so many equally rendered models with different
-    references are not compared pairwise. Referenced models are rendered only for keys with a model that
-    is not paired at once.
-    """
-    by_references: dict[tuple[object, ...], DataModel] = {}
-    by_shapes: defaultdict[tuple[object, ...], list[DataModel]] = defaultdict(list)
-    unshaped: dict[tuple[HashableComparable, ...] | None, list[DataModel]] = {}
-    for model in models:
-        key = key_fn(model) if key_fn else None
-        references = (key, *map(id, _model_references(model)))
-        if (canonical := by_references.get(references)) is None and (pending := unshaped.get(key)) is not None:
-            for candidate in pending:
-                by_shapes[key, _referenced_shapes(candidate, shapes)].append(candidate)
-            pending.clear()
-            candidates = by_shapes[key, _referenced_shapes(model, shapes)]
-            canonical = next((c for c in candidates if _referenced_models_match(c, model, shapes)), None)
-        if canonical is None:
-            unshaped.setdefault(key, []).append(model)
-            by_references[references] = model
-            continue
-        yield canonical, model
+    def mask_pattern(self, text: str) -> re.Pattern[str]:
+        """Return the pattern that finds string literals, field declarations and names as the target names them."""
+        return _string_or_identifier_pattern(text, self.target_python_version)
 
+    def references(self, model: DataModel) -> list[Reference]:  # noqa: PLR6301
+        """Return the references of the model's data types in render order."""
+        return [reference for data_type in model.all_data_types if (reference := data_type.reference)]
 
-def _check_discriminator_mapping_paths(
-    model: DataModel | Reference,
-    mapping: dict[str, str],
-    discriminator_values: list[DiscriminatorValue],
-) -> None:
-    for name, path in mapping.items():
-        if "/" not in path and "#" not in path:
-            if model.path.rsplit("/", 1)[-1] == path:
-                discriminator_values.append(name)
-            continue
-        if (model.path.split("#/")[-1] != path.split("#/")[-1]) and (
-            path.startswith("#/") or model.path[:-1] != path.split("/")[-1]
-        ):
-            t_path = path[str(path).find("/") + 1 :]
-            t_disc = model.path[: str(model.path).find("#")].lstrip("../")  # noqa: B005
-            t_disc_2 = "/".join(t_disc.split("/")[1:])
-            if t_path not in {t_disc, t_disc_2}:  # pragma: no branch
-                continue
-        discriminator_values.append(name)
+    def rule_references(self, model: DataModel) -> list[Reference]:  # noqa: PLR6301
+        """Return the references of the types that the model's schema validator rules name, in order."""
+        return [reference for data_type in _parsed_rule_data_types(model) if (reference := data_type.reference)]
 
+    def model_of(self, reference: Reference) -> DataModel | None:  # noqa: PLR6301
+        """Return the model a reference names, or None when it names no model."""
+        return _model_of_reference(reference)
 
-def _get_discriminator_field_value(discriminator_field: DataModelFieldBase) -> DiscriminatorValue | None:
-    const_value = discriminator_field.extras.get("const")
-    if const_value is not None:
-        return const_value
-
-    literals = discriminator_field.data_type.literals
-    if len(literals) == 1:
-        return literals[0]
-
-    enum_source = discriminator_field.data_type.find_source(Enum)
-    if enum_source and len(enum_source.fields) == 1:
-        return get_raw_enum_member_value(enum_source.fields[0].default)
-    return None
-
-
-def _find_discriminator_value(
-    fields: Iterable[DataModelFieldBase],
-    field_name: str,
-    *,
-    field_name_mode: Literal["original", "resolved", "either"] = "either",
-) -> DiscriminatorValue | None:
-    for field in fields:
-        if field_name_mode == "original":
-            source_name = field.original_name if field.original_name is not None else field.alias or field.name
-            matches = source_name == field_name
-        else:
-            matches = field.name == field_name or (field_name_mode == "either" and field.original_name == field_name)
-        if matches and (value := _get_discriminator_field_value(field)) is not None:
-            return value
-    return None
-
-
-def _get_discriminator_values(
-    discriminator_model: DataModel,
-    field_name: str,
-    mapping: dict[str, str],
-    *,
-    require_literal: bool = False,
-    field_name_mode: Literal["original", "resolved", "either"] = "either",
-) -> list[DiscriminatorValue]:
-    if (
-        value := _find_discriminator_value(discriminator_model.fields, field_name, field_name_mode=field_name_mode)
-    ) is not None:
-        return [value]
-
-    # Reuse models are created as empty subclasses with a "/reuse" path suffix.
-    # Nested choices cannot be updated later, so also accept inherited literals.
-    if (require_literal or discriminator_model.path.endswith("/reuse")) and (
-        value := _find_discriminator_value(
-            discriminator_model.iter_all_fields(),
-            field_name,
-            field_name_mode=field_name_mode,
-        )
-    ) is not None:
-        return [value]
-    if require_literal:
-        return []
-
-    discriminator_values: list[DiscriminatorValue] = []
-    if mapping:
-        _check_discriminator_mapping_paths(discriminator_model, mapping, discriminator_values)
-        if not discriminator_values:
-            for base_reference in filter(
-                None, (base_class.reference for base_class in discriminator_model.base_classes)
-            ):
-                _check_discriminator_mapping_paths(base_reference, mapping, discriminator_values)
-
-    return discriminator_values or [discriminator_model.path.split("/")[-1]]
-
-
-def _remove_discriminator(field: DataModelFieldBase) -> None:
-    field.extras.pop("discriminator", None)
-    field.data_type.discriminator = None
-
-
-def _is_discriminator_container(data_type: DataType) -> bool:
-    return (
-        data_type.is_dict
-        or data_type.is_list
-        or data_type.is_set
-        or data_type.is_frozen_set
-        or data_type.is_mapping
-        or data_type.is_sequence
-        or data_type.is_tuple
-    )
-
-
-def _is_discriminator_wrapper(model: DataModel) -> bool:
-    return model.IS_ALIAS or model.IS_ROOT_MODEL
-
-
-def _iter_discriminator_data_types(
-    data_types: Iterable[DataType],
-    active_union_models: set[int] | None = None,
-    *,
-    can_update_discriminator: bool = True,
-    discriminator_owner: int | None = None,
-) -> Iterator[tuple[DataType, bool, int]]:
-    for data_type in data_types:
-        if data_type.is_union and not _is_discriminator_container(data_type):
-            yield from _iter_discriminator_data_types(
-                data_type.data_types,
-                active_union_models,
-                can_update_discriminator=False,
-                discriminator_owner=discriminator_owner,
-            )
-        else:
-            source = data_type.reference.source if data_type.reference else None
-            owner = discriminator_owner or (id(source) if source is not None else id(data_type))
-            if not isinstance(source, DataModel) or not _is_discriminator_wrapper(source):
-                yield data_type, can_update_discriminator, owner
-            else:
-                source_id = id(source)
-                if active_union_models is None:
-                    active_union_models = set()
-                if source_id in active_union_models or not source.fields:
-                    yield data_type, can_update_discriminator, owner
-                else:
-                    active_union_models.add(source_id)
-                    try:
-                        yield from _iter_discriminator_data_types(
-                            (source.fields[0].data_type,),
-                            active_union_models,
-                            can_update_discriminator=False,
-                            discriminator_owner=owner,
-                        )
-                    finally:
-                        active_union_models.remove(source_id)
-
-
-def _discriminator_variants_are_valid(
-    data_types: Iterable[DataType],
-    field_name: str,
-    mapping: dict[str, str],
-    *,
-    original_name: str | None = None,
-) -> bool:
-    discriminator_value_owners: dict[DiscriminatorValue, int] = {}
-    for data_type, can_update_discriminator, owner in _iter_discriminator_data_types(data_types):
-        if not data_type.reference and data_type.type == NONE:
-            continue
-        if _is_discriminator_container(data_type) or not data_type.reference:
-            return False
-        discriminator_model = data_type.reference.source
-        if (
-            not isinstance(discriminator_model, DataModel)
-            or not discriminator_model.SUPPORTS_DISCRIMINATOR
-            or _is_discriminator_wrapper(discriminator_model)
-        ):
-            return False
-
-        discriminator_values = _get_discriminator_values(
-            discriminator_model,
-            original_name if original_name is not None else field_name,
-            mapping,
-            require_literal=not can_update_discriminator,
-            field_name_mode="original" if original_name is not None else "either",
-        )
-        if not discriminator_values:
-            return False
-        for value in discriminator_values:
-            if (previous_owner := discriminator_value_owners.get(value)) is not None and previous_owner != owner:
-                return False
-            discriminator_value_owners[value] = owner
-    return True
-
-
-def _get_enum_from_base(
-    discriminator_model: DataModel, field_name: str, *, use_field_name: bool = False
-) -> Enum | None:
-    for base_class in discriminator_model.base_classes:
-        if not base_class.reference or not base_class.reference.source:  # pragma: no cover
-            continue
-        base_model = base_class.reference.source
-        if not isinstance(base_model, DataModel) or not base_model.SUPPORTS_INHERITED_DISCRIMINATOR_ENUM:
-            continue
-        for base_field in base_model.fields:  # pragma: no branch
-            if base_field.name != field_name and (use_field_name or base_field.original_name != field_name):
-                continue
-            if enum_from_base := base_field.data_type.find_source(Enum):  # pragma: no branch
-                return enum_from_base
-    return None
-
-
-def _get_single_discriminator_default(
-    data_type: DataType,
-    enum_source: Enum | None,
-    expected_value: DiscriminatorValue | None,
-) -> DiscriminatorValue | Member | None:
-    """Return the only valid discriminator default after resolving its type."""
-    if len(literals := data_type.literals) == 1:
-        return literals[0]
-    if (
-        len(data_type.enum_member_literals) != 1
-        or enum_source is None
-        or (member := enum_source.find_member(expected_value, coerce_strings=True)) is None
-    ):
-        return None
-    return member
-
-
-def _get_model_module_name(model: DataModel, model_path_to_module_name: Mapping[str, str] | None) -> str:
-    """Return a generated module name when scope planning supplied one."""
-    if model_path_to_module_name is None:
-        return model.module_name
-    return model_path_to_module_name.get(model.path, model.module_name)
-
-
-def _get_data_type_target_full_name(
-    data_type: DataType,
-    reference: Reference,
-    model_path_to_module_name: Mapping[str, str],
-) -> str:
-    if (ref_module_name := model_path_to_module_name.get(reference.path)) is None:
-        ref_module_name = data_type.full_name.rsplit(".", 1)[0] if "." in data_type.full_name else ""
-    return f"{ref_module_name}.{reference.short_name}" if ref_module_name else reference.short_name
-
-
-def _register_data_type_import(
-    data_type: DataType,
-    model: DataModel,
-    imports: Imports,
-    scoped_model_resolver: ModelResolver,
-    model_path_to_module_name: dict[str, str] | None = None,
-) -> None:
-    match data_type.reference:
-        case None:
-            return
-        case reference:
-            pass
-
-    model_path_to_module_name = model_path_to_module_name or {}
-    current_module_name = _get_model_module_name(model, model_path_to_module_name)
-    from_, import_ = full_path = relative(
-        current_module_name,
-        target_full_name := _get_data_type_target_full_name(data_type, reference, model_path_to_module_name),
-    )
-    if imports.use_exact:
-        from_, import_ = full_path = _resolve_exact_import(
-            current_module_name,
-            target_full_name,
-            from_,
-            import_,
-            reference.short_name,
-        )
-    if not (from_ and import_):
-        return
-
-    alias = scoped_model_resolver.add(full_path, import_)
-    data_type.alias = alias.name if reference.short_name == import_ else f"{alias.name}.{reference.short_name}"
-    imports.append([
-        Import(
-            from_=from_,
-            import_=import_,
-            alias=alias.name,
-            reference_path=reference.path,
-        )
-    ])
+    def identity(self, reference: Reference) -> ModelKey:  # noqa: PLR6301
+        """Return what tells apart the models that references name: the model key."""
+        return model_key_of(reference)
 
 
 def _resolve_module_file(module_: ModulePath, results: dict[ModulePath, Result]) -> tuple[ModulePath, bool]:
-    is_init = False
+    """Return the file of a module and whether it is a package ``__init__.py``, adding its missing parent packages.
 
-    if module_:
-        if len(module_) == 1:
-            parent: ModulePath = ("__init__.py",)
-            if parent not in results:
-                results[parent] = Result(body="")
-        else:
-            for i in range(1, len(module_)):
-                parent = (*module_[:i], "__init__.py")
-                if parent not in results:
-                    results[parent] = Result(body="")
-        if (*module_, "__init__.py") in results:
-            return (*module_, "__init__.py"), True
-        return tuple(part.replace("-", "_") for part in (*module_[:-1], f"{module_[-1]}.py")), is_init
-
-    return ("__init__.py",), is_init
+    A top-level module adds the root ``__init__.py``; a nested one, the ``__init__.py`` of each package above it.
+    """
+    if not module_:
+        return ("__init__.py",), False
+    for i in range(len(module_) > 1, len(module_)):
+        if (parent := (*module_[:i], "__init__.py")) not in results:
+            results[parent] = Result(body="")
+    if (*module_, "__init__.py") in results:
+        return (*module_, "__init__.py"), True
+    return written_names((*module_[:-1], f"{module_[-1]}.py")), False
 
 
 def _format_body_safe(body: str, code_formatter: CodeFormatter, *, generated_code: bool = False) -> str:
@@ -2268,134 +694,10 @@ def _format_body_safe(body: str, code_formatter: CodeFormatter, *, generated_cod
         return code_formatter._format_generated_code(body) if generated_code else code_formatter.format_code(body)  # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         warn(
-            f"Failed to format code: {exc!r}. Emitting unformatted output.",
+            f"Failed to format code: {stable_repr(exc)}. Emitting unformatted output.",
             stacklevel=1,
         )
         return body
-
-
-def _remap_imports(imports: Imports, overrides: Mapping[str, str]) -> None:
-    """Convert import override conflicts to a user-facing generator error."""
-    if not imports.counter:
-        return
-    try:
-        imports.remap_modules(overrides)
-    except ValueError as e:
-        raise Error(str(e)) from e
-
-
-def _is_generic_class_container(data_type: DataType) -> bool:
-    """Return whether the type subscripts a generic class, whose arguments mypy resolves eagerly."""
-    return (
-        data_type.is_list
-        or data_type.is_dict
-        or data_type.is_set
-        or data_type.is_frozen_set
-        or data_type.is_mapping
-        or data_type.is_sequence
-        or (data_type.is_tuple and data_type.use_standard_collections)
-    )
-
-
-def _iter_alias_references(data_type: DataType, *, in_container: bool = False) -> Iterator[tuple[DataModel, bool]]:
-    """Yield each referenced deferrable alias with whether a container encloses the reference."""
-    in_container = in_container or _is_generic_class_container(data_type)
-    if (
-        (reference := data_type.reference)
-        and isinstance(source := reference.source, DataModel)
-        and source.DEFERS_RECURSIVE_TYPE_HINT
-    ):
-        yield source, in_container
-    for child in (*data_type.data_types, *((data_type.dict_key,) if data_type.dict_key else ())):
-        yield from _iter_alias_references(child, in_container=in_container)
-
-
-def _iter_outermost_containers(
-    data_type: DataType, wrappers: tuple[DataType, ...] = ()
-) -> Iterator[tuple[DataType, tuple[DataType, ...]]]:
-    """Yield each container no other container encloses, with the types that wrap it."""
-    if _is_generic_class_container(data_type):
-        yield data_type, wrappers
-        return
-    for child in data_type.data_types:
-        yield from _iter_outermost_containers(child, (*wrappers, data_type))
-
-
-def _only_groups_members(data_type: DataType) -> bool:
-    """Return whether the type only groups its members, so an enclosing union can hold them directly."""
-    return bool(data_type.data_types) and not (
-        data_type.type
-        or data_type.reference
-        or data_type.alias
-        or data_type.is_func
-        or data_type.kwargs
-        or data_type.python_type
-        or data_type.literals
-        or data_type.enum_member_literals
-        or data_type.dict_key
-        or data_type.discriminator
-        or data_type.use_serialize_as_any
-        or data_type.is_custom_type
-        or data_type.is_tuple
-        or data_type._is_forward_reference  # noqa: SLF001
-        or _is_generic_class_container(data_type)
-    )
-
-
-def _flatten_union_members(data_type: DataType) -> None:
-    """Hoist grouped members and their ``None`` into the union, so ruff finds no nested or repeated member to rewrite.
-
-    Ruff rewrites a union with a nested union or a repeated member into a ``|`` chain, which fails at runtime
-    once a member is a string.
-    """
-    members: list[DataType] = []
-    for member in data_type.data_types:
-        if member.is_optional:
-            member.is_optional = False
-            data_type.is_optional = True
-        if _only_groups_members(member):
-            _flatten_union_members(member)
-            data_type.is_optional = data_type.is_optional or member.is_optional
-            members.extend(member.data_types)
-        else:
-            members.append(member)
-    for member in members:
-        member.parent = data_type
-    data_type.data_types = members
-
-
-def _alias_reference_cycles(models: Sequence[DataModel]) -> dict[int, int]:
-    """Map each alias on a cycle whose every reference is a container item to that cycle."""
-    aliases: dict[ModulePath, DataModel] = {}
-    graph: ModuleGraph = {}
-    pending = [model for model in models if model.DEFERS_RECURSIVE_TYPE_HINT]
-    while pending:
-        if (key := ((model := pending.pop()).path,)) in graph:
-            continue
-        aliases[key] = model
-        graph[key] = set()
-        for field in model.fields:
-            for target, in_container in _iter_alias_references(field.data_type):
-                if in_container:
-                    graph[key].add((target.path,))
-                    pending.append(target)
-    return {id(aliases[key]): index for index, scc in enumerate(find_circular_sccs(graph)) for key in scc}
-
-
-def _iter_cycle_containers(
-    data_type: DataType, cycle: int, cycles: Mapping[int, int], forward_references: Collection[int]
-) -> Iterator[tuple[DataType, tuple[DataType, ...], set[bool]]]:
-    """Yield each outermost container with its wrappers and whether its cycle references are forward ones."""
-    for container, wrappers in _iter_outermost_containers(data_type):
-        yield (
-            container,
-            wrappers,
-            {
-                id(nested) in forward_references
-                for nested in container.all_data_types
-                if nested.reference and cycles.get(id(nested.reference.source)) == cycle
-            },
-        )
 
 
 class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
@@ -2417,18 +719,45 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         Returns:
             Schema features instance with version-specific flags.
         """
-        ...
 
     _generation_store_factory = staticmethod(GenerationStore.create_with_results)
     _model_resolver_factory = staticmethod(ModelResolver)
     _copy_model_field = staticmethod(partial(_copy_data_model_field))
     _copy_model_type = staticmethod(partial(_copy_data_type))
-    _copy_inherited_field = staticmethod(partial(_copy_resolved_inherited_field))
 
     _config_class_name: ClassVar[str] = "ParserConfig"
     _cache_local_sources_during_parse: ClassVar[bool] = False
     _cache_parsed_sources_from_path: ClassVar[bool] = False
+    _collapses_list_item_root_models: ClassVar[bool] = True
+    _DECISION_PASSES: ClassVar[tuple[DecisionPass, ...]] = (
+        OMIT_HELD_NULL,
+        SERIALIZE_AS_ANY_FOR_EVERY_SUBCLASS,
+        MERGE_MSGSPEC_STR_LIKE_UNION_MEMBERS,
+        OMIT_UNTAKEN_UNION_CONSTRAINTS,
+        WRITE_UNIQUE_ITEMS_AS_SETS,
+        ORDER_BOOL_BEFORE_FLOAT_UNION_MEMBERS,
+        OMIT_INCOMPLETE_MODEL_DEFAULTS,
+    )
+    """The decisions of the decision phase, in registration order; ``parser/_phases.py`` says how they run."""
     _http_fetch_session: _HTTPFetchSession | None = None
+    _dropped_constraint_fields: DroppedConstraintFields = frozenset()
+    _schema_graph: SchemaGraphBuilder | None = None
+
+    @property
+    def _graph_builder(self) -> GraphBuilder:
+        """The capability through which the passes change the graph of the generation store."""
+        return self.generation_store.builder()
+
+    def _copy_inherited_field(
+        self, field: DataModelFieldBase, inherited_field: DataModelFieldBase, **options: Any
+    ) -> DataModelFieldBase | None:
+        """Resolve a deferred inherited field without copying its reference graph, writing through the builder."""
+        return _copy_resolved_inherited_field(self._graph_builder, field, inherited_field, **options)
+
+    @property
+    def _tag_capabilities(self) -> TagCapabilities:
+        """The rows of the output's model and field classes that the tag passes read."""
+        return tag_capabilities(self.data_model_type, self.data_model_field_type)
 
     @property
     def run_context(self) -> ParserRunContext:
@@ -2443,69 +772,194 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         formatter_cwd: Path | None = None,
         preserve_circular_root_models: bool = False,
         suppress_parse_warnings: bool = False,
+        untyped_nullable_maps: bool = False,
+        yielding_names: tuple[tuple[str, tuple[str, str | None]], ...] = (),
+        document_roles: DocumentRoles = (),
+        read_yaml_numbers_where_strings_required: bool = False,
+        model_name_keys: ModelNameKeys | None = None,
+        records_model_names: bool = False,
+        final_name_keys: tuple[tuple[str, tuple[str, ...]], ...] = (),
+        import_cycle_seeds: ImportCycleSeeds | None = None,
+        planned_names: tuple[tuple[str, tuple[str, str | None]], ...] = (),
     ) -> None:
-        """Configure parser run state without exposing implementation attributes."""
-        if (
-            diagnostic_source_path is None
-            and prefetched_source is None
-            and formatter_cwd is None
-            and not preserve_circular_root_models
-            and not suppress_parse_warnings
-        ):
-            self._run_context = None
-            return
-        self._run_context = ParserRunContext(
+        """Configure parser run state without exposing implementation attributes.
+
+        ``model_name_keys`` is the translated ``--model-name-map`` the run applies; ``records_model_names`` records
+        what the run names (``ModelResolver.model_name_record``) for that translation. ``final_name_keys`` are the
+        output names keys name of the models renamed after L2, by the path of the model (``translate_final_name_keys``):
+        the lookups of the model at a path read them after its own names, and the template data of each name joins
+        that of the path, before the entry of the model's name. ``planned_names`` are the names every reference ended
+        with in a parse whose naming plan renamed a model that such keys name, which the references take when created.
+        """
+        context = ParserRunContext(
             diagnostic_source_path=diagnostic_source_path,
             prefetched_source=prefetched_source,
             formatter_cwd=formatter_cwd,
             preserve_circular_root_models=preserve_circular_root_models,
             suppress_parse_warnings=suppress_parse_warnings,
+            untyped_nullable_maps=untyped_nullable_maps,
+            yielding_names=yielding_names,
+            document_roles=document_roles,
+            read_yaml_numbers_where_strings_required=read_yaml_numbers_where_strings_required,
+            model_name_keys=model_name_keys,
+            records_model_names=records_model_names,
+            final_name_keys=final_name_keys,
+            import_cycle_seeds=import_cycle_seeds or NO_IMPORT_CYCLE_SEEDS,
+            planned_names=planned_names,
+        )
+        self._run_context = None if context == _DEFAULT_PARSER_RUN_CONTEXT else context
+        self.model_resolver.assigned_yielding_names = dict(yielding_names)
+        self.model_resolver._assigned_names = dict(planned_names)  # noqa: SLF001
+        if final_name_keys:
+            self.model_resolver.final_name_keys = dict(final_name_keys)
+            for path, names in final_name_keys:
+                for name in names:
+                    if (entry := self.extra_template_data.get(name)) is not None:
+                        self.extra_template_data[path].update(entry)
+        if model_name_keys is not None:
+            self.model_resolver.apply_model_name_keys(model_name_keys)
+        if records_model_names:
+            self.model_resolver.record_model_names()
+        if document_roles:
+            self._seed_document_roles(document_roles)
+
+    @property
+    def document_roles_to_seed(self) -> DocumentRoles:
+        """Return the roles of documents a new attempt of a failed run starts from: none for a parser without roles."""
+        return ()
+
+    def _seed_document_roles(self, document_roles: DocumentRoles) -> None:
+        """Start the roles of documents from those an earlier attempt recorded, where the parser reads roles."""
+
+    @property
+    def _field_option_kwargs(self) -> dict[str, Any]:
+        """The configured field options; a field ``_build_field`` builds takes each unless its row leaves it out."""
+        return {
+            "strip_default_none": self.strip_default_none,
+            "order_constructor_fields_by_written_defaults": self.order_constructor_fields_by_written_defaults,
+            "use_field_description": self.use_field_description,
+            "use_field_description_example": self.use_field_description_example,
+            "use_inline_field_description": self.use_inline_field_description,
+            "use_annotated": self.use_annotated,
+            "use_serialize_as_any": self.use_serialize_as_any,
+            "use_default_kwarg": self.use_default_kwarg,
+            "use_frozen_field": self.use_frozen_field,
+            "use_serialization_alias": self.use_serialization_alias,
+            "use_default_factory_for_optional_nested_models": self.use_default_factory_for_optional_nested_models,
+        }
+
+    @cached_property
+    def _field_policy(self) -> Mapping[FieldRow, partial[DataModelFieldBase]]:
+        """The constructor of each row with the configured options it takes, read once, at the run's first field."""
+        options = self._field_option_kwargs
+        policy: dict[FieldRow, partial[DataModelFieldBase]] = {}
+        for row in FIELD_OPTIONS_LEFT_OUT:
+            left_out = field_options_left_out(row, every_field=self.apply_field_options_to_every_field)
+            policy[row] = partial(
+                _get_model_field_constructor(self.data_model_field_type)
+                if row in FIELD_ROWS_BUILT_WITHOUT_VALIDATION
+                else self.data_model_field_type,
+                **{key: value for key, value in options.items() if key not in left_out},
+            )
+        return policy
+
+    def _build_field(
+        self,
+        row: FieldRow,
+        /,
+        data_type: DataType,
+        *,
+        source_name: str | None = None,
+        scope: ClassScope | None = None,
+        **facts: Unpack[FieldFacts],
+    ) -> DataModelFieldBase:
+        """Build a field of a model the parser writes, with the configured options its ``row`` takes.
+
+        The field gets exactly the ``facts`` given, which also override the options they name. A given ``alias`` splits
+        into the alias and the validation aliases, beside the ``--serialization-aliases`` entry of the class ``scope``
+        for a field with a ``name`` and the ``source_name`` it is read from. A default that holds runtime expressions,
+        as a converted Avro or XML Schema default does, records the imports they name.
+        """
+        aliases: dict[str, Any] = {}
+        if "alias" in facts:
+            aliases["alias"], validation_aliases, aliases["serialization_alias"] = self._field_aliases(
+                facts.pop("alias"), name=facts.get("name"), source_name=source_name, scope=scope
+            )
+            if row not in FIELD_ROWS_WITHOUT_VALIDATION_ALIASES:
+                aliases["validation_aliases"] = validation_aliases
+        field = self._field_policy[row](
+            data_type=data_type, **{**aliases, **facts}, **self._data_model_field_common_kwargs_cache
+        )
+        if imports := runtime_expression_imports(field.default):
+            self._graph_builder.set_field_runtime_default(field, field.default, imports)
+        return field
+
+    def _field_aliases(
+        self,
+        alias: str | list[str] | None,
+        *,
+        name: str | None,
+        source_name: str | None,
+        scope: ClassScope | None,
+    ) -> tuple[str | None, list[str] | None, str | None]:
+        """Return the alias, validation aliases and serialization alias of a field ``name`` read from ``source_name``.
+
+        ``alias`` (the output alias or the list of validation aliases) splits into the first two; the third is the
+        ``--serialization-aliases`` entry of the class ``scope``, looked up only for a field with both names.
+        """
+        single_alias, validation_aliases = self._split_field_alias(alias)
+        return (
+            single_alias,
+            validation_aliases,
+            self.get_serialization_alias(
+                source_name,
+                name,
+                None if scope is None else scope.name,
+                output_names=() if scope is None else scope.output_names,
+            )
+            if source_name is not None and name is not None
+            else None,
         )
 
-    def _configure_legacy_run_context_attribute(self, attribute: str, value: object) -> None:
-        """Keep historical private state writes as a parser-local compatibility facade."""
-        context = self.run_context
-        diagnostic_source_path = context.diagnostic_source_path
-        formatter_cwd = context.formatter_cwd
-        preserve_circular_root_models = context.preserve_circular_root_models
-        match attribute:
-            case "diagnostic_source_path":
-                diagnostic_source_path = cast("Path | None", value)
-            case "formatter_cwd":
-                formatter_cwd = cast("Path | None", value)
-            case _:
-                preserve_circular_root_models = cast("bool", value)
-        self.configure_run_context(
-            diagnostic_source_path=diagnostic_source_path,
-            formatter_cwd=formatter_cwd,
-            preserve_circular_root_models=preserve_circular_root_models,
-            suppress_parse_warnings=context.suppress_parse_warnings,
-            prefetched_source=context.prefetched_source,
+    def _take_field_aliases(
+        self,
+        field: DataModelFieldBase,
+        name: str,
+        alias: str | list[str] | None,
+        *,
+        source_name: str,
+        scope: ClassScope,
+        row: FieldAliasRow,
+        inherits: bool | None = None,
+    ) -> None:
+        """Give a field built earlier the name ``name`` and the aliases ``_field_aliases`` derives, by ``row``.
+
+        ``inherits`` tells whether its class has a generated base class (the model that holds the field says so when
+        it is not given).
+        """
+        single_alias, validation_aliases, serialization_alias = self._field_aliases(
+            alias, name=name, source_name=source_name, scope=scope
         )
-
-    @property
-    def _diagnostic_source_path(self) -> Path | None:
-        return self.run_context.diagnostic_source_path
-
-    @_diagnostic_source_path.setter
-    def _diagnostic_source_path(self, value: Path | None) -> None:
-        self._configure_legacy_run_context_attribute("diagnostic_source_path", value)
-
-    @property
-    def _formatter_cwd(self) -> Path | None:
-        return self.run_context.formatter_cwd
-
-    @_formatter_cwd.setter
-    def _formatter_cwd(self, value: Path | None) -> None:
-        self._configure_legacy_run_context_attribute("formatter_cwd", value)
-
-    @property
-    def _preserve_circular_root_models(self) -> bool:
-        return self.run_context.preserve_circular_root_models
-
-    @_preserve_circular_root_models.setter
-    def _preserve_circular_root_models(self, value: bool) -> None:
-        self._configure_legacy_run_context_attribute("preserve_circular_root_models", value)
+        identity: FieldIdentity = {"name": name, "alias": single_alias}
+        if row == "required-copy":
+            identity["original_name"] = source_name
+            identity["use_serialization_alias"] = self.use_serialization_alias
+        if row != "rename":
+            identity["validation_aliases"] = validation_aliases
+        if row != "final-class" or (
+            self.serialization_aliases
+            and (
+                field.serialization_alias is None
+                or not self.serialization_aliases.keys().isdisjoint(
+                    class_field_key(class_name, field_name)
+                    for class_name in scope.keys
+                    for field_name in (source_name, name)
+                )
+            )
+            and serialization_alias is not None
+        ):
+            identity["serialization_alias"] = serialization_alias
+        self._graph_builder.set_field_identity(field, identity, inherits=inherits)
 
     @classmethod
     def _get_config_class(cls) -> type[ParserConfig]:
@@ -2514,8 +968,6 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         Uses _config_class_name class variable to dynamically import the config class.
         Subclasses should set _config_class_name to their config class name.
         """
-        import importlib  # noqa: PLC0415
-
         module = importlib.import_module("datamodel_code_generator.config")
         return getattr(module, cls._config_class_name)
 
@@ -2538,13 +990,12 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                 "DataTypeManager": DataTypeManager,
             },
         )
-        return config_class.model_validate(options)  # ty: ignore[invalid-return-type]
+        return config_class.model_validate(options)  # ty: ignore[invalid-explicit-return]
 
     def _create_data_model(self, model_type: type[DataModel] | None = None, **kwargs: Any) -> DataModel:
         """Create data model instance with dataclass_arguments support for DataClass."""
         if self.config.aliases and (fields := kwargs.get("fields")):
             self.model_resolver.prepare_explicit_field_aliases(fields, kwargs["reference"], self.field_name_model_type)
-        # Add class decorators if not already provided
         if "decorators" not in kwargs and self.class_decorators:
             kwargs["decorators"] = list(self.class_decorators)
         data_model_class = model_type or self.data_model_type
@@ -2554,7 +1005,27 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             frozen=self.frozen_dataclasses,
             keyword_only=self.keyword_only,
         )
-        return data_model_class(**kwargs)
+        return self._new_model(data_model_class, **kwargs)
+
+    def _new_model(self, factory: Callable[..., _ModelT], /, **kwargs: Any) -> _ModelT:
+        """Build a model with ``factory``, a model class or a model factory, for the run's target Python.
+
+        Every model the parser builds is built here; a model built from another one takes over that model's target.
+        """
+        return _build_for_target(self.target_python_version, factory, **kwargs)
+
+    def _model_resolver_class(self, config: ParserConfigT) -> Callable[..., ModelResolver]:
+        """Return the model resolver of the parser, which keys pointers canonically under --read-escaped-ref-pointers.
+
+        Without the option, row ``legacy-ref-spelling-keys``, a reference is keyed by its spelling. A parser class whose
+        own resolver keys pointers already (the ``api`` scope) keeps its keys, and with the option matches a
+        ``--model-name-map`` path key in any spelling too (``_api_reference.ESCAPED_POINTER_RESOLVERS``).
+        """
+        if not config.read_escaped_ref_pointers:
+            return self._model_resolver_factory
+        from datamodel_code_generator.parser._api_reference import ESCAPED_POINTER_RESOLVERS  # noqa: PLC0415
+
+        return ESCAPED_POINTER_RESOLVERS.get(self._model_resolver_factory, self._model_resolver_factory)
 
     def __init__(  # noqa: PLR0915
         self,
@@ -2581,10 +1052,46 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             config = self._create_default_config(options)
 
         self.config = config
-        self._source_context = getattr(config, "_source_context", None) or _source_context_from_config(config)
+        self._source_context = getattr(config, "_source_context", None) or ParserSourceContext.of(
+            config, getattr(config, "remote_lock", None)
+        )
         self._has_bound_python_types = False
         self._has_runtime_expressions = False
         self._constrained_decimal_alias_model_ids: set[int] = set()
+        self._hidden_named_types: dict[tuple[ModelKey, str | None], bool] = {}
+        self._hiding_field_names: dict[tuple[ModelKey, str | None], str] = {}
+        self._tag_plan = TagPlan()
+        """What the tag passes of the parse recorded: the union tags reuse compares, then the run's tag ledger."""
+        self._prepared_modules: list[_PreparedModule] = []
+        """The output modules ``_process_single_module`` processed, in module order, for their render preparation."""
+        self._base_stand_ins: dict[int, Reference | None] = {}
+        """The reference of each base that a model-level type override replaced, by the base's id: its model stands
+        in for the replacing class in constructor ordering."""
+        self._generic_base_model: DataModel | None = None
+        """The empty base model ``--use-generic-base-class`` generated, which constructor ordering reads as no base."""
+        self._removed_reuse_users: dict[int, tuple[DataType, list[str]]] = {}
+        self._replaced_root_models: dict[int, tuple[DataModel, DataModel]] = {}
+        """Each root model that collapse replaced by its inner model, by id: the root model and its inner model."""
+        self._kept_parent_roots: dict[int, _KeptParentRoot] = {}
+        """Each root model that the ``parent`` strategy named its inner model after and kept for its later holders,
+        by id, until ``settle_kept_parent_roots`` decides it once every module is processed."""
+        self._unique_set_defaults: dict[int, tuple[DataModelFieldBase, Any]] = {}
+        """The list default of each field whose default --use-unique-items-as-set wrote as a set, with the field, by
+        the field's id, which the field takes back where its sets turn back into lists after collapse."""
+        self._emitting_module_names: dict[int, str] = {}
+        self._emitting_module_lists: list[tuple[str, list[DataModel]]] = []
+        self._collapsed_reuse_models: dict[int, list[DataModel]] = {}
+        self._merged_duplicates: dict[int, list[DataModel]] = {}
+        """The duplicates deduplication and reuse merged into each model, by the id of that model."""
+        self._collapsed_reuse_users: dict[int, tuple[DataType, Reference]] = {}
+        self._self_named_root_models: list[DataModel] = []
+        """The root models whose root names the model itself, which the deduplication of root models dropped while
+        their users still name them, for ``reject_alias_cycles_without_schema``."""
+        self._folded_ref_chains: dict[str, tuple[tuple[str, str], ...]] = {}
+        """The definitions parsed as their ``$ref`` alone whose users a model that named them took, so that its root
+        names itself, by the path of that model: the name and path of each, from the one it named."""
+        self._recursion_facts: RecursionFacts = _NO_RECURSION
+        self._quotes_hidden_types = False
 
         self.keyword_only = config.keyword_only
         self.target_pydantic_version = config.target_pydantic_version
@@ -2605,15 +1112,27 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             treat_dot_as_module=config.treat_dot_as_module or False,
             use_serialize_as_any=config.use_serialize_as_any,
         )
+        self.data_type_manager.use_untyped_value_type(config.untyped_value_type)
+        self.data_type_manager.use_target_pydantic_version(config.target_pydantic_version)
+        self.data_type_manager.use_str_for_formats_msgspec_cannot_decode(
+            enabled=config.use_str_for_formats_msgspec_cannot_decode
+        )
+        self.data_type_manager.omit_redundant_constraints = config.omit_redundant_constraints
+        self.data_type_manager.read_length_keywords_by_type = config.read_length_keywords_by_type
+        self.data_type_manager.read_msgspec_union_bounds_exactly = config.read_msgspec_union_bounds_exactly
+        self.data_type_manager.keep_string_keywords_beside_formats = config.keep_string_keywords_beside_formats
+        self.data_type_manager.use_decimal_in_field_forms = config.use_decimal_in_field_forms
+        self.data_type_manager.use_encoded_str_for_constrained_base64 = config.use_encoded_str_for_constrained_base64
+        self.data_type_manager.use_strict_str_for_base64 = config.use_strict_str_for_base64
+        self.data_type_manager.use_msgspec_meta_for_map_keys = config.use_msgspec_meta_for_map_keys
         self.data_model_type: type[DataModel] = config.data_model_type
         self.data_model_root_type: type[DataModel] = config.data_model_root_type
         self.pydantic_v2_root_model_type: type[DataModel] | None = _get_field_dependency_ordering_model_type(
             self.data_model_root_type
         )
         self.data_model_field_type: type[DataModelFieldBase] = config.data_model_field_type
-        self._data_model_field_constructor = _get_model_field_constructor(self.data_model_field_type)
         self._configured_generation_types_are_builtin = all(
-            generation_type.__module__.startswith(_MODEL_MODULE_PREFIX)
+            _model_package_class(generation_type)
             for generation_type in (
                 self.data_model_type,
                 self.data_model_root_type,
@@ -2621,25 +1140,34 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                 type(self.data_type_manager),
             )
         ) and all(
-            (generation_type := getattr(config, attribute, None)) is None
-            or generation_type.__module__.startswith(_MODEL_MODULE_PREFIX)
+            (generation_type := getattr(config, attribute, None)) is None or _model_package_class(generation_type)
             for attribute in ("data_model_scalar_type", "data_model_union_type")
         )
         self._uses_standard_generation_templates = False
 
+        self._import_ledger = ModuleImportLedger()
         self.imports: Imports = Imports(config.use_exact_imports)
         self.use_exact_imports: bool = config.use_exact_imports
         self.use_type_checking_imports: bool | None = config.use_type_checking_imports
-        self._append_additional_imports(additional_imports=config.additional_imports)
+        if (
+            message := _schema_validator_base_class_name_error(
+                config.schema_validator_base_class_name, config.target_python_version
+            )
+        ) is not None:
+            raise Error(message)
+        self._append_additional_imports(config.additional_imports, config.target_python_version)
+        _check_config_named_paths(config, config.target_python_version)
         self.class_decorators: list[str] = config.class_decorators or []
 
         self.base_class: str | None = config.base_class
         self.base_class_map: dict[str, str | list[str]] | None = config.base_class_map
         self.target_python_version: PythonVersion = config.target_python_version
-        self.builtin_names: frozenset[str] = _get_builtin_names_for_target(self.target_python_version)
+        self.builtin_names: frozenset[str] = target_builtin_names(self.target_python_version.version_key)
         self.generation_store, self.results = self._generation_store_factory()
         self._merged_copies: set[DataModel] = set()
         self.model_metadata: ModelMetadata | None = None
+        self.model_metadata_identities: tuple[str, ...] = ()
+        self.generated_class_names: tuple[tuple[str, str], ...] = ()
         self.invalid_dotted_stdout_repair_modules: tuple[ModulePath, ...] = ()
         self.generated_model_inventory: tuple[str, ...] | None = None
         self.source_data_fingerprint: bytes | None = None
@@ -2658,22 +1186,57 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self.use_inline_field_description: bool = config.use_inline_field_description
         self.use_single_line_docstring: bool = config.use_single_line_docstring
         self.use_default_kwarg: bool = config.use_default_kwarg
+        self.apply_field_options_to_every_field: bool = config.apply_field_options_to_every_field
+        self.apply_default_values_to_true_properties: bool = config.apply_default_values_to_true_properties
         self.use_missing_sentinel: bool = config.use_missing_sentinel
         self.deserialize_default_value_types: frozenset[DefaultValueType] = frozenset(config.deserialize_default_values)
         self._decimal_default_warning_count = 0
         self._decimal_default_warning_examples: list[str] | None = None
-        self._data_model_field_common_kwargs_cache: dict[str, Any] = {"use_missing_sentinel": self.use_missing_sentinel}
+        self.checks_literal_values = config.filter_literal_values or config.omit_redundant_constraints
+        self.intersects_allof_keywords = config.intersect_allof_keywords
+        self.intersects_combined_schema_keywords = config.intersect_combined_schema_keywords
+        self._data_model_field_common_kwargs_cache: dict[str, Any] = {
+            "use_missing_sentinel": self.use_missing_sentinel,
+            "target_python_version": self.target_python_version,
+        }
         self.reuse_model: bool = config.reuse_model
+        self._reuse_groups = ReuseGroups()
+        self._naming_plan = NamingPlan()
+        self._naming_frames: NamingFrames | None = None
+        """The naming frames and claims L1 records (``_start_naming_frames``), else None."""
+        self._const_narrowed_references: list[tuple[Reference, _ConstNarrowing]] = []
+        self._const_narrowed_values: dict[int, tuple[DataType, _ConstNarrowing]] = {}
+        self._enum_admits_other_values: list[tuple[DataModelFieldBase, _ConstNarrowing]] = []
+        self.typed_nullable_maps = False
+        self.yielding_names_to_assign: tuple[tuple[str, tuple[str, str | None]], ...] = ()
+        self.planned_names_to_assign: tuple[tuple[str, tuple[str, str | None]], ...] = ()
+        self.final_name_keys_to_assign: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        self.import_cycle_seeds_to_apply: ImportCycleSeeds | None = None
+        self.fails_to_import = False
+        self.hidden_class_refusal: str | None = None
+        self._hidden_submodule_renames: tuple[tuple[ModulePath, str], ...] = ()
+        self._renamed_module_inputs: dict[Path, Path] = {}
+        self._written_imports: list[tuple[ModulePath, Imports]] = []
+        self.typed_nullable_map_reference_ids: set[ModelKey] = set()
+        self._literal_under_all_enum_reference_ids: set[ModelKey] = set()
+        self._site_model_keys: set[ModelKey] = set()
+        self.typed_map_values_may_move_models = False
+        self.model_placement: dict[ModulePath, frozenset[str]] = {}
         self.reuse_scope: ReuseScope | None = config.reuse_scope
         self.shared_module_name: str = config.shared_module_name
         self.encoding: str = self._source_context.encoding
         self.enum_field_as_literal: LiteralType | None = config.enum_field_as_literal
         self.enum_field_as_literal_map: dict[str, str] = config.enum_field_as_literal_map or {}
+        self.open_enums: OpenEnumSetting | None = config.open_enums.value if config.open_enums else None
+        self.open_enum_base_class_map: dict[str, str] = config.open_enum_base_class_map or {}
         self.ignore_enum_constraints: bool = config.ignore_enum_constraints
         self.set_default_enum_member: bool = config.set_default_enum_member
         self.use_subclass_enum: bool = config.use_subclass_enum
         self.use_specialized_enum: bool = config.use_specialized_enum
         self.strict_nullable: bool = config.strict_nullable
+        self.omit_redundant_reference_null: bool = config.omit_redundant_reference_null
+        self.merge_msgspec_str_like_union_members: bool = config.merge_msgspec_str_like_union_members
+        self.keep_reference_null_on_merged_models: bool = config.keep_reference_null_on_merged_models
         self.use_generic_container_types: bool = config.use_generic_container_types
         self.use_union_operator: bool = config.use_union_operator
         self.enable_faux_immutability: bool = config.enable_faux_immutability
@@ -2692,10 +1255,13 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self.current_source_path: Path | None = None
         self._run_context: ParserRunContext | None = None
         self.use_title_as_name: bool = config.use_title_as_name
-        self.infer_union_variant_names: bool = config.infer_union_variant_names
+        self.use_tag_as_union_variant_name: bool = config.use_tag_as_union_variant_name
+        self.infer_union_variant_names: bool = config.infer_union_variant_names or self.use_tag_as_union_variant_name
         self.use_operation_id_as_name: bool = config.use_operation_id_as_name
         self.use_unique_items_as_set: bool = config.use_unique_items_as_set
+        self.use_unique_items_as_set_by_value: bool = config.use_unique_items_as_set_by_value
         self.use_tuple_for_fixed_items: bool = config.use_tuple_for_fixed_items
+        self.use_tuple_for_closed_arrays: bool = config.use_tuple_for_closed_arrays
         self.use_tuple_for_fixed_length_arrays: bool = config.use_tuple_for_fixed_length_arrays
         self.use_total_false_for_typed_dict: bool = config.use_total_false_for_typed_dict
         self.use_closed_typed_dict: bool = config.use_closed_typed_dict
@@ -2706,9 +1272,9 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         if self._source_context.base_path:
             self.base_path = self._source_context.base_path
         elif isinstance(source, Path):
-            self.base_path = source.absolute() if source.is_dir() else source.absolute().parent
+            self.base_path = absolute_form(source) if source.is_dir() else absolute_form(source).parent
         else:
-            self.base_path = Path.cwd()
+            self.base_path = working_directory()
 
         self.source: str | Path | list[Path] | ParseResult | dict[str, YamlValue] = source
         self._cache_local_sources = False
@@ -2723,7 +1289,12 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             copy_extra_template_data(data) if (data := config.extra_template_data) else defaultdict(dict)
         )
         self.validators = config.validators
+        self._construction_keys = ConstructionKeys.of(
+            (config.base_class_map, config.extra_template_data, config.validators),
+            (config.aliases, config.serialization_aliases, config.default_value_overrides),
+        )
         self.generate_schema_validators: bool = config.generate_schema_validators
+        self.check_pattern_maps_strictly: bool = config.check_pattern_maps_strictly
         self._set_typed_extra_annotation_mode(use_deferred_annotations=True)
 
         self.data_model_type.configure_required_fields(
@@ -2731,8 +1302,22 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             target_python_version=self.target_python_version,
             use_total_false=self.use_total_false_for_typed_dict,
         )
+        self.data_model_type.configure_closed_typed_dict(
+            self.extra_template_data, use_closed_typed_dict=self.use_closed_typed_dict
+        )
+        self.data_model_type.configure_dataclass_arguments(
+            self.extra_template_data, keep_false_dataclass_arguments=config.keep_false_dataclass_arguments
+        )
+        if config.keep_inherited_dataclass_config:
+            _keep_inherited_dataclass_config(self.extra_template_data)
+        if config.merge_config_of_generated_bases:
+            _merge_config_of_generated_bases(self.extra_template_data)
 
         self.use_generic_base_class: bool = config.use_generic_base_class
+        self.keep_bases_beside_generic_base_class: bool = config.keep_bases_beside_generic_base_class
+        self.keep_bases_of_typed_dicts_listed_before_their_parents: bool = (
+            config.keep_bases_of_typed_dicts_listed_before_their_parents
+        )
         self.generic_base_class_config = prepare_output_model_config(
             self.extra_template_data,
             validators=config.validators,
@@ -2742,17 +1327,20 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             no_alias=config.no_alias,
             allow_extra_fields=config.allow_extra_fields,
             extra_fields=config.extra_fields,
+            use_msgspec_forbid_unknown_fields=config.use_msgspec_forbid_unknown_fields,
             enable_faux_immutability=config.enable_faux_immutability,
             use_attribute_docstrings=config.use_attribute_docstrings,
             use_single_line_docstring=config.use_single_line_docstring,
             target_pydantic_version=config.target_pydantic_version,
             schema_validator_base_class_name=config.schema_validator_base_class_name,
             generate_schema_validators=config.generate_schema_validators,
+            pin_aliases_with_alias_generator=config.pin_aliases_with_alias_generator,
         )
 
-        self.model_resolver = self._model_resolver_factory(
+        self.model_resolver = self._model_resolver_class(config)(
             base_url=source.geturl() if isinstance(source, ParseResult) else None,
             singular_name_suffix="" if config.disable_appending_item_suffix else None,
+            singularize_last_word_of_item_names=config.singularize_last_word_of_item_names,
             aliases=config.aliases,
             model_name_map=config.model_name_map,
             empty_field_name=config.empty_enum_field_name,
@@ -2763,6 +1351,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             special_field_name_prefix=config.special_field_name_prefix,
             remove_special_field_name_prefix=config.remove_special_field_name_prefix,
             capitalise_enum_members=config.capitalise_enum_members,
+            capitalise_numbered_enum_members=config.capitalise_numbered_enum_members,
             no_alias=config.no_alias,
             use_subclass_enum=config.use_subclass_enum,
             target_python_version=config.target_python_version,
@@ -2777,16 +1366,23 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             skip_affix_for_root=config.class_name is not None,
             default_value_overrides=config.default_value_overrides,
             http_backend=self._source_context.http_backend,
+            read_ids_with_empty_fragment=config.read_ids_with_empty_fragment,
             field_name_resolver_classes=(
                 {self.field_name_model_type: field_name_resolver_class}
                 if (field_name_resolver_class := self.data_model_type.FIELD_NAME_RESOLVER_CLASS) is not None
                 else None
             ),
         )
+        self._naming_rules = _naming_rules_of(
+            config.naming_strategy,
+            type(self.model_resolver),
+            allof_union_members=config.name_allof_union_members_after_branches,
+        )
         self.class_name: str | None = config.class_name
         self.allow_leading_underscore_class_name: bool = config.allow_leading_underscore_class_name
         self.wrap_string_literal: bool | None = config.wrap_string_literal
-        self.allow_remote_refs: bool | None = self._source_context.allow_remote_refs
+        self.untrusted_input: bool = self._source_context.untrusted_input
+        self.allow_remote_refs: bool | None = False if self.untrusted_input else self._source_context.allow_remote_refs
         self.strict_refs: bool = self._source_context.strict_refs
         self.allow_private_network: bool = self._source_context.allow_private_network
         self.http_backend = self._source_context.http_backend
@@ -2797,9 +1393,18 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self.http_timeout: float | None = self._source_context.http_timeout
         self._remote_response_observer = self._source_context.remote_response_observer
         self.use_annotated: bool = config.use_annotated
-        if self.use_annotated and not self.field_constraints:  # pragma: no cover
+        if self.use_annotated and not self.field_constraints:
             msg = "`use_annotated=True` has to be used with `field_constraints=True`"
             raise Exception(msg)  # noqa: TRY002
+        self._output_model_context = OutputModelContext.from_generation_types(
+            data_model_type=self.data_model_type,
+            data_model_root_type=self.data_model_root_type,
+            data_model_field_type=self.data_model_field_type,
+            data_type_manager_type=type(self.data_type_manager),
+            configured_types_are_builtin=self._configured_generation_types_are_builtin,
+            use_annotated=self.use_annotated,
+        )
+        """The capabilities of the output model types."""
         self.use_serialize_as_any: bool = config.use_serialize_as_any
         self.use_non_positive_negative_number_constrained_types = (
             config.use_non_positive_negative_number_constrained_types
@@ -2808,14 +1413,52 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self.allow_responses_without_content = config.allow_responses_without_content
         self.collapse_root_models = config.collapse_root_models
         self.collapse_root_models_name_strategy = config.collapse_root_models_name_strategy
+        self.collapse_shared_parent_wrappers = config.collapse_shared_parent_wrappers
+        self.keep_constrained_root_models_in_every_container = config.keep_constrained_root_models_in_every_container
+        self.keep_enum_literal_aliases = config.keep_enum_literal_aliases
+        self.keep_reference_null_on_collapsed_root_models = config.keep_reference_null_on_collapsed_root_models
+        self.keep_shared_members_on_collapsed_root_models = config.keep_shared_members_on_collapsed_root_models
+        self.collapse_constrained_root_models_as_annotated = config.collapse_constrained_root_models_as_annotated
+        self.remove_unused_models_beside_type_overrides = config.remove_unused_models_beside_type_overrides
+        self.keep_self_referencing_array_items = config.keep_self_referencing_array_items
+        self.keep_defaults_of_inherited_required_fields = config.keep_defaults_of_inherited_required_fields
+        self.omit_incomplete_model_defaults = config.omit_incomplete_model_defaults
         self.collapse_reuse_models = config.collapse_reuse_models
         self.skip_root_model = config.skip_root_model
         self.use_root_model_sequence_interface = config.use_root_model_sequence_interface
         self.use_type_alias = config.use_type_alias
+        self.use_plain_alias_for_recursive_models = config.use_plain_alias_for_recursive_models
         self.capitalise_enum_members = config.capitalise_enum_members
         self.keep_model_order = config.keep_model_order
+        self.order_constructor_fields_by_final_names = (
+            ConstructorFieldOrder.FinalNames in config.order_constructor_fields_by
+        )
+        self.order_constructor_fields_by_written_defaults = (
+            ConstructorFieldOrder.WrittenDefaults in config.order_constructor_fields_by
+        )
         self.use_one_literal_as_default = config.use_one_literal_as_default
         self.use_enum_values_in_discriminator = config.use_enum_values_in_discriminator
+        self.merge_shared_variant_tags = config.merge_shared_variant_tags
+        self.use_unmapped_variant_tag_values = config.use_unmapped_variant_tag_values
+        self.read_mapping_keys_by_schema_tag_type = config.read_mapping_keys_by_schema_tag_type
+        self.use_root_types_for_mixed_union_map_keys = config.use_root_types_for_mixed_union_map_keys
+        self.rename_redeclared_fields_hiding_types = config.rename_redeclared_fields_hiding_types
+        self.rename_fields_hiding_types_from_type_checkers = config.rename_fields_hiding_types_from_type_checkers
+        self.use_msgspec_tagged_unions = config.use_msgspec_tagged_unions
+        self.tag_msgspec_by_payload_name = config.tag_msgspec_by_payload_name
+        self.use_msgspec_nullable_enum_alias = config.use_msgspec_nullable_enum_alias
+        self.use_msgspec_forbid_unknown_fields = config.use_msgspec_forbid_unknown_fields
+        self.use_typed_nullable_map_values = config.use_typed_nullable_map_values
+        self.use_typed_map_values_beside_other_types = config.use_typed_map_values_beside_other_types
+        self.use_single_dict_for_object_maps = config.use_single_dict_for_object_maps
+        self.keep_constrained_map_roots_as_classes = config.keep_constrained_map_roots_as_classes
+        self.read_unevaluated_properties = config.read_unevaluated_properties
+        self.read_kubernetes_extensions = config.read_kubernetes_extensions
+        self.read_yaml_1_1_numbers_as_text = config.read_yaml_1_1_numbers_as_text
+        self.use_single_value_enum_as_const = config.use_single_value_enum_as_const
+        self.read_format_as_annotation = config.read_format_as_annotation
+        self.read_uuid6_uuid7_uuid8_formats = config.read_uuid6_uuid7_uuid8_formats
+        self.read_const_beside_enum = config.read_const_beside_enum
         self.known_third_party = config.known_third_party
         self.custom_formatter = config.custom_formatters
         self.custom_formatters_kwargs = config.custom_formatters_kwargs
@@ -2828,23 +1471,45 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self._import_overrides: dict[str, str] | None = config.import_overrides or None
         self.type_mappings: dict[tuple[str, str], str] = Parser._parse_type_mappings(config.type_mappings)
         self.type_overrides: dict[str, str] = config.type_overrides or {}
+        self.type_overrides_replace_whole_type: bool = config.type_overrides_replace_whole_type
+        self.use_x_python_type_as_written: bool = config.use_x_python_type_as_written
+        self.use_bytes_for_content_media_type: bool = config.use_bytes_for_content_media_type
+        self.use_bounds_for_float_const: bool = config.use_bounds_for_float_const
+        self._unavailable_imports: dict[tuple[str | None, str], str] = {}
         self._type_override_imports: dict[str, Import] = {
-            key: Import.from_full_path(value) for key, value in self.type_overrides.items()
+            key: Import.from_full_path(_type_overrides.get_emitted_python_type_path(self, value.strip() or value))
+            for key, value in self.type_overrides.items()
         }
         self._model_type_override_imports: dict[str, Import] = {
-            key: import_ for key, import_ in self._type_override_imports.items() if "." not in key
+            key: import_ for key, import_ in self._type_override_imports.items() if model_level_type_override(key)
         }
+        self._type_override_lookups: _TypeOverrideLookups | None = None
+        """The lookups of the ``--type-overrides`` keys, which the two dicts above record when the option gives keys."""
+        if self._type_override_imports:
+            self._type_override_lookups = lookups = _TypeOverrideLookups()
+            self._type_override_imports = _RecordedOverrides(self._type_override_imports, lookups)
+            if self._model_type_override_imports:
+                self._model_type_override_imports = _RecordedOverrides(self._model_type_override_imports, lookups)
+        self._base_stand_in_imports: dict[ModelKey, Import] = {}
+        """The import of the class each stand-in model stands for, by model key: a schema that a base names and the
+        output types by an import (``--external-ref-mapping``, ``x-python-import``) is parsed into a model that is
+        never written, which the passes read as the generated base until that import replaces the base."""
+        self._python_import_target_paths: set[str] = set()
+        """The paths of the empty models parsed for schemas whose ``x-python-import`` types their uses, which the
+        passes leave out where no model names them as a base (#5533)."""
+        self._declared_class_stand_ins: set[ModelKey] = set()
+        """The stand-ins of schemas whose ``x-python-import`` declares the class: that class is the base whatever the
+        schema describes, so the stand-in is never dropped as a generated root model is."""
         self._reuse_optimization_context = _ReuseOptimizationContext.from_type_overrides(self.type_overrides)
         self.read_only_write_only_model_type: ReadOnlyWriteOnlyModelType | None = config.read_only_write_only_model_type
+        self.dedupe_request_response_variants: bool = config.dedupe_request_response_variants
+        self.dedupe_numbered_request_response_variants: bool = config.dedupe_numbered_request_response_variants
         self.use_frozen_field: bool = config.use_frozen_field
         self.use_serialization_alias: bool = config.use_serialization_alias
         self.use_default_factory_for_optional_nested_models: bool = (
             config.use_default_factory_for_optional_nested_models
         )
         self.field_type_collision_strategy: FieldTypeCollisionStrategy | None = config.field_type_collision_strategy
-
-    def _data_model_field_common_kwargs(self) -> dict[str, Any]:
-        return self._data_model_field_common_kwargs_cache
 
     def _split_field_alias(  # noqa: PLR6301
         self,
@@ -2856,7 +1521,6 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                 return None, validation_aliases
             case single_alias:
                 return single_alias, None
-        raise AssertionError  # pragma: no cover
 
     def _effective_default_state(
         self,
@@ -2865,19 +1529,24 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         *,
         has_default: bool,
         required: bool,
-        class_name: str | None,
+        scope: ClassScope | None,
     ) -> tuple[Any, bool, bool]:
         """Resolve an overridden default and its required-field constructor policy."""
         effective_default, effective_has_default = self.model_resolver.resolve_default_value(
             field_name,
             default,
             has_default,
-            class_name=class_name,
+            class_name=None if scope is None else scope.name,
+            output_names=() if scope is None else scope.output_names,
         )
         return (
             effective_default,
             effective_has_default,
-            required and self.apply_default_values_for_required_fields and effective_has_default,
+            uses_default_with_required(
+                required=required,
+                has_default=effective_has_default,
+                use_default=self.apply_default_values_for_required_fields,
+            ),
         )
 
     def _should_preserve_explicit_root_class_name(self, class_name: str) -> bool:
@@ -2885,7 +1554,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             return False
         if class_name != self.class_name:
             return False
-        return class_name.startswith("_") and ModelResolver.validate_name(class_name)
+        return class_name.startswith("_") and ModelResolver.validate_name(class_name, self.target_python_version)
 
     @property
     def field_name_model_type(self) -> ModelType:
@@ -2897,71 +1566,68 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         ModelType.CLASS for other model types (TypedDict, dataclass) which don't have
         such constraints.
         """
-        return model_type if (model_type := self.data_model_type.FIELD_NAME_MODEL_TYPE) is not None else ModelType.CLASS
+        return field_name_model_type_of(self.data_model_type)
 
     def get_serialization_alias(
         self,
         original_field_name: str,
         field_name: str,
         class_name: str | None = None,
+        *,
+        output_names: tuple[str, ...] = (),
     ) -> str | None:
-        """Get an explicit serialization alias for a field."""
+        """Get an explicit serialization alias for a field; ``output_names`` are the class's output names keyed."""
         if not self.serialization_aliases:
             return None
-        keys = []
-        if class_name is not None:  # pragma: no branch
-            keys.extend((f"{class_name}.{original_field_name}", f"{class_name}.{field_name}"))
-        keys.extend((original_field_name, field_name))
-        for key in keys:
-            if key in self.serialization_aliases:
-                return self.serialization_aliases[key]
-        return None
+        scope = _class_scope_of(class_name, output_names)
+        return first_present(self.serialization_aliases, field_keys(scope, original_field_name, field_name))[0]
 
     def _apply_final_class_field_aliases(
-        self, fields: list[DataModelFieldBase], class_name: str, original_class_name: str
+        self,
+        fields: list[DataModelFieldBase],
+        scope: ClassScope,
+        original_class_name: str,
+        base_classes: list[Reference],
     ) -> None:
-        """Apply final class scopes after name allocation, retaining already resolved fallback aliases."""
-        if class_name == original_class_name or not (aliases := self.config.aliases):
+        """Apply final class scopes after name allocation, retaining already resolved fallback aliases.
+
+        ``scope`` is the scope of the allocated name, which the keys of the field aliases it resolves read.
+        """
+        if (class_name := scope.name) == original_class_name or not (aliases := self.config.aliases):
             return
-        prefix = f"{class_name}."
-        if not any(key.startswith(prefix) for key in aliases):
+        if not any(part == class_name for key in aliases for part, _ in scoped_key(key, row="every-dot")):
             return
         scoped_aliases = {
             field.original_name
             for field in fields
             if field.original_name is not None
-            and (isinstance(alias_value := aliases.get(f"{class_name}.{field.original_name}"), str) or alias_value)
+            and first_given(aliases, (class_field_key(class_name, field.original_name),)) is not None
         }
         if not scoped_aliases:
             return
         reserved_names = {field.name for field in fields if field.original_name not in scoped_aliases and field.name}
-        resolved_aliases: dict[str, tuple[str, str | None, list[str] | None]] = {}
+        resolved_aliases: dict[str, tuple[str, str | list[str] | None]] = {}
         for field in fields:
             if (original_name := field.original_name) is None or original_name not in scoped_aliases:
                 continue
             if original_name not in resolved_aliases:
-                field_name, alias = self.model_resolver.get_valid_field_name_and_alias(
+                resolved_aliases[original_name] = self.model_resolver.get_valid_field_name_and_alias(
                     original_name,
                     excludes=reserved_names,
                     model_type=self.field_name_model_type,
                     class_name=class_name,
+                    output_names=scope.output_names,
                 )
-                field_alias, validation_aliases = self._split_field_alias(alias)
-                resolved_aliases[original_name] = field_name, field_alias, validation_aliases
-                reserved_names.add(field_name)
-            field.name, field.alias, field.validation_aliases = resolved_aliases[original_name]
-            if (
-                self.serialization_aliases
-                and (
-                    field.serialization_alias is None
-                    or f"{class_name}.{original_name}" in self.serialization_aliases
-                    or f"{class_name}.{field.name}" in self.serialization_aliases
-                )
-                and (serialization_alias := self.get_serialization_alias(original_name, field.name, class_name))
-                is not None
-            ):
-                field.serialization_alias = serialization_alias
-            field.__dict__[_ALIAS_RESOLUTION_CLASS_NAME_KEY] = class_name
+                reserved_names.add(resolved_aliases[original_name][0])
+            self._take_field_aliases(
+                field,
+                *resolved_aliases[original_name],
+                source_name=original_name,
+                scope=scope,
+                row="final-class",
+                inherits=bool(base_classes),
+            )
+            self._graph_builder.record_alias_resolution_scope(field, scope)
 
     @staticmethod
     def _parse_type_mappings(type_mappings: list[str] | None) -> dict[tuple[str, str], str]:
@@ -2979,7 +1645,10 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         result: dict[tuple[str, str], str] = {}
         for mapping in type_mappings:
             if "=" not in mapping:
-                msg = f"Invalid type mapping format: {mapping!r}. Expected 'type+format=target' or 'format=target'."
+                msg = (
+                    f"Invalid type mapping format: {stable_repr(mapping)}. Expected 'type+format=target' or "
+                    "'format=target'."
+                )
                 raise ValueError(msg)
 
             source, target = mapping.split("=", 1)
@@ -3004,7 +1673,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             for source in cached_sources:
                 if source.raw_data is None:
                     yield Source(path=source.path, text=source.text)
-                else:  # pragma: no cover
+                else:
                     yield source.model_copy(deep=True)
             return
         yield from self._iter_source_uncached()
@@ -3017,18 +1686,11 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                 yield Source.from_dict(self.source)
             case Path() as path:
                 if path.is_dir():
-                    if (input_filter := self._source_context.directory_input_filter) is not None:
-                        for source_path, data in input_filter.iter_files(
-                            sorted(path.rglob("*"), key=lambda p: p.name), self.encoding
-                        ):
-                            yield self._source_from_path(source_path, data=data)
-                        return
-                    for p in sorted(path.rglob("*"), key=lambda p: p.name):
-                        if p.is_file():
-                            yield self._source_from_path(p)
+                    for source_path, data in self._directory_input_files(path):
+                        yield self._source_from_path(source_path, data=data)
                 else:
                     yield self._source_from_path(path)
-            case list() as paths:  # pragma: no cover
+            case list() as paths:
                 for path in paths:
                     yield self._source_from_path(path)
             case _:
@@ -3039,11 +1701,24 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                     ),
                 )
 
+    def _directory_input_files(self, directory: Path) -> Iterable[tuple[Path, bytes | None]]:
+        """Return each input file of a directory input in file-name order, with the bytes read to recognize it, if any.
+
+        The generator's own output and model metadata inside the directory are not inputs (``DirectoryInputFilter``).
+        """
+        files = input_files_under(directory, order="name", encoding=self.encoding)
+        if (input_filter := self._source_context.directory_input_filter) is None:
+            return ((path, None) for path in files)
+        return input_filter.iter_files(files, self.encoding)
+
+    def _prefetched_data(self, path: Path) -> bytes | None:
+        """Return the bytes generation read from ``path`` before parsing, which a pipe yields to one read only."""
+        prefetched_source = self.run_context.prefetched_source
+        return prefetched_source[1] if prefetched_source is not None and path == prefetched_source[0] else None
+
     def _source_from_path(self, path: Path, *, data: bytes | None = None) -> Source:
         try:
-            prefetched_source = self.run_context.prefetched_source
-            if data is None and prefetched_source is not None and path == prefetched_source[0]:
-                data = prefetched_source[1]
+            data = self._prefetched_data(path) if data is None else data
             if self._use_parsed_source_cache:
                 return Source.from_cached_path(
                     path, self.base_path, self.encoding, keep_text=self.validation, data=data
@@ -3061,61 +1736,78 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             return diagnostic_source_path.as_posix()
         return "<input>"
 
-    def _append_additional_imports(self, additional_imports: list[str] | None) -> None:
+    def _append_additional_imports(self, additional_imports: list[str] | None, target: PythonVersion) -> None:
         if not additional_imports:
             return
 
-        from datamodel_code_generator.base_config import _validate_additional_import_paths  # noqa: PLC0415
-
-        for additional_import_string in _validate_additional_import_paths(additional_imports) or []:
+        for additional_import_string in _validate_additional_import_paths(additional_imports, target) or []:
             new_import = Import.from_full_path(additional_import_string)
-            self.imports.append(new_import)
+            self._import_ledger.append(self.imports, new_import, _ADDITIONAL_IMPORTS)
+
+    def _enum_is_open(self, *, marker: bool | None, member_count: int, const_beside: bool) -> bool:
+        """Return whether an enum accepts the values of its type that it does not list (``enum_is_open``)."""
+        return enum_is_open(
+            setting=self.open_enums, marker=marker, member_count=member_count, const_beside=const_beside
+        )
+
+    def _open_enum_base(self, enum_class: type[Enum]) -> str | None:
+        """Return the ``--open-enum-base-class-map`` entry an open enum of ``enum_class`` takes as its base, if any."""
+        return open_enum_base(enum_class_base(enum_class), self.open_enum_base_class_map)
 
     def _resolve_base_class(
-        self, class_name: str, custom_base_path: str | list[str] | None = None
+        self, scope: ClassScope, custom_base_path: str | list[str] | None = None
     ) -> str | list[str] | None:
-        """Resolve base class(es) with priority: base_class_map > customBasePath > base_class."""
+        """Resolve base class(es) with priority: base_class_map (each name of a scope) > customBasePath > base_class."""
 
         def normalize(value: str | list[str] | None) -> str | list[str] | None:
-            if value is None:  # pragma: no cover
-                return None
             if isinstance(value, list):
-                seen: set[str] = set()
-                result: list[str] = []
-                for v in value:
-                    if isinstance(v, str) and v and v not in seen:
-                        seen.add(v)
-                        result.append(v)
+                result = list(dict.fromkeys(v for v in value if isinstance(v, str) and v))
                 if not result:
                     return None
                 return result[0] if len(result) == 1 else result
             return value or None
 
-        if self.base_class_map and class_name in self.base_class_map:
-            return normalize(self.base_class_map[class_name])
+        mapped, found = mapped_base_class(self.base_class_map, scope)
+        if found:
+            return normalize(mapped)
         if custom_base_path:
+            from datamodel_code_generator.validators import _validate_schema_python_import_path  # noqa: PLC0415
+
+            self._refuse_untrusted_code("customBasePath", custom_base_path)
+            for path in custom_base_path if isinstance(custom_base_path, list) else (custom_base_path,):
+                _validate_schema_python_import_path(path, "customBasePath", self.target_python_version)
             return normalize(custom_base_path)
         return self.base_class or None
 
+    def _refuse_untrusted_code(self, keyword: str, value: object, location: SchemaLocation | None = None) -> None:
+        """Refuse, under --untrusted-input, a schema keyword whose value the generated module imports or evaluates.
+
+        A keyword at ``location`` of a document converted from another format as a whole, such as an XML Schema input,
+        is written by its converter, not taken from the input, and stays. A schema converted inside a document, such as
+        the merged headers of an AsyncAPI message or an embedded XML Schema, holds schema text and does not.
+        """
+        if not self.untrusted_input or (
+            location is not None
+            and cast("SchemaGraphBuilder", self._schema_graph).is_converted(SchemaLocation(location.document, ()))
+        ):
+            return
+        msg = (
+            f"{keyword} {stable_repr(value)} is refused under --untrusted-input: the generated module would import or "
+            "evaluate it as Python code. Remove the keyword from the schema, or generate without --untrusted-input "
+            "when the schema is trusted."
+        )
+        raise Error(msg)
+
     def _get_text_from_url(self, url: str) -> str:
         def fetch(remote_url: str) -> str:
-            from datamodel_code_generator.http import DEFAULT_HTTP_TIMEOUT, _HTTPFetchSession  # noqa: PLC0415
+            from datamodel_code_generator.http import _get_configured_body, _HTTPFetchSession  # noqa: PLC0415
 
             if (session := self._http_fetch_session) is None:
                 self._http_fetch_session = session = _HTTPFetchSession(
                     self.http_backend,
                     response_observer=self._remote_response_observer,
                 )
-            timeout = self.http_timeout if self.http_timeout is not None else DEFAULT_HTTP_TIMEOUT
-            return session.get_body(
-                remote_url,
-                self.http_headers,
-                self.http_ignore_tls,
-                self.http_query_parameters,
-                timeout,
-                allow_private_network=self.allow_private_network,
-                encoding=self.encoding,
-            )
+            return _get_configured_body(remote_url, self, session=session)
 
         return self.remote_text_cache.get_or_put(
             url,
@@ -3140,389 +1832,80 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         """Parse the raw schema source. Must be implemented by subclasses."""
         raise NotImplementedError
 
-    @classmethod
-    def _replace_model_in_list(
-        cls,
-        models: list[DataModel],
-        original: DataModel,
-        replacement: DataModel,
-    ) -> None:
-        """Replace model at its position in list."""
-        # Use direct assignment instead of insert+remove for O(n) instead of O(2n)
-        idx = models.index(original)
-        models[idx] = replacement
-
     def _get_duplicate_root_reference(
         self,
         model: DataModel,
         root_data_type: DataType,
         models_set: set[DataModel],
     ) -> Reference | None:
-        if not (root_reference := root_data_type.reference) or root_data_type.is_dict or root_data_type.is_list:
+        if not (root_reference := root_data_type.reference) or root_data_type in CONTAINERS:
             return None
-        if root_reference.source not in models_set:
+        if root_reference.source not in models_set or (
+            self.config.use_site_models_for_constrained_refs and _has_root_field_constraints(model.fields[0])
+        ):
             return None
         expected_name = self.model_resolver.get_class_name(model.reference.original_name, unique=False).name
         if root_reference.name != expected_name:
             return None
         return root_reference
 
-    def __renders_as_duplicate(
-        self, model: DataModel, original_model: DataModel, shapes: dict[DataModel, _ModelShape]
-    ) -> bool:
-        """Return whether a model renders like the first model of its class name.
-
-        A copy of a schema merged from another document compares with referenced names masked, since the
-        nested models it names only become the shared ones as they collapse in the same pass.
-        """
-        return model.get_dedup_key(model.duplicate_class_name, use_default=False) == original_model.get_dedup_key(
-            original_model.duplicate_class_name, use_default=False
-        ) or (
-            not self._merged_copies.isdisjoint((model, original_model))
-            and _model_shape(model, shapes)[0] == _model_shape(original_model, shapes)[0]
-        )
-
-    def __delete_duplicate_models(self, models: list[DataModel]) -> None:  # noqa: PLR0912
-        if not models:
-            return
-
-        model_class_names: dict[str, DataModel] = {}
-        shapes: dict[DataModel, _ModelShape] = {}
-        model_to_duplicate_models: defaultdict[DataModel, list[DataModel]] = defaultdict(list)
-        # Use set for O(1) membership checks and collect removals for batch processing
-        models_set = set(models)
-        models_to_remove: set[DataModel] = set()
-        reuse_constraint = (
-            self._reuse_optimization_context.allows_model
-            if self._reuse_optimization_context.type_override_model_names
-            else None
-        )
-        for model in models:
-            if model in models_to_remove:  # pragma: no cover
-                continue
-            reuse_allowed = reuse_constraint is None or reuse_constraint(model)
-            if self._is_root_model(model):
-                root_data_type = model.fields[0].data_type
-
-                # backward compatible
-                # Remove duplicated root model
-                if reuse_allowed and (
-                    root_reference := self._get_duplicate_root_reference(model, root_data_type, models_set)
-                ):
-                    self.generation_store.redirect_reference_users(model.reference, root_reference)
-                    models_to_remove.add(model)
-                    self.generation_store.detach_model_data_type_refs(model)
-                    continue
-
-                # Remove self from all DataModel children's base_classes
-                for child in model.reference.iter_data_model_children():
-                    self.generation_store.set_base_classes(
-                        child,
-                        [bc for bc in child.base_classes if bc.reference != model.reference],
-                    )
-                    if not child.base_classes:  # pragma: no cover
-                        self.generation_store.reset_base_classes(child)
-
-            class_name = model.duplicate_class_name or model.class_name
-            if (
-                reuse_allowed
-                and (original_model := model_class_names.get(class_name)) is not None
-                and self._reuse_optimization_context.allows_model(original_model)
-                and self.__renders_as_duplicate(model, original_model, shapes)
-            ):
-                if _referenced_models_match(original_model, model, shapes):
-                    model_to_duplicate_models[original_model].append(model)
-                continue
-            model_class_names[class_name] = model
-        for model, duplicate_models in model_to_duplicate_models.items():
-            for duplicate_model in duplicate_models:
-                self.generation_store.redirect_reference_users(duplicate_model.reference, model.reference)
-                # Deduplicate base_classes in all DataModel children
-                for child in duplicate_model.reference.iter_data_model_children():
-                    self.generation_store.set_base_classes(
-                        child,
-                        {f"{c.module_name}.{c.type_hint}": c for c in child.base_classes}.values(),
-                    )
-                models_to_remove.add(duplicate_model)
-
-        if self.reuse_model and self.collapse_reuse_models:
-            max_iterations, iteration = len(models), 0
-            while True:
-                iteration += 1
-                if iteration > max_iterations:  # pragma: no cover
-                    msg = f"Deduplication exceeded max iterations ({max_iterations})"
-                    raise RuntimeError(msg)
-
-                shapes.clear()
-                content_key_to_models: dict[tuple[Any, ...], list[DataModel]] = defaultdict(list)
-                for model in self._reuse_optimization_context.eligible_models(models):
-                    if model in models_to_remove or self._is_root_model(model):
-                        continue
-                    model._dedup_key_cache.clear()  # noqa: SLF001
-                    content_key_to_models[model.get_dedup_key(None, use_default=True)].append(model)
-
-                if not (
-                    duplicates := [
-                        (canonical, dup)
-                        for group in content_key_to_models.values()
-                        if len(group) > 1
-                        for canonical, dup in _iter_matching_duplicates(group, shapes)
-                        if dup not in models_to_remove
-                    ]
-                ):
-                    break
-
-                for canonical, duplicate in duplicates:
-                    self.generation_store.redirect_reference_users(duplicate.reference, canonical.reference)
-                    for child in duplicate.reference.iter_data_model_children():
-                        self.generation_store.set_base_classes(
-                            child,
-                            {id(c.reference): c for c in child.base_classes}.values(),
-                        )
-                    models_to_remove.add(duplicate)
-
-        # Batch removal: O(n) instead of O(n²)
-        if models_to_remove:
-            models[:] = [m for m in models if m not in models_to_remove]
-
-    def __replace_duplicate_name_in_module(self, models: list[DataModel]) -> None:
-        """Make class names unique within a module.
-
-        Renames change the rendered type hints of referencing models, so cached dedup keys of the
-        module are dropped whenever a model is renamed.
-        """
-        scoped_model_resolver = ModelResolver(
-            exclude_names={i.alias or i.import_ for m in models for i in m.imports},
-            duplicate_name_suffix="Model",
-            custom_class_name_generator=(lambda name: name) if self.custom_class_name_generator else None,
-        )
-
-        model_names: dict[str, DataModel] = {}
-        renamed = False
-        for model in models:
-            class_name: str = model.class_name
-            generated_name: str = scoped_model_resolver.add(
-                [model.path],
-                class_name,
-                unique=True,
-                class_name=True,
-                preserve_class_name=self._should_preserve_explicit_root_class_name(class_name),
-            ).name
-            if class_name != generated_name:
-                model.class_name = generated_name
-                renamed = True
-            model_names[model.class_name] = model
-
-        for model in models:
-            duplicate_name = model.duplicate_class_name
-            # check only first desired name
-            if duplicate_name and duplicate_name not in model_names:
-                del model_names[model.class_name]
-                model.class_name = duplicate_name
-                model_names[duplicate_name] = model
-                renamed = True
-
-        if not renamed:
-            return
-        for model in models:
-            model.invalidate_render_caches()
-
-    def __change_from_import(  # noqa: PLR0913
-        self,
-        models: list[DataModel],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        *,
-        init: bool,
-        internal_modules: set[tuple[str, ...]] | None = None,
-        model_path_to_module_name: dict[str, str] | None = None,
-    ) -> None:
-        model_paths = {model.path for model in models}
-        internal_modules = internal_modules or set()
-        model_path_to_module_name = model_path_to_module_name or {}
-
-        for model in models:
-            scoped_model_resolver.add([model.path], model.class_name)
-        for model in models:
-            before_import = model.imports
-            imports.append(before_import)
-            current_module_name = _get_model_module_name(model, model_path_to_module_name)
-            # Some imports are derived from type hints, so aliases can affect them.
-            import_sensitive_alias_changed = False
-            for data_type in model.all_data_types:
-                match data_type.reference:
-                    case None:
-                        continue
-                    case reference if reference.path in model_paths:
-                        continue
-                    case reference:
-                        pass
-
-                if alias := self.__register_reference_import(
-                    reference,
-                    current_module_name,
-                    _get_data_type_target_full_name(data_type, reference, model_path_to_module_name),
-                    imports,
-                    scoped_model_resolver,
-                    init=init,
-                    internal_modules=internal_modules,
-                    base_class=isinstance(data_type, BaseClassDataType),
-                ):
-                    data_type.alias = alias
-                    import_sensitive_alias_changed = True
-            if import_sensitive_alias_changed:  # pragma: no cover
-                model.clear_imports_cache()
-                after_import = model.imports
-                if before_import != after_import:
-                    imports.remove(before_import)
-                    imports.append(after_import)
-
-    def __register_reference_import(  # noqa: PLR0913
-        self,
-        reference: Reference,
-        current_module_name: str,
-        target_full_name: str,
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        *,
-        init: bool,
-        internal_modules: set[tuple[str, ...]],
-        base_class: bool = False,
-    ) -> str | None:
-        """Import a reference from another module and return its expression when it is not the class name."""
-        name = reference.short_name
-        if base_class:
-            left, right = relative(current_module_name, target_full_name)
-            from_ = (
-                left
-                if is_ancestor_package_reference(current_module_name, target_full_name)
-                else (f"{left}{right}" if left.endswith(".") else f"{left}.{right}")
-            )
-            import_ = name
-            full_path = from_, import_
-        else:
-            from_, import_ = full_path = relative(current_module_name, target_full_name)
-            if imports.use_exact:
-                from_, import_ = full_path = _resolve_exact_import(
-                    current_module_name,
-                    target_full_name,
-                    from_,
-                    import_,
-                    name,
-                )
-            import_ = import_.replace("-", "_")
-            current_module_path = tuple(current_module_name.split(".")) if current_module_name else ()
-            if (  # pragma: no cover
-                len(current_module_path) > 1 and current_module_path[-1].count(".") > 0 and not self.treat_dot_as_module
-            ):
-                rel_path_depth = current_module_path[-1].count(".")
-                from_ = from_[rel_path_depth:]
-
-            ref_module = tuple(target_full_name.split(".")[:-1])
-
-            is_module_class_collision = ref_module and import_ == name and ref_module[-1] == import_
-
-            if from_ and not imports.use_exact and (ref_module in internal_modules or is_module_class_collision):
-                from_ = f"{from_}{import_}" if from_.endswith(".") else f"{from_}.{import_}"
-                import_ = name
-                full_path = from_, import_
-
-        alias = scoped_model_resolver.add(full_path, import_).name
-        expression = None
-        if from_ and import_ and alias != name:
-            expression = alias if name == import_ else f"{alias}.{name}"
-        if init and not target_full_name.startswith(current_module_name + "."):
-            from_ = "." + from_
-        imports.append(
-            Import(
-                from_=from_,
-                import_=import_,
-                alias=alias,
-                reference_path=reference.path,
+    def _model_shapes(self, row: ShapeRow) -> ModelShapes[DataModel, Reference]:
+        """Return the keys of one comparison pass of the dedup or reuse user of a row."""
+        return ModelShapes(
+            row,
+            _ModelShapeSource(
+                self.target_python_version,
+                self._naming_plan,
+                unique_items=self.use_unique_items_as_set and self.use_unique_items_as_set_by_value,
+                numbered_variant_name=(
+                    self._numbered_rw_variant_name if self.dedupe_numbered_request_response_variants else None
+                ),
             ),
+            self._tag_plan.reuse_snapshot,
         )
-        return expression
 
-    def __import_enum_member_literal_classes(
-        self,
-        contexts: list[ModuleContext],
-        *,
-        internal_modules: set[ModulePath],
-        model_path_to_module_name: dict[str, str],
-    ) -> None:
-        """Import enum classes that discriminator literals render outside the enum module."""
-        if not self.use_enum_values_in_discriminator:
-            return
-        for ctx in contexts:
-            model_paths = {model.path for model in ctx.models}
-            for model in ctx.models:
-                for data_type in model.all_data_types:
-                    match data_type._enum_member_literal_reference:  # noqa: SLF001
-                        case None:
-                            continue
-                        case reference if data_type.alias or reference.path in model_paths:
-                            continue
-                        case reference:
-                            pass
+    def _numbered_rw_variant_name(self, reference: Reference) -> str:
+        """Return the name a read or write variant of a numbered model was numbered from, else ``""``.
 
-                    enum_module_name = _get_model_module_name(
-                        cast("DataModel", reference.source), model_path_to_module_name
-                    )
-                    enum_class = (
-                        self.__register_reference_import(
-                            reference,
-                            _get_model_module_name(model, model_path_to_module_name),
-                            f"{enum_module_name}.{reference.short_name}" if enum_module_name else reference.short_name,
-                            ctx.imports,
-                            ctx.scoped_model_resolver,
-                            init=ctx.is_init,
-                            internal_modules=internal_modules,
-                        )
-                        or reference.short_name
-                    )
-                    data_type.enum_member_literals = [
-                        (enum_class, member) for _, member in data_type.enum_member_literals
-                    ]
-
-    @classmethod
-    def __extract_inherited_enum(cls, models: list[DataModel]) -> None:
-        for model in models.copy():
-            if model.fields:
-                continue
-            enums: list[Enum] = []
-            for base_model in model.base_classes:
-                if not base_model.reference:
-                    continue
-                source_model = base_model.reference.source
-                if isinstance(source_model, Enum):
-                    enums.append(source_model)
-            if enums:
-                merged_enum = enums[0].__class__(
-                    fields=[f for e in enums for f in e.fields],
-                    description=model.description,
-                    reference=model.reference,
-                )
-                cls._replace_model_in_list(models, model, merged_enum)
+        It is the name the variant reference holds where its model was not numbered: that of the variant of the name
+        the model was numbered from (``Page1Request`` of ``Page1``, numbered from ``Page``, was numbered from
+        ``PageRequest``), as ``_rw_split.get_rw_model_variant_reference`` names it.
+        ``--dedupe-numbered-request-response-variants`` deduplicates the variant by it, as a numbered model by the name
+        it asked for.
+        """
+        resolver = self.model_resolver
+        if (
+            (variant := _rw_variant_of(reference.path)) is None
+            or (base := resolver.references.get(variant[0])) is None
+            or not (asked := self._naming_plan.reference_base_of(base))
+        ):
+            return ""
+        return resolver.get_valid_field_name(
+            rw_variant_class_name(resolver, asked, _rw_suffix(variant[1]), unique=False), model_type=ModelType.CLASS
+        )
 
     def _create_discriminator_data_type(
         self,
         enum_source: Enum | None,
         discriminator_values: list[DiscriminatorValue],
-        discriminator_model: DataModel,  # noqa: ARG002
+        discriminator_model: DataModel,
         imports: Imports,  # noqa: ARG002
     ) -> DataType:
         """Create a data type for discriminator field, using enum literals if available."""
         if enum_source:
             if self.use_enum_values_in_discriminator:
                 enum_class_name = enum_source.reference.short_name
-                enum_member_literals: list[tuple[str, str]] = []
-                for value in discriminator_values:
-                    member = enum_source.find_member(value, coerce_strings=True)
-                    if member and member.field.name:
-                        enum_member_literals.append((enum_class_name, member.field.name))
-                    else:  # pragma: no cover
-                        enum_member_literals.append((enum_class_name, _semantic_value_text(value)))
-                data_type = self.data_type(enum_member_literals=enum_member_literals)
+                members = [
+                    member
+                    for member in enum_discriminator_members(enum_source, discriminator_values).members
+                    if member.field.name
+                ]
+                data_type = self.data_type(
+                    enum_member_literals=[(enum_class_name, cast("str", member.field.name)) for member in members],
+                    enum_member_tag_values=tuple(member.value for member in members)
+                    if writes_member_values(discriminator_model, enum_source)
+                    else (),
+                )
                 data_type._set_enum_member_literal_reference(enum_source.reference)  # noqa: SLF001
             else:
                 data_type = self.data_type(
@@ -3536,1682 +1919,57 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
 
     @staticmethod
     def _get_enum_discriminator_literal(enum_source: Enum, value: DiscriminatorValue) -> DiscriminatorValue:
-        member = enum_source.find_member(value, coerce_strings=True)
-        if not member:
-            return value
+        return enum_discriminator_literal(enum_source, value)
 
-        member_value = member.value
-        if isinstance(member_value, (str, int, bool)):
-            return member_value
-        return value
+    def _variant_tags(
+        self, property_name: str, mapping: dict[str, str], members: Sequence[DataType]
+    ) -> Iterator[tuple[DataModel, list[DiscriminatorValue]]]:
+        """Yield the variants of a union that declares a discriminator with their tags, read after L7.
 
-    def __set_force_optional_discriminator_literal_default(
-        self,
-        model: DataModel,
-        discriminator_field: DataModelFieldBase,
-        literal: DiscriminatorValue | Member,
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        """Keep Pydantic v2 single-literal discriminator fields valid when forced optional."""
-        if not self.force_optional_for_required_fields or not discriminator_field.SUPPORTS_DISCRIMINATOR:
-            return
-
-        discriminator_field.default = literal
-        discriminator_field.required = False
-        discriminator_field.nullable = False
-        _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def _get_discriminator_field_name(
-        self, data_types: Iterable[DataType], property_name: str, default_name: str
-    ) -> str:
-        """Resolve the shared Python field name without changing wire aliases."""
-        common_name: str | None = None
-        for data_type, _, _ in _iter_discriminator_data_types(data_types):
-            if not data_type.reference:
-                continue
-            variant = cast("DataModel", data_type.reference.source)
-            for variant_field in chain(variant.fields, variant.iter_all_fields()):
-                if property_name == variant_field.original_name or (
-                    variant_field.original_name is None and default_name == variant_field.name
-                ):
-                    variant_name = variant_field.name
-                    break
-            else:
-                variant_name, _ = self.model_resolver.get_valid_field_name_and_alias(
-                    property_name, model_type=self.field_name_model_type, class_name=variant.class_name
-                )
-            if common_name is not None and common_name != variant_name:
-                msg = (
-                    f"Discriminator {property_name!r} resolves to different field names "
-                    f"{common_name!r} and {variant_name!r}; use the same alias for all variants."
-                )
-                raise Error(msg)
-            common_name = variant_name
-        return common_name or default_name
-
-    def __apply_discriminator_type(  # noqa: PLR0912, PLR0914, PLR0915
-        self,
-        models: list[DataModel],
-        imports: Imports,
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        for model in models:  # noqa: PLR1702
-            for field in model.fields:
-                match field.extras.get("discriminator"):
-                    case {"propertyName": str() as property_name} as discriminator if property_name:
-                        pass
-                    case _:
-                        continue
-                field_name, alias = self.model_resolver.get_valid_field_name_and_alias(
-                    field_name=property_name, model_type=self.field_name_model_type
-                )
-                discriminator["propertyName"] = field_name
-                mapping = discriminator.get("mapping", {})
-                # Any type cannot be a discriminated union variant (Pydantic v2 rejects it)
-                has_any_variant = any(_is_any_variant(dt) for dt in field.data_type.data_types)
-                if has_any_variant:  # pragma: no cover
-                    _remove_discriminator(field)
-                    _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-                    continue
-                if not _discriminator_variants_are_valid(
-                    field.data_type.data_types,
-                    field_name,
-                    mapping,
-                    original_name=property_name if field.SUPPORTS_DISCRIMINATOR else None,
-                ):
-                    _remove_discriminator(field)
-                    _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-                    continue
-
-                if field.SUPPORTS_DISCRIMINATOR:
-                    field_name = self._get_discriminator_field_name(
-                        field.data_type.data_types, property_name, field_name
-                    )
-                    discriminator["propertyName"] = field_name
-                    if field_name != property_name and alias is None:
-                        alias = property_name
-
-                for data_type in field.data_type.data_types:
-                    if not data_type.reference:  # pragma: no cover
-                        continue
-                    discriminator_model = data_type.reference.source
-                    if (
-                        not isinstance(discriminator_model, DataModel)
-                        or not discriminator_model.SUPPORTS_DISCRIMINATOR
-                        or _is_discriminator_wrapper(discriminator_model)
-                    ):  # pragma: no cover
-                        continue
-
-                    # A resolved Python name can equal a different field's wire name.
-                    discriminator_values = _get_discriminator_values(
-                        discriminator_model,
-                        field_name,
-                        mapping,
-                        field_name_mode="resolved" if field.SUPPORTS_DISCRIMINATOR else "either",
-                    )
-                    has_one_literal = False
-                    for discriminator_field in discriminator_model.fields:
-                        if discriminator_field.name != field_name and (
-                            field.SUPPORTS_DISCRIMINATOR or discriminator_field.original_name != field_name
-                        ):
-                            continue
-                        const_value = discriminator_field.extras.get("const")
-                        expected_value = discriminator_values[0] if discriminator_values else None
-
-                        const_match = const_value is not None and const_value == expected_value
-
-                        if (
-                            len(literals := discriminator_field.data_type.literals) == 1
-                            and (literal := literals[0]) == expected_value
-                        ):
-                            has_one_literal = True
-                            match discriminator_model:
-                                case _ if discriminator_model.REQUIRES_TAGGED_UNION_DISCRIMINATOR:  # pragma: no cover
-                                    discriminator_model.apply_discriminator_tag(
-                                        discriminator_field,
-                                        field_name,
-                                        expected_value,
-                                    )
-                                    _clear_model_imports_cache_if_retained(
-                                        discriminator_model, can_retain_cache=can_retain_cache
-                                    )
-                                case _:
-                                    self.__set_force_optional_discriminator_literal_default(
-                                        discriminator_model,
-                                        discriminator_field,
-                                        literal,
-                                        can_retain_cache=can_retain_cache,
-                                    )
-                            # Found the discriminator field, no need to keep looking
-                            break
-
-                        # For msgspec with const value but no literal (type: string + const case)
-                        if const_match and discriminator_model.REQUIRES_TAGGED_UNION_DISCRIMINATOR:  # pragma: no cover
-                            has_one_literal = True
-                            discriminator_model.apply_discriminator_tag(
-                                discriminator_field,
-                                field_name,
-                                const_value,
-                            )
-                            _clear_model_imports_cache_if_retained(
-                                discriminator_model, can_retain_cache=can_retain_cache
-                            )
-                            break
-
-                        enum_source = discriminator_field.data_type.find_source(Enum)
-                        if self.use_enum_values_in_discriminator:
-                            enum_source = enum_source or _get_enum_from_base(
-                                discriminator_model, field_name, use_field_name=field.SUPPORTS_DISCRIMINATOR
-                            )
-
-                        for field_data_type in discriminator_field.data_type.all_data_types:
-                            if field_data_type.reference:  # pragma: no cover
-                                self.generation_store.detach_data_type_ref(field_data_type)
-
-                        new_discriminator_data_type = self._create_discriminator_data_type(
-                            enum_source,
-                            discriminator_values,
-                            discriminator_model,
-                            imports,
-                        )
-                        self.generation_store.replace_field_type(discriminator_field, new_discriminator_data_type)
-                        discriminator_field.data_type.parent = discriminator_field
-                        discriminator_field.required = True
-                        if (
-                            self.force_optional_for_required_fields
-                            and (
-                                literal_default := _get_single_discriminator_default(
-                                    new_discriminator_data_type,
-                                    enum_source,
-                                    expected_value,
-                                )
-                            )
-                            is not None
-                        ):
-                            self.__set_force_optional_discriminator_literal_default(
-                                discriminator_model,
-                                discriminator_field,
-                                literal_default,
-                                can_retain_cache=can_retain_cache,
-                            )
-                        imports.append(discriminator_field.imports)
-                        has_one_literal = True
-                    if not has_one_literal:
-                        new_data_type = self._create_discriminator_data_type(
-                            _get_enum_from_base(
-                                discriminator_model, field_name, use_field_name=field.SUPPORTS_DISCRIMINATOR
-                            ),
-                            discriminator_values,
-                            discriminator_model,
-                            imports,
-                        )
-                        # Handle multiple aliases (Pydantic v2 AliasChoices)
-                        single_alias, validation_aliases = self._split_field_alias(alias)
-                        self.generation_store.append_field(
-                            discriminator_model,
-                            discriminator_field := self.data_model_field_type(
-                                name=field_name,
-                                data_type=new_data_type,
-                                required=True,
-                                alias=single_alias,
-                                validation_aliases=validation_aliases,
-                                serialization_alias=self.get_serialization_alias(
-                                    property_name, field_name, discriminator_model.name
-                                ),
-                                use_serialization_alias=self.use_serialization_alias,
-                                **self._data_model_field_common_kwargs(),
-                            ),
-                        )
-                        if self.config.aliases:
-                            discriminator_field.__dict__[_ALIAS_RESOLUTION_CLASS_NAME_KEY] = (
-                                discriminator_model.class_name
-                            )
-                            self.model_resolver.prepare_explicit_field_aliases(
-                                [discriminator_field], discriminator_model.reference, self.field_name_model_type
-                            )
-            has_imported_literal = any(import_ == IMPORT_LITERAL for import_ in imports)
-            if has_imported_literal:  # pragma: no cover
-                imports.append(IMPORT_LITERAL)
-
-    @classmethod
-    def _create_set_from_list(cls, data_type: DataType) -> DataType | None:
-        if data_type.is_list:
-            new_data_type = data_type.model_copy()
-            new_data_type.is_list = False
-            new_data_type.is_set = True
-            for data_type_ in new_data_type.data_types:
-                data_type_.parent = new_data_type
-            return new_data_type
-        if data_type.data_types:  # pragma: no cover
-            for nested_data_type in data_type.data_types[:]:
-                set_data_type = cls._create_set_from_list(nested_data_type)
-                if set_data_type:  # pragma: no cover
-                    nested_data_type.swap_with(set_data_type)
-            return data_type
-        return None  # pragma: no cover
-
-    def __replace_unique_list_to_set(self, models: list[DataModel], *, can_retain_cache: bool) -> None:
-        changed = False
-        for model in models:
-            for model_field in model.fields:
-                if not self.use_unique_items_as_set:
-                    continue
-
-                match model_field.constraints:
-                    case ConstraintsBase(unique_items=True) | {"uniqueItems": True}:
-                        pass
-                    case _:
-                        continue
-                set_data_type = self._create_set_from_list(model_field.data_type)
-                if set_data_type:  # pragma: no cover
-                    # Check if default list elements are hashable before converting type
-                    if isinstance(model_field.default, list):
-                        try:
-                            converted_default = set(model_field.default)
-                        except TypeError:
-                            # Keep the unhashable default unchanged. Nested list types may
-                            # already have been converted in place, so invalidate their imports.
-                            _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-                            continue
-                        model_field.default = converted_default
-                    self.generation_store.replace_field_type(model_field, set_data_type)
-                    changed = True
-        if changed and not can_retain_cache:
-            _clear_model_imports_cache(models)
-
-    @classmethod
-    def __collect_set_item_references(cls, models: list[DataModel]) -> set[str]:
-        """Collect reference paths of all types used as set/frozenset items."""
-        references: set[str] = set()
-        for model in models:
-            for field in model.fields:
-                for data_type in field.data_type.all_data_types:
-                    if data_type.is_set or data_type.is_frozen_set:
-                        for item_type in data_type.data_types:
-                            references.update(
-                                nested.reference.path for nested in item_type.all_data_types if nested.reference
-                            )
-        return references
-
-    def __mark_set_item_models_hashable(self, models: list[DataModel]) -> None:
-        """Mark models used as set/frozenset items with hash flag for __hash__ generation."""
-        set_item_references = self.__collect_set_item_references(models)
-        if not set_item_references:
-            return
-        set_item_models = [
-            model for model in models if model.reference.path in set_item_references and not isinstance(model, Enum)
-        ]
-        # User imports may shadow the builtin annotations recognized by the backend.
-        native_hash_paths = (
-            set()
-            if self.config.additional_imports
-            else self.data_model_type.get_native_hash_model_paths(set_item_models)
-        )
-        for model in set_item_models:
-            if model.reference.path in native_hash_paths:
-                continue
-            model.enable_identity_hash()
-
-    @classmethod
-    def __set_reference_default_value_to_field(
-        cls,
-        models: list[DataModel],
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        for model in models:
-            for model_field in model.fields:
-                if not model_field.data_type.reference or model_field.has_default:
-                    continue
-                if (
-                    isinstance(model_field.data_type.reference.source, DataModel)
-                    and model_field.data_type.reference.source.default != UNDEFINED
-                ):
-                    # pragma: no cover
-                    model_field.default = model_field.data_type.reference.source.default
-                    _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def __reuse_model(self, models: list[DataModel], require_update_action_models: list[str]) -> None:
-        if not self.reuse_model or self.reuse_scope == ReuseScope.Tree:
-            return
-        duplicates = []
-        reuse_candidates = (
-            model
-            for model in self._reuse_optimization_context.eligible_models(models.copy())
-            if not (self.collapse_root_models and self._is_root_model(model))
-        )
-        for cached_model, model in _iter_matching_duplicates(reuse_candidates, {}, lambda item: item.get_dedup_key()):
-            cached_model_reference = cached_model.reference
-            if isinstance(model, Enum) or self.collapse_reuse_models:
-                self.generation_store.redirect_model_reference_users(model, models, cached_model_reference)
-                duplicates.append(model)
-            else:
-                inherited_model = model.create_reuse_model(cached_model_reference)
-                self.generation_store.redirect_model_reference_users(model, models, inherited_model.reference)
-                if cached_model_reference.path in require_update_action_models:
-                    add_model_path_to_list(require_update_action_models, inherited_model)
-                self._replace_model_in_list(models, model, inherited_model)
-
-        for duplicate in duplicates:
-            models.remove(duplicate)
-
-    def __find_duplicate_models_across_modules(
-        self,
-        module_models: list[tuple[tuple[str, ...], list[DataModel]]],
-    ) -> list[tuple[tuple[str, ...], DataModel, tuple[str, ...], DataModel]]:
-        """Find duplicate models across all modules by comparing render output, imports and referenced models.
-
-        Type hints render references by name before imports are resolved, so equal render output from
-        different modules can still reference different models that share a name.
+        A union whose field writes ``discriminator=`` selects its variant itself, so none is read there; otherwise each
+        variant takes the tags the tag passes read for it (``declared_variant_tags``).
         """
-        model_modules = {
-            model: module
-            for module, models in module_models
-            for model in self._reuse_optimization_context.eligible_models(models)
-        }
-        return [
-            (model_modules[model], model, model_modules[canonical], canonical)
-            for canonical, model in _iter_matching_duplicates(model_modules, {}, lambda model: model.get_dedup_key())
-        ]
+        if self._tag_capabilities.writes_argument:
+            return iter(())
+        namer = field_namer(self.model_resolver, self.field_name_model_type)
+        return declared_variant_tags(property_name, mapping, members, namer, _modules.tag_reading(self))
 
-    def __validate_shared_module_name(
-        self,
-        module_models: list[tuple[tuple[str, ...], list[DataModel]]],
-    ) -> None:
-        """Validate that the shared module name doesn't conflict with existing modules."""
-        shared_module = self.shared_module_name
-        existing_module_names = {module[0] for module, _ in module_models if module}
-        if shared_module in existing_module_names:
-            msg = (
-                f"Schema file or directory '{shared_module}' conflicts with the shared module name. "
-                f"Use --shared-module-name to specify a different name."
-            )
-            raise Error(msg)
-
-    def __create_shared_module_from_duplicates(  # noqa: PLR0912
-        self,
-        module_models: list[tuple[tuple[str, ...], list[DataModel]]],
-        duplicates: list[tuple[tuple[str, ...], DataModel, tuple[str, ...], DataModel]],
-        require_update_action_models: list[str],
-        reference_models: list[DataModel] | None,
-    ) -> tuple[tuple[str, ...], list[DataModel]]:
-        """Create shared module with canonical models and replace duplicates with inherited models.
-
-        A duplicate that is removed rather than replaced hands every user to the shared model, since
-        users in other modules would otherwise import it from a module that no longer defines it.
-        """
-        shared_module = self.shared_module_name
-
-        shared_models: list[DataModel] = []
-        canonical_to_shared_ref: dict[DataModel, Reference] = {}
-        canonical_models_seen: set[DataModel] = set()
-
-        # Process in order of first appearance in duplicates to ensure stable ordering
-        for _, _, _, canonical in duplicates:
-            if canonical in canonical_models_seen:
-                continue
-            canonical_models_seen.add(canonical)
-            self.generation_store.update_model_reference(canonical, new_file_path=Path(f"{shared_module}.py"))
-            canonical_to_shared_ref[canonical] = canonical.reference
-            shared_models.append(canonical)
-
-        supports_inheritance = self.data_model_type.SUPPORTS_TREE_SCOPE_REUSE_MODEL_INHERITANCE
-
-        module_models_sets: dict[tuple[str, ...], set[DataModel]] = {
-            module: set(models) for module, models in module_models
-        }
-        models_to_remove: dict[tuple[str, ...], set[DataModel]] = defaultdict(set)
-
-        for duplicate_module, duplicate_model, _, canonical_model in duplicates:
-            shared_ref = canonical_to_shared_ref[canonical_model]
-            models_set = module_models_sets.get(duplicate_module)
-            if not models_set or duplicate_model not in models_set:  # pragma: no cover
-                msg = f"Duplicate model {duplicate_model.name} not found in module {duplicate_module}"
-                raise RuntimeError(msg)
-
-            for module, models in module_models:  # pragma: no branch
-                if module != duplicate_module:
-                    continue
-                if isinstance(duplicate_model, Enum) or not supports_inheritance or self.collapse_reuse_models:
-                    self.generation_store.redirect_reference_users(duplicate_model.reference, shared_ref)
-                    models_to_remove[module].add(duplicate_model)
-                else:
-                    inherited_model = duplicate_model.create_reuse_model(shared_ref)
-                    self.generation_store.redirect_model_reference_users(
-                        duplicate_model,
-                        reference_models if reference_models is not None else models,
-                        inherited_model.reference,
-                    )
-                    if shared_ref.path in require_update_action_models:
-                        add_model_path_to_list(require_update_action_models, inherited_model)
-                    self._replace_model_in_list(models, duplicate_model, inherited_model)
-                break
-
-        for canonical in canonical_models_seen:
-            for module, models_set in module_models_sets.items():
-                if canonical in models_set:
-                    models_to_remove[module].add(canonical)
-                    break
-            else:  # pragma: no cover
-                msg = f"Canonical model {canonical.name} not found in any module"
-                raise RuntimeError(msg)
-
-        for module, models in module_models:
-            to_remove = models_to_remove.get(module)
-            if to_remove:
-                models[:] = [m for m in models if m not in to_remove]
-
-        if reference_models is not None:
-            # Relocation can introduce forward references after the initial sort.
-            later_shared_paths: set[str] = set()
-            for model in reversed(shared_models):
-                if self.generation_store.index.reference_classes_for_model(model) & later_shared_paths:
-                    add_model_path_to_list(require_update_action_models, model)
-                later_shared_paths.add(model.path)
-
-        return (shared_module,), shared_models
-
-    def __reuse_model_tree_scope(
-        self,
-        module_models: list[tuple[tuple[str, ...], list[DataModel]]],
-        require_update_action_models: list[str],
-        module_split_mode: ModuleSplitMode | None,
-    ) -> tuple[tuple[str, ...], list[DataModel]] | None:
-        """Deduplicate models across all modules, placing shared models in shared.py."""
-        if not self.reuse_model or self.reuse_scope != ReuseScope.Tree:
-            return None
-
-        duplicates = self.__find_duplicate_models_across_modules(module_models)
-        if not duplicates:
-            return None
-
-        self.__validate_shared_module_name(module_models)
-        # Single-model splitting puts users outside the duplicate's original module.
-        reference_models = (
-            [model for _, models in module_models for model in models]
-            if module_split_mode == ModuleSplitMode.Single
-            else None
-        )
-        return self.__create_shared_module_from_duplicates(
-            module_models, duplicates, require_update_action_models, reference_models
-        )
-
-    def __collapse_root_models(
-        self,
-        models: list[DataModel],
-        unused_models: list[DataModel],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        model_path_to_module_name: dict[str, str] | None = None,
-    ) -> None:
-        if not self.collapse_root_models:
-            return
-
-        with self.generation_store._collapse_root_reference_scope():  # noqa: SLF001
-            self.__collapse_root_models_in_scope(
-                models,
-                unused_models,
-                imports,
-                scoped_model_resolver,
-                model_path_to_module_name,
-            )
-
-    def __collapse_root_models_in_scope(  # noqa: PLR0912, PLR0914, PLR0915
-        self,
-        models: list[DataModel],
-        unused_models: list[DataModel],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        model_path_to_module_name: dict[str, str] | None = None,
-    ) -> None:
-        generation_store = self.generation_store
-        generation_index = generation_store.index
-        circular_root_model_paths = getattr(self, "_circular_root_model_paths", ())
-        is_root_model = self._is_root_model
-
-        for model in models:  # noqa: PLR1702
-            for model_field in model.fields:
-                for data_type in model_field.data_type.all_data_types:
-                    reference = data_type.reference
-                    if not reference or not is_root_model(root_type_model := cast("DataModel", reference.source)):
-                        # If the data type is not a reference, we can't collapse it.
-                        # If it's a reference to a root model type, we don't do anything.
-                        continue
-
-                    # Use root-type as model_field type
-                    if not root_type_model.fields:
-                        continue
-                    root_type_field = root_type_model.fields[0]
-
-                    if root_type_model.path in circular_root_model_paths:
-                        # A circular root model cannot be fully inlined; keep it named.
-                        continue
-
-                    # These runtime rules are owned by the referenced root model;
-                    # replacing it with the raw type would discard its validator.
-                    if root_type_model.has_runtime_object_validation:
-                        continue
-
-                    root_constraints = root_type_field.constraints
-                    if not self.field_constraints and _has_preservable_root_constraints(root_type_model):
-                        # Constraints can live on a nested array/union type alias.
-                        # Flattening this wrapper would silently discard them.
-                        continue
-                    if isinstance(root_constraints, ConstraintsBase) and root_constraints.has_constraints:
-                        if root_type_field.data_type.is_dict or root_type_field.data_type.is_mapping:
-                            continue
-                        if self.field_constraints and any(
-                            data_type.is_dict or data_type.is_union or data_type.is_list
-                            for data_type in model_field.data_type.all_data_types
-                        ):
-                            continue
-
-                    if root_type_field.data_type.reference:
-                        if self.collapse_root_models_name_strategy is None:
-                            continue
-
-                        inner_reference = root_type_field.data_type.reference
-                        inner_model = cast("DataModel", inner_reference.source)
-
-                        if self.collapse_root_models_name_strategy == CollapseRootModelsNameStrategy.Parent:
-                            root_model_wrappers, direct_refs = generation_index.root_collapse_reference_usage(
-                                inner_reference,
-                                excluded_model=root_type_model,
-                                is_root_model=is_root_model,
-                            )
-
-                            if len(root_model_wrappers) > 1:
-                                warn(
-                                    f"Cannot apply 'parent' strategy for '{inner_model.class_name}' - "
-                                    f"it is referenced by multiple root models: "
-                                    f"{[m.class_name for m in root_model_wrappers]}. Skipping collapse.",
-                                    stacklevel=2,
-                                )
-                                continue
-
-                            if direct_refs:
-                                warn(
-                                    f"Cannot apply 'parent' strategy for '{inner_model.class_name}' - "
-                                    f"it is directly referenced by non-wrapper models. Skipping collapse.",
-                                    stacklevel=2,
-                                )
-                                continue
-
-                            generation_store.update_model_reference(
-                                inner_model,
-                                class_name=root_type_model.class_name,
-                                reference_name=root_type_model.class_name,
-                                new_path=root_type_model.reference.path,
-                            )
-
-                        if (
-                            has_remaining_root_references := generation_store._root_collapse_has_data_type_references(  # noqa: SLF001
-                                root_type_model.reference,
-                                excluded_data_type=data_type,
-                            )
-                        ) is None:
-                            has_remaining_root_references = generation_index.has_data_type_references_other_than(
-                                root_type_model.reference,
-                                data_type,
-                            )
-                        generation_store.collapse_root_data_type(data_type, inner_reference)
-
-                        imports.remove_referenced_imports(root_type_model.path)
-                        if not has_remaining_root_references:
-                            unused_models.append(root_type_model)
-
-                        continue
-
-                    # set copied data_type
-                    source_module_name = _get_model_module_name(root_type_model, model_path_to_module_name)
-                    target_module_name = _get_model_module_name(model, model_path_to_module_name)
-                    copied_data_type = (
-                        self._copy_model_type(root_type_field.data_type)
-                        if source_module_name != target_module_name
-                        else root_type_field.data_type.model_copy()
-                    )
-                    if (
-                        has_remaining_root_references := generation_store._root_collapse_has_data_type_references(  # noqa: SLF001
-                            root_type_model.reference,
-                            excluded_data_type=data_type,
-                        )
-                    ) is None:
-                        has_remaining_root_references = generation_index.has_data_type_references_other_than(
-                            root_type_model.reference,
-                            data_type,
-                        )
-
-                    replacement_context = None
-                    if isinstance(field_ := data_type.parent, self.data_model_field_type):
-                        # for field
-                        # override empty field by root-type field
-                        model_field.extras = {
-                            **root_type_field.extras,
-                            **model_field.extras,
-                        }
-                        if root_type_field.runtime_expression_imports:
-                            model_field._set_runtime_expression_imports(  # noqa: SLF001
-                                (
-                                    *model_field.runtime_expression_imports,
-                                    *runtime_expression_imports(model_field.extras),
-                                )
-                            )
-                        model_field.process_const()
-
-                        if self.field_constraints:
-                            model_field.constraints = ConstraintsBase.merge_constraints(
-                                root_type_field.constraints, model_field.constraints
-                            )
-
-                        replacement_context = generation_store._replace_data_type_and_detach_data_type_ref(  # noqa: SLF001
-                            data_type,
-                            copied_data_type,
-                            owner=field_,
-                            replacement_kind="field",
-                        )
-
-                    elif isinstance(parent_data_type := data_type.parent, DataType) and parent_data_type.is_list:
-                        if self.field_constraints:
-                            model_field.constraints = ConstraintsBase.merge_constraints(
-                                root_type_field.constraints, model_field.constraints
-                            )
-                        discriminator = root_type_field.extras.get("discriminator")
-                        if discriminator and root_type_field.SUPPORTS_DISCRIMINATOR:
-                            has_any_variant = any(_is_any_variant(dt) for dt in copied_data_type.data_types)
-                            if not has_any_variant:  # pragma: no branch
-                                prop_name = (
-                                    discriminator.get("propertyName")
-                                    if isinstance(discriminator, dict)
-                                    else discriminator
-                                )
-                                mapping = discriminator.get("mapping", {}) if isinstance(discriminator, dict) else {}
-                                field_name, _ = self.model_resolver.get_valid_field_name_and_alias(
-                                    field_name=prop_name,
-                                    model_type=self.field_name_model_type,
-                                )
-                                if _discriminator_variants_are_valid(
-                                    copied_data_type.data_types,
-                                    field_name,
-                                    mapping,
-                                ):
-                                    copied_data_type.discriminator = field_name
-                        replacement_context = generation_store._replace_data_type_and_detach_data_type_ref(  # noqa: SLF001
-                            data_type,
-                            copied_data_type,
-                            owner=parent_data_type,
-                            replacement_kind="nested",
-                        )
-
-                    elif isinstance(parent_data_type := data_type.parent, DataType):
-                        # for data_type
-                        replacement_context = generation_store._replace_data_type_and_detach_data_type_ref(  # noqa: SLF001
-                            data_type,
-                            copied_data_type,
-                            owner=parent_data_type,
-                            replacement_kind="nested",
-                        )
-                    else:  # pragma: no cover
-                        continue
-
-                    if replacement_context is None:  # pragma: no cover
-                        continue
-                    with replacement_context:
-                        for d in copied_data_type.all_data_types:
-                            _register_data_type_import(
-                                d,
-                                model,
-                                imports,
-                                scoped_model_resolver,
-                                model_path_to_module_name,
-                            )
-
-                        original_field = get_most_of_parent(data_type, DataModelFieldBase)
-                        if original_field:  # pragma: no cover
-                            # TODO: Improve detection of reference type
-                            # Use list instead of set because Import is not hashable
-                            excluded_imports = [IMPORT_OPTIONAL, IMPORT_UNION]
-                            field_imports = [i for i in original_field.imports if i not in excluded_imports]
-                            imports.append(field_imports)
-
-                    imports.remove_referenced_imports(root_type_model.path)
-                    if not has_remaining_root_references:
-                        unused_models.append(root_type_model)
-
-    def __set_circular_root_model_paths(
-        self,
-        module_models: ModuleModels,
-        *,
-        require_dict_key_edge: bool = False,
-    ) -> None:
-        """Cache root-model paths in circular components before collapsing them."""
-        root_models = {
-            model.path: model for _, models in module_models for model in models if self._is_root_model(model)
-        }
-        graph: ModuleGraph = {
-            (path,): {
-                (reference_path,)
-                for reference_path in self.generation_store.index.reference_classes_for_model_including_dict_keys(model)
-                if reference_path in root_models
-            }
-            for path, model in root_models.items()
-        }
-        circular_components = find_circular_sccs(graph)
-        if not require_dict_key_edge:
-            self._circular_root_model_paths = frozenset(
-                path for component in circular_components for (path,) in component
-            )
-            return
-
-        dict_key_edges = {path: self.__root_dict_key_reference_paths(model) for path, model in root_models.items()}
-        circular_paths = {path for path in root_models if (path,) in graph[path,]}
-        for component in circular_components:
-            component_paths = {path for (path,) in component}
-            if any(dict_key_edges[path] & component_paths for path in component_paths):
-                circular_paths.update(component_paths)
-        self._circular_root_model_paths = frozenset(circular_paths)
-
-    def __root_dict_key_reference_paths(self, model: DataModel) -> set[str]:  # noqa: PLR6301
-        """Return model-reference paths reached through mapping-key annotations."""
-        reference_paths: set[str] = set()
-        data_types = [field.data_type for field in model.fields]
-        seen_data_types: set[int] = set()
-        while data_types:
-            data_type = data_types.pop()
-            if id(data_type) in seen_data_types:  # pragma: no cover - parser-owned DataType graphs are trees
-                continue
-            seen_data_types.add(id(data_type))
-            if (dict_key := data_type.dict_key) is not None:
-                if dict_key.reference:
-                    reference_paths.add(dict_key.reference.path)
-                data_types.append(dict_key)
-            data_types.extend(data_type.data_types)
-        return reference_paths
-
-    def __set_default_enum_member(
-        self,
-        models: list[DataModel],
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        """Convert matching defaults to enum members while preserving unmatched list values."""
-        if not self.set_default_enum_member and DefaultValueType.Enum not in self.deserialize_default_value_types:
-            return
-        for model in models:
-            for model_field in model.fields:
-                if model_field.default is None:
-                    continue
-                default = model_field.default
-                enum_members: list[Any] | None = None
-                for data_type in model_field.data_type.all_data_types:
-                    if (reference := data_type.reference) is None:
-                        continue
-                    if not isinstance(enum_source := reference.source, Enum):
-                        continue
-                    match default:
-                        case list():
-                            enum_members = _replace_default_enum_list_members(
-                                default,
-                                enum_source,
-                                data_type.alias,
-                                enum_members,
-                            )
-                        case _:
-                            if (enum_member := enum_source.find_member(default)) is None:
-                                continue
-                            default = enum_member
-                            if data_type.alias:
-                                enum_member.alias = data_type.alias
-                            break
-                default = enum_members or default
-                if default is model_field.default:
-                    continue
-                model_field.default = default
-                _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def __set_validate_default_on_fields(
-        self,
-        models: list[DataModel],
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        """Set validate_default=True on fields with structured defaults needing validation."""
-        deserialized_default = False
-        for model in models:
-            if isinstance(model, Enum):
-                continue
-            for model_field in model.fields:
-                if model_field.required and not model_field.use_default_with_required:
-                    continue
-                if model_field.default is None or model_field.default is UNDEFINED:
-                    continue
-                if isinstance(model_field.default, Member):
-                    continue
-                deserialized_default = (
-                    self.__deserialize_default_value(
-                        model,
-                        model_field,
-                        can_retain_cache=can_retain_cache,
-                    )
-                    or deserialized_default
-                )
-                if (
-                    _needs_validate_default(model_field.data_type)
-                    and model_field.enable_structured_default_validation()
-                ):
-                    _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-        if deserialized_default:
-            self.__normalize_default_value_constraints(models)
-
-    def __normalize_default_value_constraints(self, models: list[DataModel]) -> bool:
-        """Keep backend-declared runtime constraint values structured until alias resolution."""
-        from decimal import Decimal  # noqa: PLC0415
-
-        normalized = False
-        for model, _, data_type in iter_models_field_data_types(models):
-            if (
-                not model.SUPPORTS_DESERIALIZED_DEFAULT_VALUES
-                or not data_type.kwargs
-                or (resolved := self.__resolve_default_value_descriptor(data_type)) is None
-            ):
-                continue
-            annotation_import, descriptor = resolved
-            if not descriptor.normalize_constraints or self.__has_import_override(
-                annotation_import, descriptor.constructor_import
-            ):
-                continue
-            if descriptor.recipe is not DefaultValueRecipe.Decimal:  # pragma: no cover - future backend recipe
-                continue
-            kwargs = data_type.kwargs
-            for key, value in kwargs.items():
-                if not isinstance(value, Decimal):
-                    continue
-                if kwargs is data_type.kwargs:
-                    kwargs = kwargs.copy()
-                kwargs[key] = PythonRuntimeExpression.from_import_call(
-                    descriptor.constructor_import,
-                    repr(str(value)),
-                    value=str(value),
-                )
-            if kwargs is data_type.kwargs:
-                continue
-            data_type.kwargs = kwargs
-            runtime_imports = data_type.runtime_expression_imports
-            data_type._set_runtime_expression_imports((*runtime_imports, descriptor.constructor_import))  # noqa: SLF001
-            self._register_runtime_expression()
-            normalized = True
-        return normalized
-
-    def __resolve_default_value_descriptor(self, data_type: DataType) -> tuple[Import, DefaultValueDescriptor] | None:
-        """Return a backend-declared scalar descriptor and its emitted annotation import."""
-        if (scalar_data_type := _resolve_default_scalar_data_type(data_type)) is None:
-            return None
-        if (annotation_import := scalar_data_type.import_) is None:
-            return None
-        if (descriptor := self.data_type_manager.get_default_value_descriptor(scalar_data_type)) is None:
-            return None
-        return annotation_import, descriptor
-
-    def __deserialize_default_value(
-        self,
-        model: DataModel,
-        field: DataModelFieldBase,
-        *,
-        can_retain_cache: bool,
-    ) -> bool:
-        """Deserialize one backend-declared scalar default or record its warning."""
-        if (
-            not model.SUPPORTS_DESERIALIZED_DEFAULT_VALUES
-            or field.has_default_factory
-            or isinstance(field.default, (PythonCode, PythonRuntimeExpression))
-        ):
-            return False
-        if (resolved := self.__resolve_default_value_descriptor(field.data_type)) is None:
-            return False
-        annotation_import, descriptor = resolved
-        if self.__has_import_override(annotation_import, descriptor.constructor_import):
-            return False
-        match descriptor.recipe:
-            case DefaultValueRecipe.Decimal:
-                return self.__deserialize_decimal_default(
-                    model,
-                    field,
-                    descriptor,
-                    can_retain_cache=can_retain_cache,
-                )
-        return False  # pragma: no cover - future backend recipe
-
-    def __deserialize_decimal_default(
-        self,
-        model: DataModel,
-        field: DataModelFieldBase,
-        descriptor: DefaultValueDescriptor,
-        *,
-        can_retain_cache: bool,
-    ) -> bool:
-        """Deserialize one Decimal recipe after backend classification."""
-        default_type = type(field.default)
-        if default_type.__module__ == "decimal" and default_type.__name__ == "Decimal":
-            # Retain the constructor identity for alias resolution.
-            value = str(field.default)
-        elif descriptor.option_kind not in self.deserialize_default_value_types:
-            self.__record_decimal_default_warning(model, field)
-            return False
-        else:
-            from decimal import Decimal, InvalidOperation  # noqa: PLC0415
-
-            try:
-                value = str(Decimal(str(field.default)))
-            except (InvalidOperation, TypeError, ValueError):
-                self.__record_decimal_default_warning(model, field)
-                return False
-        field.default = PythonRuntimeExpression.from_import_call(
-            descriptor.constructor_import, repr(value), value=value
-        )
-        field._set_runtime_expression_imports((descriptor.constructor_import,))  # noqa: SLF001
-        self._register_runtime_expression()
-        _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-        return True
-
-    def __has_import_override(self, *imports: Import) -> bool:
-        """Avoid changing generated defaults when an import policy redirects their bindings."""
-        if not self._import_overrides:
-            return False
-        return any(self._import_overrides.get(import_.import_, import_.from_) != import_.from_ for import_ in imports)
-
-    def __record_decimal_default_warning(self, model: DataModel, field: DataModelFieldBase) -> None:
-        """Record a bounded example set without retaining every affected field."""
-        self._decimal_default_warning_count += 1
-        examples = self._decimal_default_warning_examples
-        if examples is None:
-            self._decimal_default_warning_examples = [f"{model.class_name}.{field.name or '<root>'}"]
-        elif len(examples) < _DECIMAL_WARNING_EXAMPLE_LIMIT:
-            examples.append(f"{model.class_name}.{field.name or '<root>'}")
-
-    def __warn_about_decimal_defaults(self) -> None:
-        """Emit one actionable warning for all Decimal defaults in this generation."""
-        if not (count := self._decimal_default_warning_count):
-            return
-        examples = ", ".join(self._decimal_default_warning_examples or ())
-        remainder = (
-            f" and {count - len(self._decimal_default_warning_examples or ())} more"
-            if count > _DECIMAL_WARNING_EXAMPLE_LIMIT
-            else ""
-        )
-        plural = "s" if count != 1 else ""
-        verb = "were" if count != 1 else "was"
-        if DefaultValueType.Decimal in self.deserialize_default_value_types:
-            message = (
-                f"{count} Decimal default value{plural} could not be deserialized and {verb} kept serialized "
-                f"to keep generated modules importable: {examples}{remainder}."
-            )
-        else:
-            message = (
-                f"{count} Decimal default value{plural} {verb} emitted as serialized data instead of Decimal: "
-                f"{examples}{remainder}. Generated output is unchanged. "
-                "Use --deserialize-default-values decimal to enable Decimal deserialization."
-            )
-        self._decimal_default_warning_count = 0
-        self._decimal_default_warning_examples = None
-        warn(message, DefaultValueTypeWarning, stacklevel=2)
+    def record_dropped_constraints(self) -> None:
+        """Record this parse's dropped-constraint warnings as those of the generation that returns its models."""
+        if (record := _DROPPED_CONSTRAINTS.get()) is not None:
+            record.warnings = self._dropped_constraint_fields
 
     def _apply_inherited_field_default(
         self,
         field: DataModelFieldBase,
         inherited_field: DataModelFieldBase,
         *,
-        class_name: str,
+        scope: ClassScope,
     ) -> None:
         """Resolve an inherited schema default in the derived class scope."""
-        if self.model_resolver.default_value_overrides and _RAW_SCHEMA_DEFAULT_KEY in inherited_field.__dict__:
-            raw_default = inherited_field.__dict__[_RAW_SCHEMA_DEFAULT_KEY]
-            has_default = raw_default is not _RAW_SCHEMA_DEFAULT_UNDEFINED
-            field.default, field.has_default = self.model_resolver.resolve_default_value(
-                field.original_name or field.name or "",
-                None if not has_default else raw_default,
-                has_default,
-                class_name=class_name,
-            )
-            match field.default:
-                case dict() | list() | set():
-                    field.default = deepcopy(field.default)
-        field.use_default_with_required = (
-            self.apply_default_values_for_required_fields and field.required and field.has_default
+        apply_inherited_field_default(
+            field,
+            inherited_field,
+            scope=scope,
+            model_resolver=self.model_resolver,
+            apply_default_values_for_required_fields=self.apply_default_values_for_required_fields,
         )
 
-    def __override_required_field(
+    def _resolve_type_import_from_defs(  # noqa: PLR6301
         self,
-        models: list[DataModel],
-        *,
-        can_retain_cache: bool = False,
-    ) -> None:
-        pending_models = (
-            model
-            for model in models
-            if not (isinstance(model, Enum) or self._is_root_model(model))
-            and any(
-                field.original_name is not None
-                and not field.data_type.data_types
-                and not field.data_type.reference
-                and not field.data_type.type
-                and not field.data_type.literals
-                and not field.data_type.enum_member_literals
-                and not field.data_type.dict_key
-                for field in model.fields
-            )
-        )
-        if (first_model := next(pending_models, None)) is None:
-            return
-
-        self.generation_store.discard_derived_facts()
-        changed = False
-        for model in chain((first_model,), pending_models):
-            resolved_fields: list[DataModelFieldBase] = []
-            reserved_names = {field.name for field in model.fields if field.name}
-            inherited_fields = get_inherited_fields(_find_base_classes(model))
-            pending_fields = model.fields
-            pending_fields.reverse()
-            self.generation_store.set_fields(model, [])
-            while pending_fields:
-                model_field = pending_fields.pop()
-                model_field.parent = None
-                data_type = model_field.data_type
-                if (
-                    model_field.original_name is None  # noqa: PLR0916
-                    or data_type.data_types
-                    or data_type.reference
-                    or data_type.type
-                    or data_type.literals
-                    or data_type.enum_member_literals
-                    or data_type.dict_key
-                ):
-                    resolved_fields.append(model_field)
-                    continue
-
-                _detach_deferred_inherited_field_parents(model_field)
-                original_field = inherited_fields.get(model_field.original_name)
-                if not original_field:
-                    changed = True
-                    continue
-                if (
-                    copied_original_field := self._copy_inherited_field(
-                        model_field,
-                        original_field,
-                        force_optional=self.force_optional_for_required_fields,
-                        partial_merge_mode=self.allof_merge_mode,
-                        reserved_names=reserved_names,
-                    )
-                ) is None:
-                    copied_original_field = self._copy_model_field(original_field)
-                    copied_original_field.name = model_field.name
-                    copied_original_field.original_name = model_field.original_name
-                    copied_original_field.alias = model_field.alias
-                    copied_original_field.validation_aliases = (
-                        list(model_field.validation_aliases) if model_field.validation_aliases is not None else None
-                    )
-                    copied_original_field.serialization_alias = model_field.serialization_alias
-                    copied_original_field.use_serialization_alias = model_field.use_serialization_alias
-                    copied_original_field.required = True
-                if class_name := model_field.__dict__.get(_DEFERRED_INHERITED_FIELD_KEY):
-                    self._apply_inherited_field_default(
-                        copied_original_field,
-                        original_field,
-                        class_name=class_name,
-                    )
-                elif class_name := model_field.__dict__.get(_DEFERRED_INHERITED_CLASS_KEY):
-                    default_source = model_field
-                    if self.allof_merge_mode == AllOfMergeMode.All and not (
-                        _RAW_SCHEMA_DEFAULT_KEY in model_field.__dict__
-                        and model_field.__dict__[_RAW_SCHEMA_DEFAULT_KEY] is not _RAW_SCHEMA_DEFAULT_UNDEFINED
-                    ):
-                        default_source = original_field
-                    self._apply_inherited_field_default(
-                        copied_original_field,
-                        default_source,
-                        class_name=class_name,
-                    )
-                elif self.apply_default_values_for_required_fields and copied_original_field.has_default:
-                    copied_original_field.use_default_with_required = True
-                resolved_fields.append(copied_original_field)
-                changed = True
-            if model.REQUIRES_UNIQUE_FIELD_ALIASES:
-                _restore_inherited_field_names_for_unique_aliases(resolved_fields, inherited_fields)
-            self.generation_store.set_fields(model, resolved_fields)
-        if changed and not can_retain_cache:
-            _clear_model_imports_cache(models)
-
-    def __sort_models(
-        self,
-        models: list[DataModel],
-        imports: Imports,
-        *,
-        use_deferred_annotations: bool,
-    ) -> None:
-        if not self.keep_model_order:
-            return
-
-        _reorder_models_keep_model_order(
-            models,
-            imports,
-            pydantic_v2_root_model_type=self.pydantic_v2_root_model_type,
-            use_deferred_annotations=use_deferred_annotations,
-        )
-
-    def __change_field_name(  # noqa: PLR0912
-        self,
-        models: list[DataModel],
-        *,
-        can_retain_cache: bool,
-    ) -> None:
-        if not self.data_model_type.SUPPORTS_FIELD_RENAMING:
-            return
-
-        rename_type = (
-            self.field_type_collision_strategy == FieldTypeCollisionStrategy.RenameType
-            and self.data_model_type.SUPPORTS_FIELD_TYPE_RENAMING
-        )
-        all_class_names = (
-            {cast("str", model.class_name) for model in models if model.class_name} if rename_type else set()
-        )
-        resolver: ModelResolver | None = None
-
-        for model in models:
-            if "Enum" in model.base_class or (not model.BASE_CLASS and not isinstance(model, self.data_model_type)):
-                continue
-
-            for field in (field for field in model.fields if field.name != self.data_model_type.TYPED_EXTRA_FIELD_NAME):
-                field_name = field.name
-                reference_type_names: set[str] = set()
-                colliding_reference: Reference | None = None
-
-                for data_type in field.data_type.all_data_types:
-                    if (reference := data_type.reference) is None:
-                        continue
-                    if rename_type and (alias := data_type.alias) and alias != field_name:
-                        continue
-                    reference_name = reference.short_name
-                    reference_type_names.add(reference_name)
-                    if rename_type and colliding_reference is None and reference_name == field_name:
-                        colliding_reference = reference
-
-                if colliding_reference is not None or (
-                    not rename_type
-                    and (self.data_model_type.NORMALIZES_FIELD_NAMES or field_name in reference_type_names)
-                ):
-                    resolver = resolver or ModelResolver(
-                        snake_case_field=self.snake_case_field,
-                        remove_suffix_number=True,
-                    )
-                    if colliding_reference is not None:
-                        resolver._reset_for_reuse(all_class_names.copy())  # noqa: SLF001
-                        source = cast("DataModel", colliding_reference.source)
-                        resolver.exclude_names.add(cast("str", field_name))
-                        new_class_name = resolver.add(["type"], cast("str", source.class_name)).name  # ty: ignore[redundant-cast]
-                        source.class_name = new_class_name
-                        all_class_names.add(new_class_name)
-                    else:
-                        resolver._reset_for_reuse(reference_type_names)  # noqa: SLF001
-                        new_field_name = resolver._get_unique_field_name(cast("str", field_name))  # noqa: SLF001
-                        if field_name != new_field_name:
-                            _rename_field_preserving_alias(field, new_field_name)
-                            _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-                if (
-                    self.data_model_type.NORMALIZES_FIELD_NAMES
-                    and (current_name := field.name) in self.builtin_names
-                    and any(_is_builtin_type_collision(current_name, dt) for dt in field.data_type.all_data_types)
-                ):
-                    if field.alias is None:
-                        field.alias = field_name
-                    field.name = f"{current_name}_"
-                    _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def __set_one_literal_on_default(self, models: list[DataModel], *, can_retain_cache: bool) -> None:
-        if not self.use_one_literal_as_default:
-            return
-        for model in models:
-            for model_field in model.fields:
-                if not model_field.required or len(model_field.data_type.literals) != 1:
-                    continue
-                model_field.default = model_field.data_type.literals[0]
-                model_field.required = False
-                if model_field.nullable is not True:  # pragma: no cover
-                    model_field.nullable = False
-                _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def __restore_inherited_field_names_for_unique_aliases(self, models: list[DataModel]) -> None:  # noqa: PLR6301
-        """Reserve inherited Python names for output models with unique wire aliases."""
-        for model in models:
-            if model.REQUIRES_UNIQUE_FIELD_ALIASES and _restore_inherited_field_names_for_unique_aliases(
-                model.fields,
-                get_inherited_fields(_find_base_classes(model)),
-            ):
-                model.clear_imports_cache()
-
-    def __fix_constructor_field_ordering(self, models: list[DataModel]) -> None:
-        """Fix constructor field ordering after inherited defaults are resolved."""
-        for model in models:
-            restored_inherited_state = False
-            for field in model.fields:
-                restored_inherited_state = (
-                    model.restore_required_inherited_field_state(field) or restored_inherited_state
-                )
-
-            if (inherited := self.__get_inherited_constructor_info(model)) is None:
-                field_policy = Parser._get_constructor_field_policy(model)
-                if self.__has_local_constructor_ordering_conflict(model, field_policy):
-                    model.clear_imports_cache()
-                    self.generation_store.set_fields(model, sorted(model.fields, key=field_policy.has_assignment))
-                elif restored_inherited_state:  # pragma: no cover - marker requires a generated base
-                    model.clear_imports_cache()
-                continue
-            field_policy = Parser._get_constructor_field_policy(model)
-            field_adjustments: Iterator[tuple[DataModelFieldBase, _ConstructorFieldAdjustment]] = (
-                (field, adjustment)
-                for field in model.fields
-                if (
-                    adjustment := self.__get_constructor_field_adjustment(
-                        field,
-                        inherited,
-                        field_policy,
-                        supports_inherited_override=model.SUPPORTS_REQUIRED_INHERITED_FIELD_ASSIGNMENT,
-                    )
-                )
-                is not None
-            )
-            first_adjustment: tuple[DataModelFieldBase, _ConstructorFieldAdjustment] | None = next(
-                field_adjustments,
-                None,
-            )
-            if first_adjustment is None:
-                if restored_inherited_state:
-                    model.clear_imports_cache()
-                    self.generation_store.set_fields(model, sorted(model.fields, key=field_policy.has_assignment))
-                continue
-
-            _apply_constructor_field_adjustments(
-                model,
-                first_adjustment,
-                field_adjustments,
-            )
-            model.clear_imports_cache()
-            self.generation_store.set_fields(model, sorted(model.fields, key=field_policy.has_assignment))
-
-    def __has_local_constructor_ordering_conflict(  # noqa: PLR6301
-        self,
-        model: DataModel,
-        field_policy: _ConstructorFieldPolicy,
-    ) -> bool:
-        """Return whether a local required field follows a positional default."""
-        if not model.SUPPORTS_KW_ONLY:
-            return False
-        saw_assignment = False
-        for field in model.fields:
-            if not field_policy.participates(field):
-                continue
-            kw_only = field.constructor_keyword_only
-            if kw_only is True or (kw_only is None and model.has_keyword_only_definition()):
-                continue
-            if field_policy.has_assignment(field):
-                saw_assignment = True
-            elif saw_assignment:
-                return True
-        return False
-
-    @classmethod
-    def __get_inherited_constructor_info(cls, model: DataModel) -> _InheritedConstructorInfo | None:
-        """Return inherited value leaks and exact positional ordering conflicts."""
-        if not model.SUPPORTS_KW_ONLY:
-            return None
-        if not model.base_classes:
-            return None
-
-        field_policy = cls._get_constructor_field_policy(model)
-        inherited_models = linearize_data_models([
-            base.reference.source
-            for base in model.base_classes
-            if base.reference and isinstance(base.reference.source, DataModel)
-        ])
-        if not inherited_models:
-            return None  # pragma: no cover
-
-        supports_inherited_override = model.SUPPORTS_REQUIRED_INHERITED_FIELD_ASSIGNMENT
-        required_assignment_names: set[str] = set()
-        effective_fields: dict[str, tuple[DataModelFieldBase, DataModel, bool | None]] = {}
-        for inherited_model in reversed(inherited_models):
-            for field in inherited_model.fields:
-                if not (field_name := field.name):
-                    continue
-                has_default: bool | None = None
-                if supports_inherited_override:
-                    has_default, has_value_default = field_policy.classify_default(field)
-                    if has_value_default or (has_default and model.REQUIRES_EXPLICIT_INHERITED_FACTORY_OVERRIDE):
-                        required_assignment_names.add(field_name)
-                effective_fields[field_name] = field, inherited_model, has_default
-        for field in model.fields:
-            if field.name:
-                effective_fields[field.name] = field, model, None
-
-        ordering_conflicts = cls.__get_constructor_ordering_conflicts(
-            model,
-            effective_fields,
-            field_policy,
-            required_assignment_names,
-        )
-        return _InheritedConstructorInfo(
-            frozenset(required_assignment_names),
-            ordering_conflicts,
-        )
-
-    @classmethod
-    def __get_constructor_ordering_conflicts(
-        cls,
-        model: DataModel,
-        effective_fields: Mapping[str, tuple[DataModelFieldBase, DataModel, bool | None]],
-        field_policy: _ConstructorFieldPolicy,
-        required_assignment_names: set[str],
-    ) -> frozenset[str]:
-        """Return child positional fields that follow an effective positional default."""
-        seen_constructor_default = False
-        seen_signature_default = False
-        ordering_conflicts: set[str] = set()
-        for field_name, (field, declaring_model, inherited_has_default) in effective_fields.items():
-            if not field_policy.participates(field):
-                continue
-            kw_only = field.constructor_keyword_only
-            if kw_only is True or (kw_only is None and declaring_model.has_keyword_only_definition()):
-                continue
-            required_assignment_is_constructor_default = (
-                model.REQUIRED_ASSIGNMENT_COUNTS_AS_CONSTRUCTOR_DEFAULT
-                and field.required
-                and not field.use_default_with_required
-                and (field_name in required_assignment_names or field_policy.has_assignment(field))
-            )
-            field_has_signature_default = (
-                False
-                if required_assignment_is_constructor_default
-                else (
-                    field_policy.classify_default(field)[0] if inherited_has_default is None else inherited_has_default
-                )
-            )
-            field_has_constructor_default = required_assignment_is_constructor_default or field_has_signature_default
-            if declaring_model is model and (
-                (seen_constructor_default and not field_has_constructor_default)
-                or (seen_signature_default and not field_has_signature_default)
-            ):
-                ordering_conflicts.add(field_name)
-            seen_constructor_default = seen_constructor_default or field_has_constructor_default
-            seen_signature_default = seen_signature_default or field_has_signature_default
-        return frozenset(ordering_conflicts)
-
-    @staticmethod
-    def _get_field_assignment_checker(model: DataModel) -> Callable[[DataModelFieldBase], bool]:
-        return type(model).FIELD_ASSIGNMENT_CHECKER
-
-    @classmethod
-    def _get_constructor_field_policy(cls, model: DataModel) -> _ConstructorFieldPolicy:
-        """Collect constructor policies owned by the output model."""
-        model_type = type(model)
-        return _ConstructorFieldPolicy(
-            cls._get_field_assignment_checker(model),
-            model_type.FIELD_DEFAULT_CLASSIFIER,
-            model_type.FIELD_PARTICIPATES_IN_CONSTRUCTOR,
-        )
-
-    def __get_constructor_field_adjustment(  # noqa: PLR6301
-        self,
-        field: DataModelFieldBase,
-        inherited: _InheritedConstructorInfo,
-        field_policy: _ConstructorFieldPolicy,
-        *,
-        supports_inherited_override: bool,
-    ) -> _ConstructorFieldAdjustment | None:
-        """Return the exact explicit assignment needed for a required child field."""
-        if not field_policy.participates(field):
-            return None
-        if field.name in inherited.ordering_conflicts:
-            return "keyword_only"
-        if field_policy.has_assignment(field):
-            return None
-        if field.required and supports_inherited_override and field.name in inherited.required_assignment_names:
-            return "assignment"
+        type_name: str,  # noqa: ARG002
+    ) -> Import | PythonTypeExpr | None:
+        """Resolve a type name by the ``$defs`` of the document, which only a JSON Schema document has."""
         return None
 
-    def __remove_overridden_models(self, models: list[DataModel]) -> list[DataModel]:
-        """Remove models that are being overridden by custom types (model-level only).
+    def _bind_python_type(self, expression: PythonTypeExpr) -> BoundPythonType:
+        """Bind names/imports without returning to runtime-dependent text parsing.
 
-        Only model-level overrides (keys without dots) cause model removal.
-        Scoped overrides (ClassName.field) only affect specific fields.
+        ``expression`` was parsed only at the external JSON Schema boundary.
+        Keep the IR through internal stages: rendering and reparsing here would
+        incorrectly make the host AST/tokenizer an authority for target syntax.
         """
-        if not self._model_type_override_imports:
-            return models
-        return [m for m in models if m.class_name not in self._model_type_override_imports]
-
-    def __apply_type_overrides(self, models: list[DataModel]) -> None:
-        """Replace type references with custom import types.
-
-        Supports two key formats:
-        - Model-level: {"CustomType": "my_app.Type"} - applies to all references
-        - Scoped: {"User.field": "my_app.Type"} - applies to specific field only
-
-        Scoped overrides take priority over model-level overrides.
-        """
-        if not self._type_override_imports:
-            return
-        for model in models:
-            fields_overridden = False
-            for field in model.fields:
-                # Check scoped override first: "ClassName.field_name"
-                scoped_key = f"{model.class_name}.{field.name}"
-                match self._type_override_imports.get(scoped_key):
-                    case Import() as override_import:
-                        self._apply_override_to_field(field, override_import)
-                        fields_overridden = True
-                    case None if self._model_type_override_imports:
-                        # Apply model-level overrides to nested types
-                        fields_overridden = self._apply_override_to_data_type(field.data_type) or fields_overridden
-                    case None:
-                        pass
-            if fields_overridden:
-                model.clear_imports_cache()
-            if not self._model_type_override_imports:
-                continue
-            base_classes_overridden = False
-            for base_class in model.base_classes:
-                if self._apply_override_to_data_type(base_class):
-                    base_classes_overridden = True
-                    for import_ in base_class.all_imports:
-                        Parser._append_model_import(model, import_)
-            if base_classes_overridden:
-                model.clear_imports_cache()
-
-    def _apply_override_to_field(self, field: DataModelFieldBase, override_import: Import) -> None:
-        """Apply override to entire field's data_type."""
-        data_type = deepcopy(field.data_type)
-        data_type.import_ = override_import
-        data_type.alias = override_import.import_
-        self.generation_store.replace_field_type(field, data_type)
-        self.generation_store.detach_data_type_ref(field.data_type)
-        self.generation_store.set_nested_data_types(field.data_type, [])
-
-    @staticmethod
-    def _append_model_import(model: DataModel, import_: Import) -> None:
-        """Append an import to a model once."""
-        if import_ in model.imports:
-            return
-        model._additional_imports.append(import_)  # noqa: SLF001
-
-    def _apply_override_to_data_type(self, data_type: DataType) -> bool:
-        """Recursively apply model-level overrides to a DataType."""
-        overridden = False
-        if data_type.reference and (override_import := self._model_type_override_imports.get(data_type.reference.name)):
-            data_type.import_ = override_import
-            data_type.alias = override_import.import_
-            self.generation_store.detach_data_type_ref(data_type)
-            overridden = True
-        # Handle nested types (List[CustomType], Optional[CustomType], etc.)
-        for nested in data_type.data_types:
-            overridden = self._apply_override_to_data_type(nested) or overridden
-        if data_type.dict_key:
-            overridden = self._apply_override_to_data_type(data_type.dict_key) or overridden
-        return overridden
-
-    @staticmethod
-    def __disable_union_operator_for_forward_ref(data_type: DataType) -> None:
-        data_type.use_union_operator = False
-        parent = data_type.parent
-        while isinstance(parent, DataType):
-            if parent.is_union:
-                parent.use_union_operator = False
-            parent = parent.parent
-
-    @staticmethod
-    def __forward_references(
-        field: DataModelFieldBase, model: DataModel, model_index: Mapping[str, int], index: int
-    ) -> list[tuple[DataType, str]]:
-        """Collect the field's references to same-module models declared at or after the model."""
-        forward_references: list[tuple[DataType, str]] = []
-        for data_type in field.data_type.all_data_types:
-            if not data_type.reference:
-                continue
-            source = data_type.reference.source
-            if not isinstance(source, DataModel):
-                continue  # pragma: no cover
-            if isinstance(source, TypeStatement):
-                continue  # pragma: no cover
-            if source.module_path != model.module_path:
-                continue
-            name = data_type.reference.short_name
-            source_index = model_index.get(name)
-            if source_index is not None and source_index >= index:
-                forward_references.append((data_type, name))
-        return forward_references
-
-    @classmethod
-    def __deferrable_alias_cycles(cls, models: Sequence[DataModel], model_index: Mapping[str, int]) -> dict[int, int]:
-        """Find the container cycles among aliases that quoted containers resolve for mypy and pyright alike.
-
-        mypy cannot resolve a cycle of aliases that only reference each other as container items, unless
-        the containers holding the forward references are strings. pyright cannot resolve an alias declared
-        earlier on the cycle from inside such a string, so a cycle with a container that references it both
-        forward and backward keeps its names quoted one by one.
-        """
-        cycles = _alias_reference_cycles(models)
-        unresolvable: set[int] = set()
-        for index, model in enumerate(models):
-            if (cycle := cycles.get(id(model))) is None:
-                continue
-            for field in model.fields:
-                forward = {id(data_type) for data_type, _ in cls.__forward_references(field, model, model_index, index)}
-                if any(len(kinds) > 1 for *_, kinds in _iter_cycle_containers(field.data_type, cycle, cycles, forward)):
-                    unresolvable.add(cycle)
-        return {alias: cycle for alias, cycle in cycles.items() if cycle not in unresolvable}
-
-    @classmethod
-    def __defer_recursive_containers(  # noqa: PLR0913
-        cls,
-        field: DataModelFieldBase,
-        model: DataModel,
-        *,
-        alias_cycles: Mapping[int, int],
-        model_index: Mapping[str, int],
-        index: int,
-        generation_store: GenerationStore,
-    ) -> None:
-        """Quote each outermost container that forward-references the model's cycle, with its names unquoted.
-
-        Collapsed root models share nested types between their sites, so the field first gets its own copy.
-        A string cannot be an operand of ``|``, so the container and its wrappers stop using the union operator.
-        """
-        if (cycle := alias_cycles.get(id(model))) is None:
-            return
-        forward = {id(data_type) for data_type, _ in cls.__forward_references(field, model, model_index, index)}
-        if not any(
-            True in kinds for *_, kinds in _iter_cycle_containers(field.data_type, cycle, alias_cycles, forward)
-        ):
-            return
-        generation_store.replace_field_type(field, _copy_data_type(field.data_type))
-        forward = {id(data_type) for data_type, _ in cls.__forward_references(field, model, model_index, index)}
-        deferred = [
-            (container, wrappers)
-            for container, wrappers, kinds in _iter_cycle_containers(field.data_type, cycle, alias_cycles, forward)
-            if True in kinds
-        ]
-        for container, wrappers in deferred:
-            container._set_forward_reference(True)  # noqa: FBT003, SLF001
-            for quoted in (container, *wrappers):
-                quoted.use_union_operator = False
-            for nested in container.all_data_types:
-                if (reference := nested.reference) and nested.alias == f'"{reference.short_name}"':
-                    nested.alias = reference.short_name
-        for root in deferred[0][1][:1]:
-            _flatten_union_members(root)
-
-    @classmethod
-    def __update_type_aliases(  # noqa: PLR0913
-        cls,
-        models: list[DataModel],
-        pydantic_v2_root_model_type: type[DataModel] | None,
-        *,
-        use_deferred_annotations: bool = True,
-        defers_recursive_containers: bool,
-        generation_store: GenerationStore,
-        can_retain_cache: bool,
-    ) -> None:
-        """Update type aliases and RootModels to properly handle forward references per PEP 484.
-
-        When annotations are not deferred (no ``from __future__ import annotations`` and no
-        native PEP 649 deferred annotations), self-referencing fields in regular DataModel
-        classes also need their type aliased to a quoted string so that static analysers
-        (e.g. Ruff F821) and older runtimes do not trip over the forward reference.
-        """
-        model_index: dict[str, int] = {m.class_name: i for i, m in enumerate(models)}
-        alias_cycles: Mapping[int, int] | None = None
-
-        for i, model in enumerate(models):
-            is_type_alias_or_root = isinstance(model, TypeAliasBase) or _is_pydantic_v2_root_model(
-                model,
-                pydantic_v2_root_model_type,
-            )
-            # When annotations are deferred (from __future__ or native PEP-649) only
-            # TypeAliasBase / RootModel need quoting; regular DataModels are fine as-is.
-            # Typed extra annotations are an exception: class-body __annotations__ dicts
-            # are evaluated immediately, and Pydantic can force native deferred annotations
-            # while constructing the class, so their forward references must stay quoted.
-            process_all_fields = is_type_alias_or_root or not use_deferred_annotations
-            if not process_all_fields and not any(
-                field.requires_immediate_forward_reference_resolution for field in model.fields
-            ):
-                continue
-            if isinstance(model, TypeStatement):
-                continue
-
-            has_aliased_forward_ref = False
-            for field in model.fields:
-                if not process_all_fields and not field.requires_immediate_forward_reference_resolution:
-                    continue
-                if not (forward_references := cls.__forward_references(field, model, model_index, i)):
-                    continue
-                for data_type, name in forward_references:
-                    data_type.alias = f'"{name}"'
-                    cls.__disable_union_operator_for_forward_ref(data_type)
-                if defers_recursive_containers and model.DEFERS_RECURSIVE_TYPE_HINT:
-                    if alias_cycles is None:
-                        alias_cycles = cls.__deferrable_alias_cycles(models, model_index)
-                    cls.__defer_recursive_containers(
-                        field,
-                        model,
-                        alias_cycles=alias_cycles,
-                        model_index=model_index,
-                        index=i,
-                        generation_store=generation_store,
-                    )
-                has_aliased_forward_ref = True
-
-            if has_aliased_forward_ref:
-                model.has_forward_reference = model.has_forward_reference or process_all_fields
-                _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
+        return _type_overrides.bind_python_type(self, expression)
 
     @property
     def _result_modules_postprocessor(self) -> Callable[..., dict[tuple[str, ...], Result]]:
@@ -5222,10 +1980,13 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
     def __postprocess_result_modules(
         cls, results: dict[tuple[str, ...], Result], *, empty_init: bool = False
     ) -> dict[tuple[str, ...], Result]:
+        """Give each package of the dotted modules an ``__init__.py``: the first written one, else an empty one.
 
-        results = {_expand_result_module_path(k): v for k, v in results.items()}
-
-        init_result = Result(body="") if empty_init else next(v for k, v in results.items() if k[-1] == "__init__.py")
+        An output without modules has no package, and stays empty.
+        """
+        results = {expanded_path(k): v for k, v in results.items()}
+        inits = () if empty_init else (v for k, v in results.items() if is_package_init(k[-1]))
+        init_result = next(iter(inits), Result(body=""))
         folders = {t[:-1] if t[-1].endswith(".py") else t for t in results}
         for folder in folders:
             for i in range(len(folder)):
@@ -5234,287 +1995,26 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
                 results.setdefault(init_file, init_result)
         return results
 
-    def __change_imported_model_name(
-        self,
-        models: list[DataModel],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-    ) -> bool:
-        """Rename local models shadowing imports and report whether a rename occurred."""
-        imported_names = {
-            imports.alias[from_][i] if i in imports.alias[from_] and i != imports.alias[from_][i] else i
-            for from_, import_ in imports.items()
-            for i in import_
-        }
-        renamed = False
-        for model in models:
-            if model.class_name not in imported_names:  # pragma: no cover
-                continue
-
-            self.generation_store.update_model_reference(  # pragma: no cover
-                model,
-                reference_name=scoped_model_resolver.add(
-                    path=get_special_path("imported_name", model.path.split("/")),
-                    original_name=model.reference.name,
-                    unique=True,
-                    class_name=True,
-                ).name,
-            )
-            renamed = True
-        return renamed
-
-    def __alias_shadowed_imports(
-        self,
-        models: list[DataModel],
-        all_model_field_names: set[str],
-        *,
-        can_retain_cache: bool,
-        module_imports: Imports | None = None,
-    ) -> None:
-        ordinary_aliases, has_python_type, has_runtime_expressions = _ordinary_field_shadow_aliases(
-            models,
-            all_model_field_names,
-        )
-        if not (has_python_type or has_runtime_expressions):
-            if ordinary_aliases:
-                _apply_structured_import_aliases(models, ordinary_aliases, can_retain_cache=can_retain_cache)
-            return
-        self._has_bound_python_types = self._has_bound_python_types or has_python_type
-        if has_runtime_expressions:
-            self._register_runtime_expression()
-        # Keep structured import machinery lazy: ordinary schemas must not
-        # pay its import, allocation, or module-scan cost.
-        from datamodel_code_generator.parser._python_type_imports import (  # noqa: PLC0415
-            resolve_structured_import_aliases,
-        )
-
-        data_types = (data_type for _, _, data_type in iter_models_field_data_types(models))
-        aliased_imports = resolve_structured_import_aliases(
-            data_types,
-            models,
-            all_model_field_names,
-            (self.imports,) if module_imports is None else (self.imports, module_imports),
-        )
-        if not aliased_imports:
-            return
-        _apply_structured_import_aliases(models, aliased_imports, can_retain_cache=can_retain_cache)
-        if module_imports is not None:
-            for aliased_import in aliased_imports.values():
-                module_imports.apply_alias(aliased_import)
-
     def _register_runtime_expression(self) -> None:
         """Mark a parser-owned expression created after the initial import scan."""
-        self._has_runtime_expressions = True
-
-    def __apply_generic_base_class(  # noqa: PLR0912, PLR0914, PLR0915
-        self,
-        processed_models: Sequence[ModuleContext],
-    ) -> None:
-        if not self.use_generic_base_class or not self.generic_base_class_config:
-            return
-
-        all_target_models: set[DataModel] = set()
-        modules_with_targets: list[tuple[tuple[str, ...], list[DataModel], list[DataModel], Imports]] = []
-
-        for module, _mod_key, models, _init, imports, _scoped_model_resolver in processed_models:
-            if not models:  # pragma: no cover
-                continue
-
-            target_models = [m for m in models if m.SUPPORTS_GENERIC_BASE_CLASS and not self._is_root_model(m)]
-
-            if target_models:
-                modules_with_targets.append((module, models, target_models, imports))
-                all_target_models.update(target_models)
-
-        if not modules_with_targets:
-            return
-
-        root_modules: list[tuple[tuple[str, ...], list[DataModel], list[DataModel], Imports]] = []
-        for module_entry in modules_with_targets:
-            _module, _models, target_models, _imports = module_entry
-            has_root_model = False
-            for model in target_models:
-                parent_refs = [bc.reference for bc in model.base_classes if bc.reference]
-                has_target_model_parent = any(ref.source in all_target_models for ref in parent_refs)
-                if not has_target_model_parent:
-                    has_root_model = True
-                    break
-            if has_root_model:
-                root_modules.append(module_entry)
-
-        if not root_modules:  # pragma: no cover
-            root_modules = [modules_with_targets[0]]
-
-        first_root_module, first_root_models, first_root_target_models, _first_root_imports = root_modules[0]
-        first_root_file_path = first_root_target_models[0].file_path if first_root_target_models else None
-
-        base_class_ref = Reference(path=GENERIC_BASE_CLASS_PATH, name=GENERIC_BASE_CLASS_NAME)
-
-        base_class_model = self.data_model_type.create_base_class_model(
-            config=self.generic_base_class_config,
-            reference=base_class_ref,
-            custom_template_dir=self.custom_template_dir,
-            keyword_only=self.keyword_only,
-            treat_dot_as_module=self.treat_dot_as_module,
-        )
-
-        if base_class_model is None:
-            return
-
-        base_class_model.file_path = first_root_file_path
-        first_root_models.insert(0, base_class_model)
-
-        base_class_dt = BaseClassDataType(type=base_class_ref.name, reference=base_class_ref)
-
-        original_base_class = self.data_model_type.BASE_CLASS
-        original_import = Import.from_full_path(original_base_class) if original_base_class else None
-        first_root_module_name = ".".join(first_root_module[:-1]) if first_root_module else ""
-        for module, models, target_models, imports in modules_with_targets:
-            current_module_name = ".".join(module[:-1]) if module else ""
-            is_first_root = module == first_root_module
-            can_retain_cache = _can_retain_model_imports_cache(
-                models,
-                configured_types_are_builtin=self._configured_generation_types_are_builtin,
-            )
-            for model in target_models:
-                if original_import:  # pragma: no branch
-                    additional_imports = model._additional_imports  # noqa: SLF001
-                    if can_retain_cache:
-                        if original_import in additional_imports:  # pragma: no branch
-                            model._additional_imports = [  # noqa: SLF001
-                                i for i in additional_imports if i != original_import
-                            ]
-                            model.clear_imports_cache()
-                    else:
-                        model._additional_imports = [  # noqa: SLF001
-                            i for i in additional_imports if i != original_import
-                        ]
-                parent_refs = [bc.reference for bc in model.base_classes if bc.reference]
-                has_target_model_parent = any(ref.source in all_target_models for ref in parent_refs)
-                if has_target_model_parent:
-                    pass
-                elif parent_refs:  # pragma: no cover
-                    self.generation_store.set_base_classes(model, [base_class_dt, *model.base_classes])
-                else:
-                    self.generation_store.set_base_classes(model, [base_class_dt])
-            if not is_first_root and original_import:
-                imports.remove(original_import)
-                from_ = relative(current_module_name, first_root_module_name)[0]
-                from_ = (
-                    f"{from_}{first_root_module[-1].replace('.py', '')}"
-                    if from_.endswith(".")
-                    else f"{from_}.{first_root_module[-1].replace('.py', '')}"
-                )
-                imports.append(Import(from_=from_, import_=base_class_ref.name))
-
-    @classmethod
-    def _collect_exports_for_init(
-        cls,
-        module: tuple[str, ...],
-        processed_models: Sequence[ModuleContext],
-        scope: AllExportsScope,
-    ) -> list[tuple[str, tuple[str, ...], str]]:
-        """Collect exports for __init__.py based on scope."""
-        exports: list[tuple[str, tuple[str, ...], str]] = []
-        normalized_module = tuple(part.replace("-", "_") for part in module)
-        base = normalized_module[:-1] if normalized_module[-1] == "__init__.py" else normalized_module
-        base_len = len(base)
-
-        for proc_module, _, proc_models, _, _, _ in processed_models:
-            normalized_proc_module = tuple(part.replace("-", "_") for part in proc_module)
-            if not proc_models or normalized_proc_module == normalized_module:
-                continue
-            last = normalized_proc_module[-1]
-            prefix = normalized_proc_module[:-1] if last == "__init__.py" else (*normalized_proc_module[:-1], last[:-3])
-            if prefix[:base_len] != base or (depth := len(prefix) - base_len) < 1:
-                continue
-            if scope == AllExportsScope.Children and depth != 1:
-                continue
-            rel = prefix[base_len:]
-            exports.extend(
-                (ref.short_name, rel, ".".join(rel))
-                for m in proc_models
-                if (ref := m.reference) and not ref.short_name.startswith("_")
-            )
-        return exports
-
-    @classmethod
-    def _resolve_export_collisions(
-        cls,
-        exports: list[tuple[str, tuple[str, ...], str]],
-        strategy: AllExportsCollisionStrategy | None,
-        reserved: set[str] | None = None,
-    ) -> dict[str, list[tuple[str, tuple[str, ...], str]]]:
-        """Resolve name collisions in exports based on strategy."""
-        reserved = reserved or set()
-        by_name: dict[str, list[tuple[str, tuple[str, ...], str]]] = {}
-        for item in exports:
-            by_name.setdefault(item[0], []).append(item)
-
-        if not (colliding := {n for n, items in by_name.items() if len(items) > 1 or n in reserved}):
-            return dict(by_name)
-        if (effective := strategy or AllExportsCollisionStrategy.Error) == AllExportsCollisionStrategy.Error:
-            cls._raise_collision_error(by_name, colliding)
-
-        used: set[str] = {n for n in by_name if n not in colliding} | reserved
-        result = {n: items for n, items in by_name.items() if n not in colliding}
-
-        for name in sorted(colliding):
-            for item in sorted(by_name[name], key=lambda x: len(x[1])):
-                new_name = cls._make_prefixed_name(
-                    item[0], item[1], used, minimal=effective == AllExportsCollisionStrategy.MinimalPrefix
-                )
-                if new_name in reserved:
-                    msg = (
-                        f"Cannot resolve collision: '{new_name}' conflicts with __init__.py model. "
-                        "Please rename one of the models."
-                    )
-                    raise Error(msg)
-                result[new_name] = [item]
-                used.add(new_name)
-        return result
-
-    @classmethod
-    def _raise_collision_error(  # pragma: no cover
-        cls,
-        by_name: dict[str, list[tuple[str, tuple[str, ...], str]]],
-        colliding: set[str],
-    ) -> None:
-        """Raise an error with collision details."""
-        details = []
-        for n in colliding:
-            if len(items := by_name[n]) > 1:
-                details.append(f"  '{n}' is defined in: {', '.join(f'.{s}' for _, _, s in items)}")
-            else:
-                details.append(f"  '{n}' conflicts with a model in __init__.py")
-        raise Error(
-            "Name collision detected with --all-exports-scope:\n"
-            + "\n".join(details)
-            + "\n\nUse --all-exports-collision-strategy to specify how to handle collisions."
-        )
+        register_runtime_expression(self)
 
     @staticmethod
-    def _make_prefixed_name(name: str, path: tuple[str, ...], used: set[str], *, minimal: bool) -> str:
+    def _make_prefixed_name(
+        name: str,
+        path: tuple[str, ...],
+        used: set[str],
+        *,
+        minimal: bool,
+        target_python_version: PythonVersion | None = None,
+    ) -> str:
         """Generate a prefixed name, using minimal or full prefix."""
+        prefixes = [title(part, target_python_version).replace("_", "") for part in path]
         if minimal:
             for depth in range(1, len(path) + 1):
-                if (candidate := "".join(p.title().replace("_", "") for p in path[-depth:]) + name) not in used:
+                if (candidate := "".join(prefixes[-depth:]) + name) not in used:
                     return candidate
-        return "".join(p.title().replace("_", "") for p in path) + name
-
-    @classmethod
-    def _build_all_exports_code(
-        cls,
-        resolved: dict[str, list[tuple[str, tuple[str, ...], str]]],
-    ) -> Imports:
-        """Build import statements from resolved exports."""
-        export_imports = Imports()
-        for export_name, items in resolved.items():
-            for orig, _, short in items:
-                export_imports.append(
-                    Import(from_=f".{short}", import_=orig, alias=export_name if export_name != orig else None)
-                )
-        return export_imports
+        return "".join(prefixes) + name
 
     @classmethod
     def _collect_used_names_from_models(
@@ -5559,248 +2059,60 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
             imports = model_imports[model] if model_imports is not None else model.imports
             for import_ in imports:
                 add(import_.alias or import_.import_.split(".")[-1])
-            for field in model.fields:
+            for field, hint_type in _hint_data_types(model):
                 if field.is_class_var:
                     continue
                 add(field.name)
                 add(field.alias)
-                field.data_type.walk(collect_data_type_names)
+                hint_type.walk(collect_data_type_names)
+                for data_type in _hint_replaced_alias_types(field):
+                    collect_data_type_names(data_type)
+            for data_type in _default_named_types(model):
+                data_type.walk(collect_data_type_names)
+            for data_type in _data_types_beside_fields(model):
+                collect_data_type_names(data_type)
         return names
 
-    def __generate_forwarder_content(  # noqa: PLR6301
+    def __generate_forwarder_content(
         self,
         original_module: tuple[str, ...],
-        internal_module: tuple[str, ...],
-        class_mappings: list[tuple[str, str]],
+        names: Sequence[tuple[tuple[str, ...], str, str]],
         *,
         is_init: bool = False,
+        written_module: ModulePath,
     ) -> str:
-        """Generate forwarder module content that re-exports classes from _internal.
+        """Generate forwarder module content that imports the names it binds from the modules that write them.
 
         Args:
             original_module: The original module tuple (e.g., ("issuing",) or ())
-            internal_module: The _internal module tuple (e.g., ("_internal",))
-            class_mappings: List of (original_name, new_name) tuples, sorted by original_name
+            names: ``(module, name, bound name)`` of each model it binds (``Forwarder.names``)
             is_init: True if this is a package __init__.py, False for regular .py files
+            written_module: The path of the file the forwarder is written to
 
         Returns:
             The forwarder module content as a string
         """
         original_str = ".".join(original_module)
-        internal_str = ".".join(internal_module)
-        from_dots, module_name = relative(original_str, internal_str, reference_is_module=True, current_is_init=is_init)
-        relative_import = f"{from_dots}{module_name}"
-
+        package = (*original_module, "__init__") if is_init else original_module
         imports = Imports()
-        for original_name, new_name in class_mappings:
-            if original_name == new_name:
-                imports.append(Import(from_=relative_import, import_=new_name))
+        for source, name, bound_name in sorted(names, key=operator.itemgetter(2)):
+            if is_below(package, source):
+                from_ = "." * (len(package) - len(source))
             else:
-                imports.append(Import(from_=relative_import, import_=new_name, alias=original_name))
-
-        return f"{imports.dump()}\n\n{imports.dump_all()}\n"
-
-    def __compute_internal_module_path(  # noqa: PLR6301
-        self,
-        scc_modules: set[tuple[str, ...]],
-        existing_modules: set[tuple[str, ...]],
-        *,
-        base_name: str = "_internal",
-    ) -> tuple[str, ...]:
-        """Compute the internal module path for an SCC."""
-        directories = [get_module_directory(m) for m in sorted(scc_modules)]
-
-        if not directories or any(not d for d in directories):
-            prefix: tuple[str, ...] = ()
-        else:
-            path_strings = ["/".join(d) for d in directories]
-            common = os.path.commonpath(path_strings)
-            prefix = tuple(common.split("/")) if common else ()
-
-        base_module = (base_name,) if not prefix else (*prefix, base_name)
-
-        if base_module in existing_modules:
-            counter = 1
-            while True:
-                candidate = (*prefix, f"{base_name}_{counter}") if prefix else (f"{base_name}_{counter}",)
-                if candidate not in existing_modules:
-                    return candidate
-                counter += 1
-
-        return base_module
-
-    def __collect_scc_models(  # noqa: PLR6301
-        self,
-        scc: set[tuple[str, ...]],
-        result_modules: dict[tuple[str, ...], list[DataModel]],
-    ) -> tuple[list[DataModel], dict[int, tuple[str, ...]]]:
-        """Collect all models from SCC modules.
-
-        Returns:
-            - List of all models in the SCC
-            - Mapping from model id to its original module
-        """
-        all_models: list[DataModel] = []
-        model_to_module: dict[int, tuple[str, ...]] = {}
-        for scc_module in sorted(scc):
-            for model in result_modules[scc_module]:
-                all_models.append(model)
-                model_to_module[id(model)] = scc_module
-        return all_models, model_to_module
-
-    def __rename_and_relocate_scc_models(
-        self,
-        all_scc_models: list[DataModel],
-        model_to_original_module: dict[int, tuple[str, ...]],
-        internal_module: tuple[str, ...],
-        internal_path: Path,
-    ) -> tuple[defaultdict[tuple[str, ...], list[tuple[str, str]]], dict[str, str]]:
-        """Rename duplicate classes and relocate models to internal module.
-
-        Returns:
-            Tuple of:
-            - Mapping from original module to list of (original_name, new_name) tuples.
-            - Mapping from old reference paths to new reference paths.
-        """
-        class_name_counts = Counter(model.class_name for model in all_scc_models)
-        class_name_seen: dict[str, int] = {}
-        internal_module_str = ".".join(internal_module)
-        module_class_mappings: defaultdict[tuple[str, ...], list[tuple[str, str]]] = defaultdict(list)
-        path_mapping: dict[str, str] = {}
-
-        with self.generation_store.defer_refresh():
-            for model in all_scc_models:
-                original_class_name = model.class_name
-                original_module = model_to_original_module[id(model)]
-                old_path = model.path  # Save old path before updating
-
-                if class_name_counts[original_class_name] > 1:
-                    seen_count = class_name_seen.get(original_class_name, 0)
-                    new_class_name = f"{original_class_name}_{seen_count}" if seen_count > 0 else original_class_name
-                    class_name_seen[original_class_name] = seen_count + 1
-                else:
-                    new_class_name = original_class_name
-
-                new_path = f"{internal_module_str}.{new_class_name}"
-                self.generation_store.update_model_reference(
-                    model,
-                    reference_name=new_class_name,
-                    new_path=new_path,
-                    new_file_path=internal_path,
+                left, right = relative(
+                    original_str, ".".join(source), reference_is_module=True, current_is_init=is_init
                 )
+                from_ = join_module(left, right)
+            imports.append(Import(from_=from_, import_=name, alias=None if bound_name == name else bound_name))
 
-                module_class_mappings[original_module].append((original_class_name, new_class_name))
-                path_mapping[old_path] = new_path
-
-        return module_class_mappings, path_mapping
-
-    def __build_module_dependency_graph(
-        self,
-        module_models_list: list[tuple[tuple[str, ...], list[DataModel]]],
-    ) -> dict[tuple[str, ...], set[tuple[str, ...]]]:
-        """Build a directed graph of module dependencies."""
-        path_to_module: dict[str, tuple[str, ...]] = {}
-        for module, models in module_models_list:
-            for model in models:
-                path_to_module[model.path] = module
-
-        graph: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
-
-        def add_cross_module_edge(ref_path: str, source_module: tuple[str, ...]) -> None:
-            """Add edge if ref_path points to a different module."""
-            if ref_path in path_to_module:
-                target_module = path_to_module[ref_path]
-                if target_module != source_module:
-                    graph[source_module].add(target_module)
-
-        for module, models in module_models_list:
-            graph[module] = set()
-
-            for model in models:
-                for reference_path in self.generation_store.index.reference_classes_for_model(model):
-                    add_cross_module_edge(reference_path, module)
-
-        return graph
-
-    def __resolve_circular_imports(  # noqa: PLR0914
-        self,
-        module_models_list: list[tuple[tuple[str, ...], list[DataModel]]],
-    ) -> tuple[
-        list[tuple[tuple[str, ...], list[DataModel]]],
-        set[tuple[str, ...]],
-        dict[tuple[str, ...], tuple[tuple[str, ...], list[tuple[str, str]]]],
-        dict[str, str],
-    ]:
-        """Resolve circular imports by merging all SCCs into _internal.py modules.
-
-        Uses Tarjan's algorithm to find strongly connected components (SCCs) in the
-        module dependency graph. All modules in each SCC are merged into a single
-        _internal.py module to break import cycles. Original modules become thin
-        forwarders that re-export their classes from _internal.
-
-        Returns:
-            - Updated module_models_list with models moved to _internal modules
-            - Set of _internal modules created
-            - Forwarder map: original_module -> (internal_module, [(original_name, new_name)])
-            - Path mapping: old_reference_path -> new_reference_path
-        """
-        graph = self.__build_module_dependency_graph(module_models_list)
-
-        circular_sccs = find_circular_sccs(graph)
-
-        forwarder_map: dict[tuple[str, ...], tuple[tuple[str, ...], list[tuple[str, str]]]] = {}
-        all_path_mappings: dict[str, str] = {}
-
-        if not circular_sccs:
-            return module_models_list, set(), forwarder_map, all_path_mappings
-
-        # All circular SCCs are problematic and should be merged into _internal.py
-        # to break the import cycles.
-        problematic_sccs = circular_sccs
-
-        existing_modules = {module for module, _ in module_models_list}
-        internal_modules_created: set[tuple[str, ...]] = set()
-
-        result_modules: dict[tuple[str, ...], list[DataModel]] = {
-            module: list(models) for module, models in module_models_list
-        }
-
-        for scc in problematic_sccs:
-            internal_module = self.__compute_internal_module_path(scc, existing_modules | internal_modules_created)
-            internal_modules_created.add(internal_module)
-            internal_path = Path("/".join(internal_module))
-
-            all_scc_models, model_to_original_module = self.__collect_scc_models(scc, result_modules)
-            module_class_mappings, path_mapping = self.__rename_and_relocate_scc_models(
-                all_scc_models, model_to_original_module, internal_module, internal_path
-            )
-            all_scc_models = _sort_internal_module_models(all_scc_models, self.pydantic_v2_root_model_type)
-            all_path_mappings.update(path_mapping)
-
-            for scc_module in scc:
-                if scc_module in result_modules:  # pragma: no branch
-                    result_modules[scc_module] = []
-                if scc_module in module_class_mappings:  # pragma: no branch
-                    sorted_mappings = sorted(module_class_mappings[scc_module], key=operator.itemgetter(0))
-                    forwarder_map[scc_module] = (internal_module, sorted_mappings)
-            result_modules[internal_module] = all_scc_models
-
-        new_module_models: list[tuple[tuple[str, ...], list[DataModel]]] = [
-            (internal_module, result_modules[internal_module])
-            for internal_module in sorted(internal_modules_created)
-            if internal_module in result_modules  # pragma: no branch
-        ]
-
-        for module, _ in module_models_list:
-            if module not in internal_modules_created:  # pragma: no branch
-                new_module_models.append((module, result_modules.get(module, [])))
-
-        return new_module_models, internal_modules_created, forwarder_map, all_path_mappings
+        self._reject_unimportable_imports(original_module, imports, is_init=is_init)
+        self._record_written_imports(written_module, imports)
+        return f"{imports.dump()}\n\n{imports.dump_all()}\n"
 
     def __get_resolve_reference_action_parts(
         self,
         models: list[DataModel],
-        require_update_action_models: list[str],
+        require_update: Collection[ModelKey],
         *,
         use_deferred_annotations: bool,
     ) -> list[str]:
@@ -5808,60 +2120,53 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         if self.dump_resolve_reference_action is None:
             return []
 
-        require_update_action_model_paths = set(require_update_action_models)
-        required_paths_in_module = {m.path for m in models if m.path in require_update_action_model_paths}
+        positions = _ModelPositions(models, "reference update actions")
+        keyed = positions.keyed
+        required_keys_in_module = {key for key in keyed.models if key in require_update}
 
         if (
             use_deferred_annotations
-            and required_paths_in_module
+            and required_keys_in_module
             and get_resolve_reference_action_capabilities(self.dump_resolve_reference_action).filter_forward_references
         ):
-            module_positions = {m.reference.short_name: i for i, m in enumerate(models) if m.reference}
-            module_model_names = set(module_positions)
-
-            forward_needed: set[str] = set()
+            forward_needed: set[ModelKey] = set()
             for model in models:
-                if model.path not in required_paths_in_module or not model.reference:
+                if (key := model_key_of(model.reference)) not in required_keys_in_module:
                     continue
-                name = model.reference.short_name
-                pos = module_positions[name]
-                refs = {
-                    t.reference.short_name
-                    for f in model.fields
-                    for t in f.data_type.all_data_types
-                    if t.reference and t.reference.short_name in module_model_names
-                }
-                if name in refs or any(module_positions.get(r, -1) > pos for r in refs):
-                    forward_needed.add(model.path)
+                index = positions.rank(model.reference, view="legacy-forward-by-name")
+                if any(
+                    positions.names_at_or_after(reference, index, view="legacy-forward-by-name")
+                    for field in model.fields
+                    for data_type in field.data_type.all_data_types
+                    if (reference := data_type.reference) is not None
+                ):
+                    forward_needed.add(key)
 
-            # Propagate requirement through inheritance.
-            changed = True
-            required_filtered = set(forward_needed)
-            while changed:
-                changed = False
-                for model in models:
-                    if not model.reference or model.path in required_filtered:
-                        continue
-                    base_paths = {b.reference.path for b in model.base_classes if b.reference}
-                    if base_paths & required_filtered:
-                        required_filtered.add(model.path)
-                        changed = True
-
-            required_paths_in_module = required_filtered
+            required_keys_in_module = reaching(
+                forward_needed,
+                (
+                    (
+                        model_key_of(model.reference),
+                        (keyed.key_of(b.reference) for b in model.base_classes if b.reference),
+                    )
+                    for model in models
+                ),
+            )
+        required_keys_in_module |= _forward_root_model_aliases(models, positions)
 
         return [
             "\n",
             self.dump_resolve_reference_action(
-                m.reference.short_name for m in models if m.reference and m.path in required_paths_in_module
+                m.reference.short_name for m in models if model_key_of(m.reference) in required_keys_in_module
             ),
         ]
 
     def _uses_deferred_annotations(
         self,
-        with_import: bool | None,  # noqa: FBT001
-        disable_future_imports: bool,  # noqa: FBT001
+        *,
+        with_import: bool | None,
+        disable_future_imports: bool,
     ) -> bool:
-        """Return whether generated annotations use deferred evaluation."""
         if (
             disable_future_imports or not with_import
         ) and self.data_model_type.REQUIRES_EXPLICIT_DEFERRED_ANNOTATIONS_FOR_FORWARD_REFS:
@@ -5873,26 +2178,57 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
     def _has_forward_references(self, models: list[DataModel]) -> bool:  # noqa: PLR6301
         """Return whether a module contains a self or forward model reference.
 
+        A type hidden by a field of its class counts as one: the library has to resolve it from a string.
         This remains an instance method because ``snooper_to_methods`` does not
         preserve staticmethod descriptors on parser subclasses.
         """
-        positions = {model.path: index for index, model in enumerate(models)}
+        positions = _ModelPositions(models, "forward references")
         for index, model in enumerate(models):
+            hidden_names = _hidden_type_names(model)
             for field in model.fields:
                 for data_type in field.data_type.all_data_types:
-                    if (
-                        (reference := data_type.reference)
-                        and (reference_index := positions.get(reference.path)) is not None
-                        and reference_index >= index
+                    if (reference := data_type.reference) and (
+                        positions.names_at_or_after(reference, index)
+                        or (
+                            reference.short_name in hidden_names
+                            and not data_type.alias
+                            and positions.get(reference) is not None
+                        )
                     ):
                         return True
         return False
 
     def _requires_explicit_deferred_annotations(self, models: list[DataModel], config: ParseConfig) -> bool:
-        """Return whether a module needs the future annotations import."""
+        """Return whether a module needs the future annotations import on a target with native deferred annotations.
+
+        A type hidden by a field of its class needs it too: ``dataclasses`` evaluates a native annotation while the
+        class still binds the field's name, and ``typing`` resolves a string from the module first. So does an enum
+        member literal whose enum the module defines later, which a native annotation cannot hold.
+        """
         if not (config.with_import and config.use_deferred_annotations):
             return False
-        return self._has_forward_references(models)
+        if self.data_model_type.REQUIRES_EXPLICIT_DEFERRED_ANNOTATIONS_FOR_FORWARD_REFS:
+            return self._has_forward_references(models)
+        if self._quotes_hidden_types:
+            return False
+        if any(model.resolves_hidden_types_from_strings() and _hidden_type_names(model) for model in models):
+            return True
+        positions = _ModelPositions(models, "forward enum member literals")
+        return any(
+            _forward_enum_member_literals(field, positions, index)
+            for index, model in enumerate(models)
+            for field in model.fields
+        )
+
+    def _writes_module_future_annotations(self, models: list[DataModel], config: ParseConfig) -> bool:
+        """Return whether a module writes ``from __future__ import annotations`` of its own, beside the shared imports.
+
+        Only a target with native deferred annotations leaves it to the module, which needs it for its ``models``.
+        """
+        return (
+            self.target_python_version.has_native_deferred_annotations
+            and self._requires_explicit_deferred_annotations(models, config)
+        )
 
     def _get_module_future_imports(
         self,
@@ -5900,16 +2236,11 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         config: ParseConfig,
         future_imports_str: str,
     ) -> str:
-        """Return future imports required by a single generated module."""
-        if not (
-            self.data_model_type.REQUIRES_EXPLICIT_DEFERRED_ANNOTATIONS_FOR_FORWARD_REFS
-            and self.target_python_version.has_native_deferred_annotations
-        ):
+        if not self._writes_module_future_annotations(ctx.models, config):
             return future_imports_str
-        if not self._requires_explicit_deferred_annotations(ctx.models, config):
-            return future_imports_str
-        ctx.imports.append(IMPORT_ANNOTATIONS)
-        return "\n".join(import_ for import_ in (future_imports_str, str(ctx.imports.extract_future())) if import_)
+        self._import_ledger.append(ctx.imports, IMPORT_ANNOTATIONS, _DEFERRED_ANNOTATIONS)
+        future_imports = self._import_ledger.extract_future(ctx.imports, _FUTURE_IMPORTS)
+        return "\n".join(import_ for import_ in (future_imports_str, str(future_imports)) if import_)
 
     def _set_typed_extra_annotation_mode(self, *, use_deferred_annotations: bool) -> None:
         """Let the selected output configure its annotation representation."""
@@ -5921,21 +2252,24 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
 
     def _prepare_parse_config(
         self,
-        with_import: bool | None,  # noqa: FBT001
-        disable_future_imports: bool,  # noqa: FBT001
+        *,
+        with_import: bool | None,
+        disable_future_imports: bool,
         all_exports_scope: AllExportsScope | None,
         all_exports_collision_strategy: AllExportsCollisionStrategy | None,
         module_split_mode: ModuleSplitMode | None,
     ) -> ParseConfig:
-        """Prepare configuration for the parse operation."""
-        use_deferred_annotations = self._uses_deferred_annotations(with_import, disable_future_imports)
+        use_deferred_annotations = self._uses_deferred_annotations(
+            with_import=with_import, disable_future_imports=disable_future_imports
+        )
+        self._quotes_hidden_types = disable_future_imports or not with_import
 
         if (
             with_import
             and not disable_future_imports
             and not self.target_python_version.has_native_deferred_annotations
         ):
-            self.imports.append(IMPORT_ANNOTATIONS)
+            self._import_ledger.append(self.imports, IMPORT_ANNOTATIONS, _DEFERRED_ANNOTATIONS)
 
         return ParseConfig(
             with_import=bool(with_import),
@@ -5952,69 +2286,25 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         *,
         is_multi_module_output: bool,
     ) -> CodeFormatter:
-        from datamodel_code_generator.format import CodeFormatter, resolve_use_type_checking_imports  # noqa: PLC0415
+        from datamodel_code_generator.format import CodeFormatter, _model_formatter_arguments  # noqa: PLC0415
 
-        effective_use_type_checking_imports = resolve_use_type_checking_imports(
-            self.use_type_checking_imports,
-            is_multi_module_output=is_multi_module_output,
-            formatters=self.formatters,
-            requires_runtime_imports_with_ruff_check=self.data_model_type.REQUIRES_RUNTIME_IMPORTS_WITH_RUFF_CHECK,
-        )
         return CodeFormatter(
-            self.target_python_version,
-            settings_path,
-            self.wrap_string_literal,
-            skip_string_normalization=not self.use_double_quotes,
+            settings_path=settings_path,
             known_third_party=self.known_third_party,
-            custom_formatters=self.custom_formatter,
-            custom_formatters_kwargs=self.custom_formatters_kwargs,
-            encoding=self.encoding,
-            formatters=self.formatters,
-            builtin_format_line_length=self.builtin_format_line_length,
-            use_type_checking_imports=effective_use_type_checking_imports,
             defer_formatting=self.defer_formatting,
             formatter_cwd=self.run_context.formatter_cwd,
+            **_model_formatter_arguments(
+                self,
+                custom_formatters=self.custom_formatter,
+                backend=self.data_model_type,
+                is_multi_module_output=is_multi_module_output,
+            ),
         )
-
-    def _find_invalid_inferred_modules(  # noqa: PLR6301
-        self, sorted_data_models: SortedDataModels
-    ) -> set[ModulePath]:
-        """Return non-canonical module paths created by automatic dotted-name inference."""
-        invalid_modules: set[ModulePath] = set()
-        for model in sorted_data_models.values():
-            original_name = model.reference.original_name
-            if model.file_path is not None or "." not in original_name:
-                continue
-            module = tuple(model.module_path)
-            if (
-                module
-                and split_module_name(
-                    original_name,
-                    treat_dot_as_module=None,
-                    strict_dotted_module_names=True,
-                )
-                is None
-            ):
-                invalid_modules.add(module)
-        return invalid_modules
 
     @staticmethod
     def _stdout_model_fingerprint(model: DataModel) -> HashableComparable:
         """Return the final rendered definition without using the pre-processing dedup cache."""
-        import_fingerprint = tuple(
-            sorted({
-                (False, "", import_.import_, "")
-                if "." in import_.import_
-                else (
-                    import_.from_ is not None,
-                    import_.from_ or "",
-                    import_.import_,
-                    "" if not import_.alias or import_.alias == import_.import_ else import_.alias,
-                )
-                for import_ in model.imports
-            })
-        )
-        return model.render(class_name=model.class_name), import_fingerprint
+        return _stdout_repair.stdout_model_fingerprint(model)
 
     @staticmethod
     def _find_shadowed_stdout_models(
@@ -6027,10 +2317,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         generated_names = binding_context.models_by_name.keys()
         last_model_binding: dict[str, DataModel | None] = {}
         normalized_to_module = {
-            _normalize_result_module_path(
-                module,
-                treat_dot_as_module=binding_context.treat_dot_as_module,
-            ): module
+            normalized_path(module, treat_dot_as_module=binding_context.treat_dot_as_module): module
             for module in results
         }
         for normalized_module in sorted(normalized_to_module):
@@ -6103,32 +2390,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
 
     def _get_source_data_fingerprint(self) -> bytes | None:
         """Hash parsed root and reference data without allocating one serialized copy."""
-        from contextlib import suppress  # noqa: PLC0415
-        from hashlib import sha256  # noqa: PLC0415
-        from pickle import Pickler  # noqa: PLC0415, S403
-
-        digest = sha256()
-
-        class DigestWriter:
-            __slots__ = ()
-
-            @staticmethod
-            def write(data: bytes, /) -> int:
-                digest.update(data)
-                return len(data)
-
-        source_data = (
-            getattr(self, "raw_obj", None),
-            sorted(getattr(self, "remote_object_cache", {}).items()),
-            sorted((getattr(self, "_python_type_expressions", None) or {}).items()),
-        )
-        # Parsed YAML may contain mixed or non-JSON scalar mapping keys. Pickle preserves
-        # their types and streams directly into the digest; unsupported extension objects
-        # simply disable the optional retry so a completed legacy result is never lost.
-        with suppress(Exception):
-            Pickler(DigestWriter(), protocol=5).dump(source_data)
-            return digest.digest()
-        return None
+        return _stdout_repair.get_source_data_fingerprint(self)
 
     def _inspect_invalid_dotted_stdout(
         self,
@@ -6138,107 +2400,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         results: dict[ModulePath, Result],
     ) -> None:
         """Record a narrow repair plan after every module transformation has completed."""
-        if not (self.repair_invalid_dotted_stdout or self.forced_invalid_dotted_stdout_repair_modules):
-            return
-        invalid_modules = (
-            set()
-            if self.forced_invalid_dotted_stdout_repair_modules
-            else self._find_invalid_inferred_modules(sorted_data_models)
-        )
-        if self.repair_invalid_dotted_stdout and not invalid_modules:
-            return
-
-        defect_models = Parser._find_stdout_defect_models(
-            contexts,
-            results,
-            self.imports,
-            with_import=config.with_import,
-            treat_dot_as_module=self.treat_dot_as_module,
-        )
-        if (
-            getattr(self, "openapi_include_info_version", False)
-            and getattr(self, "openapi_info_version", None) is not None
-            and any(
-                _normalize_result_module_path(module, treat_dot_as_module=self.treat_dot_as_module)
-                > _normalize_result_module_path(("__init__.py",), treat_dot_as_module=self.treat_dot_as_module)
-                and _TOP_LEVEL_FUTURE_IMPORT_PATTERN.search(result.body)
-                for module, result in results.items()
-            )
-        ):
-            defect_models.update(model for ctx in contexts for model in ctx.models)
-        self.stdout_result_usable = not defect_models
-        if self.forced_invalid_dotted_stdout_repair_modules:
-            self.generated_model_inventory = tuple(sorted(model.path for ctx in contexts for model in ctx.models))
-            self.source_data_fingerprint = self._get_source_data_fingerprint()
-            return
-        if not defect_models or config.module_split_mode is not None:
-            return
-
-        repair_modules: set[ModulePath] = set()
-        for model in defect_models:
-            module = tuple(model.module_path)
-            matching_module: ModulePath = ()
-            for invalid_module in invalid_modules:
-                if len(invalid_module) > len(matching_module) and module[: len(invalid_module)] == invalid_module:
-                    matching_module = invalid_module
-            if matching_module:
-                repair_modules.add(matching_module)
-
-        live_models = [model for ctx in contexts for model in ctx.models]
-        if not repair_modules or any(model.file_path is not None for model in live_models):
-            return
-        if (source_fingerprint := self._get_source_data_fingerprint()) is None:
-            return
-        # The retry flattens every stdout model. Pass every non-canonical inferred
-        # module so canonical modules reserve their existing names before any of them.
-        self.invalid_dotted_stdout_repair_modules = tuple(sorted(invalid_modules))
-        self.generated_model_inventory = tuple(sorted(model.path for model in live_models))
-        self.source_data_fingerprint = source_fingerprint
-
-    def _flatten_invalid_modules(
-        self,
-        live_models: list[DataModel],
-        affected_models: list[DataModel],
-    ) -> bool:
-        """Flatten selected inferred modules while preserving all unaffected names."""
-        resolver = self.model_resolver
-        affected_model_ids = {id(model) for model in affected_models}
-        unavailable_names = resolver.exclude_names | {
-            model.class_name for model in live_models if id(model) not in affected_model_ids
-        }
-        unavailable_names.update(import_.alias or import_.import_ for model in live_models for import_ in model.imports)
-        scoped_resolver = ModelResolver(
-            exclude_names=unavailable_names,
-            duplicate_name_suffix="Model",
-            custom_class_name_generator=lambda name: name,
-            duplicate_name_suffix_map=resolver.duplicate_name_suffix_map,
-        )
-        new_names: dict[DataModel, str] = {}
-        for index, model in enumerate(affected_models):
-            new_names[model] = scoped_resolver.add(
-                [str(index)],
-                model.class_name,
-                class_name=True,
-                model_type="enum" if isinstance(model, Enum) else "model",
-                preserve_class_name=True,
-            ).name
-
-        generation_index = self.generation_store.index
-        models_to_clear = set(affected_models)
-        for model in affected_models:
-            models_to_clear.update(
-                owner_model
-                for fact in generation_index.data_type_facts_for_reference(model.reference)
-                if (owner_model := generation_index.owner_model_for_data_type(fact.data_type)) is not None
-            )
-
-        for model, new_name in new_names.items():
-            self.generation_store.rename_model(model, reference_name=new_name, clear_duplicate_name=True)
-        resolver.refresh_reference_names()
-        for model in models_to_clear:
-            model.clear_imports_cache()
-            model._dedup_key_cache.clear()  # noqa: SLF001
-        return True
+        _stdout_repair.inspect_invalid_dotted_stdout(self, contexts, sorted_data_models, config, results)
 
     def _apply_forced_invalid_dotted_stdout_repair(
         self,
@@ -6246,78 +2408,36 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         module_split_mode: ModuleSplitMode | None,
     ) -> bool:
         """Apply the repair roots proven necessary by a completed legacy pass."""
-        if module_split_mode is not None or not (affected_modules := self.forced_invalid_dotted_stdout_repair_modules):
-            return False
-        live_models = [model for _, models in module_models for model in models]
-        originally_affected_models = [
-            model
-            for model in live_models
-            if any(tuple(model.module_path)[: len(module)] == module for module in affected_modules)
-        ]
-        if not originally_affected_models or any(model.file_path is not None for model in live_models):
-            return False  # pragma: no cover - first-pass inventory and source checks make this a safety fallback.
-        originally_affected_ids = {id(model) for model in originally_affected_models}
-        # Preserve existing root/canonical names first, then assign conflict-free flat
-        # names to the invalid roots that made the completed legacy output unusable.
-        unaffected_models = [model for model in live_models if id(model) not in originally_affected_ids]
-        flatten_order = [model for model in unaffected_models if not model.module_path]
-        flatten_order.extend(model for model in unaffected_models if model.module_path)
-        flatten_order.extend(originally_affected_models)
-        return self._flatten_invalid_modules(live_models, flatten_order)
+        return _stdout_repair.apply_forced_invalid_dotted_stdout_repair(self, module_models, module_split_mode)
 
     def _build_module_structure(
         self,
         sorted_data_models: SortedDataModels,
-        require_update_action_models: list[str],
         module_split_mode: ModuleSplitMode | None,
+        all_exports_scope: AllExportsScope | None,
     ) -> tuple[
         ModuleModels,
         set[ModulePath],
         ForwarderMap,
-        dict[str, str],
         dict[DataModel, tuple[ModulePath, list[DataModel]]],
         dict[str, str],
     ]:
-        """Build module structure from sorted models."""
-        module_models = _group_models_by_module(sorted_data_models.values(), module_split_mode)
-        model_to_module_models, model_path_to_module_name = _index_module_models(module_models, module_split_mode)
-        for _, models in module_models:
-            self.__delete_duplicate_models(models)
-            self.__replace_duplicate_name_in_module(models)
+        """Build module structure from sorted models.
 
-        if self._apply_forced_invalid_dotted_stdout_repair(module_models, module_split_mode):
-            live_model_ids = {id(model) for _, models in module_models for model in models}
-            module_models = _group_models_by_module(
-                (model for model in sorted_data_models.values() if id(model) in live_model_ids),
-                module_split_mode,
-            )
-            model_to_module_models, model_path_to_module_name = _index_module_models(module_models, module_split_mode)
-
-        shared_module_entry = self.__reuse_model_tree_scope(
-            module_models, require_update_action_models, module_split_mode
-        )
-        if shared_module_entry:
-            module_models.insert(0, shared_module_entry)
-            if module_split_mode == ModuleSplitMode.Single:
-                model_to_module_models, model_path_to_module_name = _index_module_models(
-                    module_models, module_split_mode
-                )
-
-        module_models, internal_modules, forwarder_map, path_mapping = self.__resolve_circular_imports(module_models)
-
-        if path_mapping:
-            require_update_action_models[:] = [path_mapping.get(path, path) for path in require_update_action_models]
-
+        Reuse compares the tags of discriminated unions as their mappings give them before any model is merged,
+        since merging redirects the variants of a union to models that its mapping does not name.
+        """
+        state = _StructureState(sorted_data_models, module_split_mode, all_exports_scope)
+        self.__runner().run_steps(STRUCTURE_BODY, self, state)
         return (
-            module_models,
-            internal_modules,
-            forwarder_map,
-            path_mapping,
-            model_to_module_models,
-            model_path_to_module_name,
+            state.module_models,
+            state.internal_modules,
+            state.forwarder_map,
+            state.model_to_module_models,
+            state.model_path_to_module_name,
         )
 
-    def _process_single_module(  # noqa: PLR0913, PLR0917
+    def _process_single_module(  # noqa: PLR0917
         self,
         module_: ModulePath,
         models: list[DataModel],
@@ -6328,167 +2448,33 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         require_update_action_models: list[str],
         unused_models: list[DataModel],
     ) -> ModuleContext:
-        """Process a single module and return its context."""
         imports = Imports(self.use_exact_imports)
         module, is_init = _resolve_module_file(module_, results)
-        module_name = _module_name_from_module_path(module_)
+        module_name = dotted_module(module_)
         # Tree-scope reuse creates synthetic models without a file_path. Keep
         # their ownership in this module for relative import planning without
         # changing the file path used by generated filename headers.
         for model in models:
-            model_path_to_module_name.setdefault(model.path, module_name)
-        can_retain_cache = _can_retain_model_imports_cache(
-            models,
-            configured_types_are_builtin=self._configured_generation_types_are_builtin,
-        )
-
+            _assign_module_name(model_path_to_module_name, model, module_name, keep=True)
         all_module_fields = {field.name for model in models for field in model.fields if field.name is not None}
-        scoped_model_resolver = ModelResolver(exclude_names=all_module_fields)
-
-        can_retain_cache = self.__prepare_module_models(
-            models,
-            all_module_fields=all_module_fields,
-            imports=imports,
-            scoped_model_resolver=scoped_model_resolver,
-            is_init=is_init,
-            internal_modules=internal_modules,
-            model_path_to_module_name=model_path_to_module_name,
-            can_retain_cache=can_retain_cache,
+        scoped_model_resolver = scheme_resolver(
+            "imported-name", target_python_version=self.target_python_version, exclude_names=all_module_fields
         )
-        unused_models_start = len(unused_models)
-        models = self.__process_module_models(
-            models,
-            unused_models=unused_models,
+        state = _ModuleState(
+            is_init=is_init,
+            model_list=models,
             imports=imports,
             scoped_model_resolver=scoped_model_resolver,
+            all_module_fields=all_module_fields,
+            config=config,
+            internal_modules=internal_modules,
             model_path_to_module_name=model_path_to_module_name,
             require_update_action_models=require_update_action_models,
-            use_deferred_annotations=config.use_deferred_annotations,
-            can_retain_cache=can_retain_cache,
+            unused_models=unused_models,
         )
-        current_unused_models: Sequence[DataModel] = ()
-        if unused_models_start != len(unused_models):
-            current_unused_models = unused_models[unused_models_start:]
-        self.__finalize_module_models(
-            models,
-            unused_models=current_unused_models,
-            use_deferred_annotations=config.use_deferred_annotations,
-            can_retain_cache=can_retain_cache,
-        )
-
-        return ModuleContext(module, module_, models, is_init, imports, scoped_model_resolver)
-
-    def __prepare_module_models(  # noqa: PLR0913
-        self,
-        models: list[DataModel],
-        *,
-        all_module_fields: set[str],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        is_init: bool,
-        internal_modules: set[ModulePath],
-        model_path_to_module_name: dict[str, str],
-        can_retain_cache: bool,
-    ) -> bool:
-        """Prepare aliases, imports, and inherited enums before default processing."""
-        if "Decimal" in all_module_fields:
-            self._constrained_decimal_alias_model_ids.update(map(id, models))
-        self.__alias_shadowed_imports(models, all_module_fields, can_retain_cache=can_retain_cache)
-        self.__override_required_field(models, can_retain_cache=can_retain_cache)
-        self.__replace_unique_list_to_set(models, can_retain_cache=can_retain_cache)
-        self.__change_from_import(
-            models,
-            imports,
-            scoped_model_resolver,
-            init=is_init,
-            internal_modules=internal_modules,
-            model_path_to_module_name=model_path_to_module_name,
-        )
-        self.__extract_inherited_enum(models)
-        return can_retain_cache and _can_retain_model_imports_cache(
-            models,
-            configured_types_are_builtin=self._configured_generation_types_are_builtin,
-        )
-
-    def __process_module_models(  # noqa: PLR0913
-        self,
-        models: list[DataModel],
-        *,
-        unused_models: list[DataModel],
-        imports: Imports,
-        scoped_model_resolver: ModelResolver,
-        model_path_to_module_name: dict[str, str],
-        require_update_action_models: list[str],
-        use_deferred_annotations: bool,
-        can_retain_cache: bool,
-    ) -> list[DataModel]:
-        """Apply defaults and model transforms before final type adjustments."""
-        self.__set_reference_default_value_to_field(models, can_retain_cache=can_retain_cache)
-        self.__reuse_model(models, require_update_action_models)
-        try:
-            self.__collapse_root_models(
-                models,
-                unused_models,
-                imports,
-                scoped_model_resolver,
-                model_path_to_module_name,
-            )
-        except RecursionError as exc:
-            raise _CollapseRootModelsRecursionError from exc
-        self.__set_default_enum_member(models, can_retain_cache=can_retain_cache)
-        self.__sort_models(models, imports, use_deferred_annotations=use_deferred_annotations)
-        self.__change_field_name(models, can_retain_cache=can_retain_cache)
-        self.__restore_inherited_field_names_for_unique_aliases(models)
-        self.__apply_discriminator_type(models, imports, can_retain_cache=can_retain_cache)
-        self.__set_one_literal_on_default(models, can_retain_cache=can_retain_cache)
-        for model in models:
-            model.refresh_field_config()
-        self.__fix_constructor_field_ordering(models)
-
-        return self.__remove_overridden_models(models)
-
-    def __assign_forward_reference_fields(  # noqa: PLR6301
-        self, models: list[DataModel], *, can_retain_cache: bool
-    ) -> None:
-        """Let each model render fields by assignment when ``Field()`` inside ``Annotated`` would be unsafe.
-
-        This remains an instance method because ``snooper_to_methods`` does not preserve staticmethod descriptors
-        on parser subclasses.
-        """
-        positions = {model.path: index for index, model in enumerate(models)}
-        for index, model in enumerate(models):
-            if model.assign_forward_reference_fields(positions, index):
-                _clear_model_imports_cache_if_retained(model, can_retain_cache=can_retain_cache)
-
-    def __finalize_module_models(
-        self,
-        models: list[DataModel],
-        *,
-        unused_models: Sequence[DataModel],
-        use_deferred_annotations: bool,
-        can_retain_cache: bool,
-    ) -> None:
-        """Apply final type metadata and invalidate imports only when required."""
-        self.__apply_type_overrides(models)
-        self.__update_type_aliases(
-            models,
-            self.pydantic_v2_root_model_type,
-            use_deferred_annotations=use_deferred_annotations,
-            defers_recursive_containers=(target := self.target_pydantic_version) is None
-            or _is_pydantic_version_at_least(target, _TYPE_ALIAS_MODULE_NAMESPACE_PYDANTIC_MINIMUM),
-            generation_store=self.generation_store,
-            can_retain_cache=can_retain_cache,
-        )
-        if not unused_models:
-            live_models = models
-        else:
-            unused_model_ids = {id(model) for model in unused_models}
-            live_models = [model for model in models if id(model) not in unused_model_ids]
-        self.__set_validate_default_on_fields(live_models, can_retain_cache=can_retain_cache)
-        if self.use_annotated and use_deferred_annotations:
-            self.__assign_forward_reference_fields(models, can_retain_cache=can_retain_cache)
-        if not can_retain_cache:
-            _clear_model_imports_cache(models)
+        self.__runner().run_steps(MODULE_BODY, self, state)
+        self._prepared_modules.append(_PreparedModule.of(state))
+        return ModuleContext(module, module_, state.model_list, is_init, imports, scoped_model_resolver)
 
     def _finalize_structured_imports(self, contexts: list[ModuleContext]) -> None:
         """Resolve aliases introduced after generic base classes are applied."""
@@ -6498,454 +2484,241 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         if models := [
             model for ctx in contexts for model in ctx.models if id(model) in self._constrained_decimal_alias_model_ids
         ]:
-            has_structured_imports = self.__normalize_default_value_constraints(models) or has_structured_imports
+            has_structured_imports = (
+                normalize_default_value_constraints(
+                    self, models, data_type_manager=self.data_type_manager, import_overrides=self._import_overrides
+                )
+                or has_structured_imports
+            )
         if not has_structured_imports:
             return
         for ctx in contexts:
             all_module_fields = {field.name for model in ctx.models for field in model.fields if field.name is not None}
-            self.__alias_shadowed_imports(
+            alias_shadowed_imports(
+                self,
                 ctx.models,
                 all_module_fields,
-                can_retain_cache=_can_retain_model_imports_cache(
-                    ctx.models,
-                    configured_types_are_builtin=self._configured_generation_types_are_builtin,
-                ),
                 module_imports=ctx.imports,
             )
 
-    def _merge_runtime_expression_imports(  # noqa: PLR6301
+    def _merge_runtime_expression_imports(
         self,
         contexts: list[ModuleContext],
         model_imports: dict[DataModel, tuple[Import, ...]],
     ) -> None:
         """Merge producer-registered imports only on the runtime-expression path."""
+        if not self._has_runtime_expressions:
+            return
         for ctx in contexts:
             for model in ctx.models:
                 runtime_imports: list[Import] = []
-                for field in model.fields:
+                for field, hint_type in _hint_data_types(model):
                     runtime_imports.extend(field.runtime_expression_imports)
-                    for data_type in field.data_type.all_data_types:
+                    for data_type in hint_type.all_data_types:
                         runtime_imports.extend(data_type.runtime_expression_imports)
                 if runtime_imports:
                     model_imports[model] = (*model_imports[model], *runtime_imports)
-                    ctx.imports.append(runtime_imports)
+                    self._import_ledger.append(
+                        ctx.imports, runtime_imports, ImportProducer("runtime-expressions", model)
+                    )
 
     def _prepare_schema_runtime_validation_module_code(self, contexts: list[ModuleContext]) -> None:
         """Plan opt-in module helpers before their imports are collected."""
         for ctx in contexts:
             self.data_model_type.prepare_module_code(ctx.models)
 
-    def _sync_schema_runtime_validation_module_imports(  # noqa: PLR6301
+    def _sync_schema_runtime_validation_module_imports(
         self,
         contexts: list[ModuleContext],
         model_imports: dict[DataModel, tuple[Import, ...]],
     ) -> None:
-        """Merge imports added by module planning into finalized module imports.
-
-        This remains an instance method because ``snooper_to_methods`` does not
-        preserve inherited static methods on parser subclasses.
-        """
+        """Merge imports added by module planning into finalized module imports."""
         for ctx in contexts:
             for model in ctx.models:
                 prepared_imports = model.imports
-                ctx.imports.append(import_ for import_ in prepared_imports if import_ not in model_imports[model])
+                self._import_ledger.append(
+                    ctx.imports,
+                    [import_ for import_ in prepared_imports if import_ not in model_imports[model]],
+                    ImportProducer("schema-validators", model),
+                )
                 model_imports[model] = prepared_imports
 
-    def __prepare_type_alias_fields(self, contexts: list[ModuleContext], unused_models: list[DataModel]) -> None:
-        """Prepare alias bodies once every module has collapsed its roots.
-
-        A type alias has no model config to select Python's regex engine, so its patterns carry it,
-        and its constraints use ``Annotated`` because type checkers reject ``con*`` calls in aliases.
-        Module imports drop the replaced ``con*`` imports; finalization adds the annotation imports.
-        """
-        if (prepare_field := self.data_model_field_type.PREPARE_TYPE_ALIAS_FIELD) is None:
-            return
-        prepared_patterns: dict[str, PythonRuntimeExpression] = {}
-        unused_model_ids = {id(model) for model in unused_models}
-        replace_field_type = self.generation_store.replace_field_type
-        for ctx in contexts:
-            for model in ctx.models:
-                if not isinstance(model, TypeAliasBase) or id(model) in unused_model_ids or not model.fields:
-                    continue
-                previous_imports = model.imports
-                if prepare_field(field := model.fields[0], prepared_patterns, replace_field_type):
-                    field.invalidate_semantic_caches()
-                    current_imports = model.imports
-                    ctx.imports.remove(import_ for import_ in previous_imports if import_ not in current_imports)
-                    self._register_runtime_expression()
-
-    def _finalize_modules(  # noqa: PLR0912
+    def _finalize_modules(
         self,
         contexts: list[ModuleContext],
         unused_models: list[DataModel],
         model_to_module_models: dict[DataModel, tuple[ModulePath, list[DataModel]]],
         module_to_import: dict[ModulePath, Imports],
+        forwarder_map: ForwarderMap,
+        *,
+        with_import: bool,
+        config: ParseConfig,
+        internal_modules: set[ModulePath],
+        model_path_to_module_name: dict[str, str],
     ) -> None:
-        """Finalize module processing: apply generic base class and remove unused imports."""
-        self.__apply_generic_base_class(contexts)
-        all_models = [model for ctx in contexts for model in ctx.models]
-        self.__prepare_type_alias_fields(contexts, unused_models)
-        self.__mark_set_item_models_hashable(all_models)
-        self._finalize_structured_imports(contexts)
-        if self.use_default_factory_for_optional_nested_models:
-            # Inherited defaults may have changed since a consumer first queried its factory imports.
-            _clear_model_imports_cache(all_models)
-        if self.use_root_model_sequence_interface:
-            for model in all_models:
-                model.finalize_sequence_interface()
-        model_imports = {model: model.imports for ctx in contexts for model in ctx.models}
+        """Finish the render preparation of every module and collect the imports of each module.
 
-        for ctx in contexts:
-            for model in ctx.models:
-                ctx.imports.append(model_imports[model])
+        The pipeline runs it after the generic base class, the decision phase and the render preparation of each
+        module, which ``_process_single_module`` hands over.
+        """
+        state = _FinalizeState(
+            contexts,
+            unused_models,
+            model_to_module_models,
+            module_to_import,
+            forwarder_map,
+            with_import,
+            config,
+            internal_modules,
+            model_path_to_module_name,
+        )
+        memo = self.generation_store._memo  # noqa: SLF001
+        current = {RENDER_READY: RenderReady(type(self), memo), PARSE_MEMO: memo}
+        with context_values({variable: value for variable, value in current.items() if variable.get() is None}):
+            self.__runner().run_steps(FINALIZE_SEGMENTS, self, state)
 
-        for unused_model in unused_models:
-            module, models = model_to_module_models[unused_model]
-            if unused_model in models:  # pragma: no branch
-                imports = module_to_import[module]
-                imports.remove(model_imports.get(unused_model, unused_model.imports))
-                models.remove(unused_model)
-
-        if self.config.aliases:
-            for ctx in contexts:
-                for model in ctx.models:
-                    self.model_resolver.validate_explicit_field_aliases(model.fields, self.field_name_model_type)
-
-        if self.generate_schema_validators:
-            self._prepare_schema_runtime_validation_module_code(contexts)
-            self._sync_schema_runtime_validation_module_imports(contexts, model_imports)
-
-        if self._has_runtime_expressions:
-            self._merge_runtime_expression_imports(contexts, model_imports)
-
-        for ctx in contexts:
-            used_names = self._collect_used_names_from_models(ctx.models, model_imports)
-            ctx.imports.remove_unused(used_names)
-
-        for ctx in contexts:
-            self.data_model_type.resolve_module_import_conflicts(ctx.models, model_imports, ctx.imports)
-
-        for ctx in contexts:
-            _bind_module_field_names(ctx.models, ctx.imports)
-
-        renamed_models = False
-        for ctx in contexts:
-            renamed_models = (
-                self.__change_imported_model_name(ctx.models, ctx.imports, ctx.scoped_model_resolver) or renamed_models
-            )
-        if self.use_root_model_sequence_interface and renamed_models:
-            for model in all_models:
-                model.finalize_sequence_interface()
-        if self.generate_schema_validators and renamed_models:
-            # Helper-name reservations include referenced models from other modules,
-            # so a rare import collision must invalidate every module plan.
-            for ctx in contexts:
-                self.data_model_type.invalidate_module_code_cache(ctx.models)
-            self._prepare_schema_runtime_validation_module_code(contexts)
-            # Renaming only changes synthetic helper names; capabilities and their
-            # import set stay invariant. Keep snapshots synchronized defensively.
-            self._sync_schema_runtime_validation_module_imports(contexts, model_imports)
-
-        match self._import_overrides:
-            case None:
-                return
-            case overrides:
-                _remap_imports(self.imports, overrides)
-                for ctx in contexts:
-                    _remap_imports(ctx.imports, overrides)
-        return
-
-    def _check_model_inheritance(self, contexts: Sequence[ModuleContext]) -> None:  # noqa: PLR0912, PLR0914, PLR0915
+    def _check_model_inheritance(self, contexts: Sequence[ModuleContext]) -> None:
         """Reject invalid builtin inheritance; an existing topological order needs no DFS."""
-        backend = self.data_model_type.__module__
-        ordinary_backends = {
-            "datamodel_code_generator.model.pydantic_v2.base_model",
-            "datamodel_code_generator.model.pydantic_v2.dataclass",
-            "datamodel_code_generator.model.dataclass",
-        }
-        typed_dict = backend == "datamodel_code_generator.model.typed_dict"
-        struct = backend == "datamodel_code_generator.model.msgspec"
-        if backend not in ordinary_backends and not typed_dict and not struct:
-            return
-        if (
-            typed_dict
-            and (custom_template_dir := self.custom_template_dir) is not None
-            and cached_path_exists(custom_template_dir / "TypedDictClass.jinja2")
-        ):
-            return
+        _inheritance_check.check_model_inheritance(self, contexts)
 
-        def builtin(model: DataModel) -> bool:
-            return type(model) is self.data_model_type and not (
-                self.custom_template_dir is not None and model._uses_custom_root_template  # noqa: SLF001
-            )
-
-        def emitted_bases(model: DataModel) -> list[BaseClassDataType]:
-            if not builtin(model) or (typed_dict and getattr(model, "is_functional_syntax", False)):
-                return []
-            return model.base_classes
-
-        if not any(base.reference for ctx in contexts for model in ctx.models for base in emitted_bases(model)):
-            return
-
-        models = [model for ctx in contexts for model in ctx.models]
-        positions = [(ctx_index, index) for ctx_index, ctx in enumerate(contexts) for index in range(len(ctx.models))]
-        identities = {id(model): index for index, model in enumerate(models)}
-        for index, model in enumerate(models):
-            references = [base.reference for base in emitted_bases(model) if base.reference]
-            if len(references) > 1 or (references and identities.get(id(references[0].source), index) >= index):
-                break
-        else:
-            if struct:
-                for ctx in contexts:
-                    self.data_model_type.render_module_code(ctx.models)
-            return
-
-        paths: dict[str, list[DataModel]] = defaultdict(list)
-        for model in models:
-            paths[model.path].append(model)
-        parents: list[list[int]] = [[] for _ in models]
-        closed = [backend in ordinary_backends and builtin(model) for model in models]
-        overrides = self._import_overrides or {}
-        ordered = True
-        for index, model in enumerate(models):
-            ctx_index, _ = positions[identities[id(model)]]
-            ctx = contexts[ctx_index]
-            for base in emitted_bases(model):
-                reference = base.reference
-                if reference is None:
-                    terminal = base.import_
-                    closed[index] = closed[index] and (
-                        backend == "datamodel_code_generator.model.pydantic_v2.base_model"
-                        and terminal is not None
-                        and terminal.from_ == "pydantic"
-                        and terminal.import_ == "BaseModel"
-                        and base.type_hint == (terminal.alias or terminal.import_)
-                    )
-                    continue
-                candidates = paths.get(reference.path, [])
-                if len(candidates) != 1 or reference.source is not candidates[0]:
-                    closed[index] = False
-                    continue
-                parent = candidates[0]
-                parent_index = identities[id(parent)]
-                parent_ctx_index, _ = positions[parent_index]
-                imported = ctx.imports.reference_paths.get(reference.path)
-                binding = (
-                    parent.class_name
-                    if ctx_index == parent_ctx_index
-                    else (imported.alias or imported.import_)
-                    if imported is not None and imported.import_ not in overrides
-                    else None
-                )
-                if base.type_hint != binding:
-                    closed[index] = False
-                    continue
-                parents[index].append(parent_index)
-                ordered = ordered and parent_index < index
-
-        if struct:
-            for ctx in contexts:
-                self.data_model_type.render_module_code(ctx.models)
-
-        def label(index: int) -> str:
-            model = models[index]
-            return f"{model.class_name} ({redact_reference(model.path)})"
-
-        postorder = list(range(len(models))) if ordered else []
-        if not ordered:
-            completed: set[int] = set()
-            for start in range(len(models)):
-                if start in completed:
-                    continue
-                active = {start: 0}
-                stack = [(start, iter(parents[start]))]
-                while stack:
-                    index, remaining = stack[-1]
-                    if (parent := next(remaining, None)) is None:
-                        stack.pop()
-                        active.pop(index)
-                        completed.add(index)
-                        postorder.append(index)
-                    elif parent in active:
-                        cycle = [item for item, _ in stack[active[parent] :]]
-                        cycle.append(parent)
-                        msg = "Generated model inheritance cycle: " + " -> ".join(map(label, cycle))
-                        raise Error(msg)
-                    elif parent not in completed:
-                        active[parent] = len(stack)
-                        stack.append((parent, iter(parents[parent])))
-
-            for index, direct in enumerate(parents):
-                ctx_index, position = positions[identities[id(models[index])]]
-                for parent in direct:
-                    parent_ctx_index, parent_position = positions[parent]
-                    if ctx_index == parent_ctx_index and parent_position >= position:
-                        msg = (
-                            f"Generated model {label(index)} requires local base {label(parent)} before its definition."
-                        )
-                        raise Error(msg)
-
-        for index in postorder:
-            closed[index] = closed[index] and all(closed[parent] for parent in parents[index])
-        joins = [index for index in postorder if closed[index] and len(parents[index]) > 1]
-        if not joins:
-            return
-        join_set = set(joins)
-        uses: Counter[int] = Counter()
-        for index in joins:
-            for direct_parent in parents[index]:
-                parent = direct_parent
-                while parent not in join_set and parents[parent]:
-                    parent = parents[parent][0]
-                if parent in join_set:
-                    uses[parent] += 1
-        linearizations: dict[int, list[int]] = {}
-        for index in joins:
-            sequences: list[list[int]] = []
-            consumed: list[int] = []
-            for direct_parent in parents[index]:
-                parent = direct_parent
-                sequence: list[int] = []
-                while parent not in join_set:
-                    sequence.append(parent)
-                    if not parents[parent]:
-                        break
-                    parent = parents[parent][0]
-                if parent in join_set:
-                    sequence.extend(linearizations[parent])
-                    consumed.append(parent)
-                sequences.append(sequence)
-            sequences.append(parents[index])
-            merged = c3_merge([sequence.copy() for sequence in sequences], key=str)
-            order = {item: position for position, item in enumerate(merged)}
-            if any(
-                len(sequence) != len(set(sequence))
-                or any(order[left] >= order[right] for left, right in pairwise(sequence))
-                for sequence in sequences
-            ):
-                msg = (
-                    f"Generated model {label(index)} has inconsistent method resolution order for generated bases "
-                    + ", ".join(map(label, parents[index]))
-                    + "."
-                )
-                raise Error(msg)
-            if uses[index]:
-                linearizations[index] = [index, *merged]
-            for parent in consumed:
-                uses[parent] -= 1
-                if not uses[parent]:
-                    del linearizations[parent]
-
-    def _set_nested_model_default_factory_metadata(
+    def _nested_model_default_factory_decision(
         self,
-        contexts: list[ModuleContext],
-        require_update_action_models: list[str],
-    ) -> None:
-        """Record declaration order and recursive model components for default factories."""
-        recursive_paths_by_model: dict[str, frozenset[str]] = {}
-        if require_update_action_models:
-            models = [model for ctx in contexts for model in ctx.models]
-            live_paths = {model.path for model in models}
-            graph: ModuleGraph = {
-                (model.path,): {
-                    (reference_path,)
-                    for reference_path in self.generation_store.index.reference_classes_for_model(model)
-                    if reference_path in live_paths
-                }
-                for model in models
-            }
-            for component in find_circular_sccs(graph):
-                recursive_paths = frozenset(node[0] for node in component)
-                recursive_paths_by_model.update((path, recursive_paths) for path in recursive_paths)
+        modules: Sequence[Sequence[DataModel]],
+        require_update: Collection[ModelKey],
+    ) -> NestedFactoryMetadata:
+        """Decide the declaration order and the reference cycles that the nested models' default factories read.
 
-        for module_index, ctx in enumerate(contexts):
-            _set_nested_model_default_factory_order(ctx.models, module_index, recursive_paths_by_model)
+        ``modules`` are the model lists the modules write, in order; a model's position is its index in its list.
+        """
+        recursive_keys_by_model: dict[ModelKey, frozenset[ModelKey]] = {}
+        if require_update:
+            snapshot = GraphSnapshot.NESTED_MODEL_DEFAULT_FACTORIES
+            keyed = keyed_models((model for models in modules for model in models), snapshot.value)
+            index = self.generation_store.index
+            graph = index.reference_graph(snapshot, keyed)
+            for component in graph.circular_components((EdgeKind.REFERENCE,)):
+                recursive_keys = frozenset(component)
+                recursive_keys_by_model.update(dict.fromkeys(recursive_keys, recursive_keys))
+        order = {
+            id(model): (module_index, model_index)
+            for module_index, models in enumerate(modules)
+            for model_index, model in enumerate(models)
+        }
+        return NestedFactoryMetadata(order, recursive_keys_by_model)
 
-    def _generate_module_output(  # noqa: PLR0912, PLR0913, PLR0917
+    def _set_nested_model_default_factory_metadata(self, contexts: list[ModuleContext]) -> None:  # noqa: PLR6301
+        """Publish the nested-factory decision of render preparation on the models of every module.
+
+        The models that render without frozen plans (GraphQL unions, custom output models) read it from here on (row
+        ``legacy.L-NF`` of ``model/_render_plan.py``).
+        """
+        metadata = cast("RenderReady", RENDER_READY.get()).nested_factories
+        for ctx in contexts:
+            _set_nested_model_default_factory_order(ctx.models, cast("NestedFactoryMetadata", metadata))
+
+    def _generate_module_output(  # noqa: PLR0917
         self,
         ctx: ModuleContext,
         config: ParseConfig,
         contexts: list[ModuleContext],
         forwarder_map: ForwarderMap,
-        require_update_action_models: list[str],
+        require_update: Collection[ModelKey],
         future_imports_str: str,
+        shared_imports_str: str,
+        texts: Sequence[str],
     ) -> Result | None:
-        """Generate output for a single module."""
+        """Generate output for a single module.
+
+        Its header names the input file of its first model, which a module that --rename-submodules-hidden-by-classes
+        renamed keeps (``_renamed_module_inputs``). ``shared_imports_str`` is what every module writes of the imports
+        all modules share (``ModuleImportLedger.rendered``). ``texts`` are the rendered models of the module
+        (``_decide_module_texts``).
+        """
         result: list[str] = []
         export_imports: Imports | None = None
         module_future_imports_str = self._get_module_future_imports(ctx, config, future_imports_str)
 
-        if config.all_exports_scope is not None and ctx.module[-1] == "__init__.py":
-            child_exports = self._collect_exports_for_init(ctx.module, contexts, config.all_exports_scope)
-            if child_exports:
-                local_model_names = {
-                    m.reference.short_name
-                    for m in ctx.models
-                    if m.reference and not m.reference.short_name.startswith("_")  # pragma: no branch
-                }
-                resolved_exports = self._resolve_export_collisions(
-                    child_exports, config.all_exports_collision_strategy, local_model_names
-                )
-                export_imports = self._build_all_exports_code(resolved_exports)
+        if (scope := config.all_exports_scope) is not None and is_package_init(ctx.module[-1]):
+            export_imports = self._init_export_imports(
+                ctx.module, contexts, scope, config, set(_init_exports.exported_names(ctx.models))
+            )
 
         if ctx.models:
             if config.with_import:
-                import_parts = [s for s in [module_future_imports_str, str(self.imports), str(ctx.imports)] if s]
+                module_imports = self._import_ledger.rendered(ctx.imports)
+                self._reject_unimportable_imports(ctx.module, module_imports, is_init=ctx.is_init)
+                self._record_written_imports(ctx.module, module_imports)
+                import_parts = [s for s in [module_future_imports_str, shared_imports_str, str(module_imports)] if s]
                 result += [*import_parts, "\n"]
 
             if export_imports:
+                self._reject_unimportable_imports(ctx.module, export_imports, is_init=True)
+                self._record_written_imports(ctx.module, export_imports)
                 result += [str(export_imports), ""]
-                for m in ctx.models:
-                    if m.reference and not m.reference.short_name.startswith("_"):  # pragma: no branch
-                        export_imports.add_export(m.reference.short_name)
+                for name in _init_exports.exported_names(ctx.models):
+                    export_imports.add_export(name)
                 result += [export_imports.dump_all(multiline=True) + "\n"]
 
             module_code = self.data_model_type.render_module_code(ctx.models)
+            if module_code and (bindings := builtin_name_bindings(self._import_ledger, ctx.imports)):
+                module_code = _bind_bare_loads(module_code, bindings)
             if module_code:
                 module_code_insertion_index = self.data_model_type.get_module_code_insertion_index(ctx.models)
                 if module_code_insertion_index:
                     result += [
-                        dump_templates(ctx.models[:module_code_insertion_index]),
+                        _joined_models(texts[:module_code_insertion_index]),
                         "",
                         "",
                         module_code,
                         "",
-                        dump_templates(ctx.models[module_code_insertion_index:]),
+                        _joined_models(texts[module_code_insertion_index:]),
                     ]
                 else:
-                    result += [module_code, "", dump_templates(ctx.models)]
+                    result += [module_code, "", _joined_models(texts)]
             else:
-                result += [dump_templates(ctx.models)]
+                result += [_joined_models(texts)]
 
             result += self.__get_resolve_reference_action_parts(
                 ctx.models,
-                require_update_action_models,
+                require_update,
                 use_deferred_annotations=config.use_deferred_annotations,
             )
 
         if not result and ctx.module_key in forwarder_map:
-            internal_module, class_mappings = forwarder_map[ctx.module_key]
-            forwarder_content = self.__generate_forwarder_content(
-                ctx.module_key, internal_module, class_mappings, is_init=ctx.is_init
-            )
-            result = [forwarder_content]
+            result = [
+                self.__generate_forwarder_content(
+                    ctx.module_key, forwarder_map[ctx.module_key].names, is_init=ctx.is_init, written_module=ctx.module
+                )
+            ]
 
         if not result and not ctx.is_init:
             return None
 
-        body = "\n".join(result)
-        if config.code_formatter:
-            body = _format_body_safe(
-                body,
-                config.code_formatter,
-                generated_code=self._uses_standard_generation_templates,
-            )
-
+        file_path = ctx.models[0].file_path if ctx.models else None
         return Result(
-            body=body,
+            body=self._formatted_body("\n".join(result), config),
             future_imports=module_future_imports_str,
-            source=ctx.models[0].file_path if ctx.models else None,
+            source=None if file_path is None else self._renamed_module_inputs.get(file_path, file_path),
         )
+
+    def _reject_unimportable_imports(self, module: ModulePath, imports: Imports, *, is_init: bool) -> None:
+        """Refuse the import block of ``module`` where it names a module Python cannot import by that name."""
+        reject_unimportable_imports(
+            module,
+            imports,
+            is_init=is_init,
+            target_python_version=self.target_python_version,
+            treat_dot_as_module=self.treat_dot_as_module is True,
+        )
+
+    def _record_written_imports(self, module: ModulePath, imports: Imports) -> None:
+        """Keep the imports that the file at ``module`` writes, for the import check of the rendered modules."""
+        self._written_imports.append((module, imports))
+
+    @property
+    def _import_cycle_seeds(self) -> ImportCycleSeeds:
+        """What an earlier attempt of the run found to fail as the output is imported (``check_import_reads``)."""
+        return self.run_context.import_cycle_seeds
 
     def _generate_empty_init_exports(
         self,
@@ -6953,42 +2726,49 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         contexts: list[ModuleContext],
         config: ParseConfig,
         future_imports_str: str,
+        shared_imports_str: str,
     ) -> None:
-        """Generate exports for empty __init__.py files."""
-        if config.all_exports_scope is None:  # pragma: no cover
+        if (scope := config.all_exports_scope) is None:  # pragma: no cover - not proven unreachable
             return
-        processed_init_modules = {ctx.module for ctx in contexts if ctx.module[-1] == "__init__.py"}
+        processed_init_modules = {ctx.module for ctx in contexts if is_package_init(ctx.module[-1])}
         for init_module, init_result in list(results.items()):
-            if init_module[-1] != "__init__.py" or init_module in processed_init_modules or init_result.body:
+            if not is_package_init(init_module[-1]) or init_module in processed_init_modules or init_result.body:
                 continue
-            child_exports = self._collect_exports_for_init(init_module, contexts, config.all_exports_scope)
-            if child_exports:
-                resolved = self._resolve_export_collisions(child_exports, config.all_exports_collision_strategy, set())
-                export_imports = self._build_all_exports_code(resolved)
-                import_parts = [s for s in [future_imports_str, str(self.imports)] if s] if config.with_import else []
-                parts = import_parts + (["\n"] if import_parts else [])
-                parts += [str(export_imports), "", export_imports.dump_all(multiline=True)]
-                body = "\n".join(parts)
-                if config.code_formatter:
-                    body = _format_body_safe(
-                        body,
-                        config.code_formatter,
-                        generated_code=self._uses_standard_generation_templates,
-                    )
-                results[init_module] = Result(
-                    body=body,
-                    future_imports=future_imports_str,
-                )
+            if (export_imports := self._init_export_imports(init_module, contexts, scope, config, set())) is None:
+                continue
+            self._reject_unimportable_imports(init_module, export_imports, is_init=True)
+            self._record_written_imports(init_module, export_imports)
+            import_parts = [s for s in [future_imports_str, shared_imports_str] if s] if config.with_import else []
+            parts = import_parts + (["\n"] if import_parts else [])
+            parts += [str(export_imports), "", export_imports.dump_all(multiline=True)]
+            results[init_module] = Result(
+                body=self._formatted_body("\n".join(parts), config),
+                future_imports=future_imports_str,
+            )
+
+    def _init_export_imports(
+        self,
+        module: ModulePath,
+        contexts: list[ModuleContext],
+        scope: AllExportsScope,
+        config: ParseConfig,
+        reserved: set[str],
+    ) -> Imports | None:
+        """Return the imports by which the ``__init__.py`` of ``module`` exports its subpackages' models, or None.
+
+        Names that collide with each other or with ``reserved`` are resolved by ``--all-exports-collision-strategy``.
+        """
+        return _init_exports.init_export_imports(self, module, contexts, scope, config, reserved)
+
+    def _formatted_body(self, body: str, config: ParseConfig) -> str:
+        """Return a module body formatted by the run's code formatter, or as it is without one."""
+        if not config.code_formatter:
+            return body
+        return _format_body_safe(body, config.code_formatter, generated_code=self._uses_standard_generation_templates)
 
     @staticmethod
     def _field_metadata(field: DataModelFieldBase, *, is_root_model: bool = False) -> ModelFieldMetadata:
-        source_name = field.original_name
-        if source_name is None:
-            source_name = field.alias
-        if source_name is None:
-            source_name = field.name
-        if source_name is None:
-            source_name = ""
+        source_name = next((name for name in (field.original_name, field.alias, field.name) if name is not None), "")
         if is_root_model:
             # RootModel renderers use root rather than the IR's synthetic field name.
             name = alias = "root"
@@ -7005,19 +2785,24 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
 
     @classmethod
     def _model_metadata(
-        cls,
-        model: DataModel,
-        module: ModulePath,
-        source_reference_paths: Mapping[DataModel, str],
+        cls, model: DataModel, source: DataModel, module: ModulePath, identity: str
     ) -> GeneratedModelMetadata:
-        source_ref = redact_reference(source_reference_paths[model])
-        title = model.extra_template_data.get("title")
+        """Describe a generated model by the JSON Pointer location of the schema object it is built from.
+
+        ``source`` is the model parsed from that schema object: ``model`` itself, or the duplicate that the empty
+        subclass ``--reuse-model`` writes replaces. A model without a location (GraphQL input, or a schema object a
+        custom parser built) keeps its reference path.
+        """
+        title = source.extra_template_data.get("title")
+        location = location_of(source.reference)
+        source_ref = named_location(location, identity)
+        source_path = _source_path_from_reference_path(source_ref) if location is None else list(location.tokens)
         return {
             "class_name": model.class_name,
             "name": model.name,
-            "module": _module_name_from_module_path(module),
+            "module": dotted_module(module),
             "source_ref": source_ref,
-            "source_path": _source_path_from_reference_path(source_ref),
+            "source_path": source_path,
             "title": title if isinstance(title, str) else None,
             "fields": [cls._field_metadata(field, is_root_model=model.IS_ROOT_MODEL) for field in model.fields],
         }
@@ -7026,17 +2811,28 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
     def _build_model_metadata(
         cls,
         contexts: list[ModuleContext],
-        source_reference_paths: Mapping[DataModel, str],
-    ) -> ModelMetadata:
-        return {
-            "version": 1,
-            "models": [
-                cls._model_metadata(model, ctx.module, source_reference_paths)
-                for ctx in contexts
-                for model in ctx.models
-                if model in source_reference_paths
-            ],
-        }
+        model_identities: Mapping[DataModel, str],
+    ) -> tuple[ModelMetadata, tuple[str, ...]]:
+        """Return the metadata of the emitted models and, in the same order, their redacted identity paths.
+
+        The empty subclass that ``--reuse-model`` writes in place of a duplicate is described by the duplicate.
+        """
+        from datamodel_code_generator.model_metadata import model_metadata_payload  # noqa: PLC0415
+
+        replaced = {id(model.reference): model for model in model_identities}
+        models = [
+            (model, source, ctx.module)
+            for ctx in contexts
+            for model in ctx.models
+            if (source := model if (reused := model.reused_reference) is None else replaced.get(id(reused), model))
+            in model_identities
+        ]
+        return (
+            model_metadata_payload([
+                cls._model_metadata(model, source, module, model_identities[source]) for model, source, module in models
+            ]),
+            tuple(redact_reference(model_identities[source]) for _, source, _ in models),
+        )
 
     def _close_http_fetch_session(self) -> None:
         """Close and discard the parser-scoped HTTP session without masking parser results."""
@@ -7059,6 +2855,7 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         self.generation_store._dispose(self.model_resolver.references.values())  # noqa: SLF001
         self.model_resolver.references.clear()
         self._reset_local_source_cache()
+        self._schema_graph = None
 
     def dispose(self) -> None:
         """Release parser-owned resources after a facade-managed run."""
@@ -7068,6 +2865,35 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         """Return whether model uses the configured root model representation."""
         return isinstance(model, self.data_model_root_type)
 
+    def _root_model_form(self, model: DataModel) -> _shared.RootModelForm | None:
+        """Return how model is a root model: in the configured representation, as a root model class, or not at all.
+
+        A root the configured representation cannot write, such as a constrained root under
+        ``--use-root-model-type-alias``, is written as a root model class instead (``_concrete_root_model_type``,
+        ``write_rule_aliases_as_classes``). A model that keeps a root model class as its base and adds nothing to it
+        (``keeps_root_model_base``) is one to Pydantic too, so a chain of such models is read through its bases. The
+        readers that keep a root model out of a role only an object model takes, a base of a model Pydantic refuses as
+        its subclass or the user of a generated base class, read both forms. A chain that comes back to a model it
+        passed (an inheritance cycle) reaches no root model class.
+        """
+        if self._is_root_model(model):
+            return "configured"
+        passed: set[int] = set()
+        while id(model) not in passed:
+            passed.add(id(model))
+            if model.IS_ROOT_MODEL:
+                return "class"
+            reference = next((base.reference for base in model.base_classes if base.reference is not None), None)
+            if (
+                reference is None
+                or not _shared.keeps_root_model_base(model, reference)
+                or not isinstance(base_model := reference.source, DataModel)
+                or self._is_root_model(base_model)
+            ):
+                return None
+            model = base_model
+        return None
+
     def _reset_local_source_cache(self) -> None:
         self._cache_local_sources = False
         self._local_source_cache = None
@@ -7075,15 +2901,21 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
     def _report_parse_diagnostics(self) -> None:
         """Report diagnostics collected while parsing the input schema."""
 
+    def _records_naming_claims(self) -> bool:
+        """Return whether L1 records the naming frames and claims of the models, which a naming rule reads."""
+        return not self._naming_rules.legacy
+
+    def _start_naming_frames(self) -> None:
+        """Open the naming frames before L1 when it records them, and let the resolver record the names models ask."""
+        self._naming_frames = NamingFrames() if self._records_naming_claims() else None
+        self.model_resolver._records_name_requests = self._naming_frames is not None  # noqa: SLF001
+
     def _run_with_suppressed_warnings(self, callback: Callable[[], None]) -> None:  # noqa: PLR6301
         """Invoke one retry hook without repeating user-visible warnings."""
-        import warnings  # noqa: PLC0415
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
+        with quiet():
             callback()
 
-    def parse(  # noqa: PLR0913, PLR0917
+    def parse(  # noqa: PLR0917
         self,
         with_import: bool | None = True,  # noqa: FBT001, FBT002
         format_: bool | None = True,  # noqa: FBT001, FBT002
@@ -7095,250 +2927,41 @@ class Parser(ABC, Generic[ParserConfigT, SchemaFeaturesT]):
         collect_model_metadata: bool = False,  # noqa: FBT001, FBT002
     ) -> str | dict[tuple[str, ...], Result]:
         """Parse schema and generate code, returning single file or module dict."""
-        return self.__prepare_parse(
-            with_import=with_import,
-            format_=format_,
-            settings_path=settings_path,
-            disable_future_imports=disable_future_imports,
-            all_exports_scope=all_exports_scope,
-            all_exports_collision_strategy=all_exports_collision_strategy,
-            module_split_mode=module_split_mode,
-            collect_model_metadata=collect_model_metadata,
+        suppress_parse_warnings = self.run_context.suppress_parse_warnings
+        run: _PipelineRun[ParseConfig, ModuleContext, Result] = _PipelineRun(
+            _ParseArgs(
+                with_import,
+                format_,
+                settings_path,
+                disable_future_imports,
+                all_exports_scope,
+                all_exports_collision_strategy,
+                module_split_mode,
+                collect_model_metadata,
+            ),
+            suppress_parse_warnings=suppress_parse_warnings,
+            suppress_settle_diagnostics=_state.settle_diagnostics_suppressed(
+                suppress_parse_warnings=suppress_parse_warnings
+            ),
+            default_build_code_formatter=Parser._build_code_formatter,
+            result_type=Result,
         )
-
-    def __prepare_parse(  # noqa: PLR0913
-        self,
-        *,
-        with_import: bool | None,
-        format_: bool | None,
-        settings_path: Path | None,
-        disable_future_imports: bool,
-        all_exports_scope: AllExportsScope | None,
-        all_exports_collision_strategy: AllExportsCollisionStrategy | None,
-        module_split_mode: ModuleSplitMode | None,
-        collect_model_metadata: bool,
-    ) -> str | dict[tuple[str, ...], Result]:
-        """Prepare parsed models and formatting before processing output modules."""
-        if (custom_template_dir := self.custom_template_dir) is not None:
-            _refresh_custom_template_paths(custom_template_dir)
-        self._set_typed_extra_annotation_mode(
-            use_deferred_annotations=self._uses_deferred_annotations(with_import, disable_future_imports)
-        )
-        run_context = self._run_context
-        suppress_parse_warnings = run_context is not None and run_context.suppress_parse_warnings
-        try:
-            if suppress_parse_warnings:
-                self._run_with_suppressed_warnings(self.parse_raw)
-            else:
-                self.parse_raw()
-        finally:
-            self._close_http_fetch_session()
-        if suppress_parse_warnings:
-            self._run_with_suppressed_warnings(self._report_parse_diagnostics)
-        else:
-            self._report_parse_diagnostics()
-
-        config = self._prepare_parse_config(
-            with_import,
-            disable_future_imports,
-            all_exports_scope,
-            all_exports_collision_strategy,
-            module_split_mode,
-        )
-
-        _, sorted_data_models, require_update_action_models = sort_data_models(
-            self.results,
-            generation_index=self.generation_store.index,
-            pydantic_v2_root_model_type=self.pydantic_v2_root_model_type,
-        )
-        source_reference_paths: Mapping[DataModel, str] | None = (
-            {
-                model: model.__dict__.get(_SOURCE_REFERENCE_PATH_KEY, model.reference.path)
-                for model in sorted_data_models.values()
-            }
-            if collect_model_metadata
-            else None
-        )
-        sort_base_classes_for_mro(sorted_data_models, self.generation_store)
-
-        (
-            module_models,
-            internal_modules,
-            forwarder_map,
-            _path_mapping,
-            model_to_module_models,
-            model_path_to_module_name,
-        ) = self._build_module_structure(sorted_data_models, require_update_action_models, module_split_mode)
-
-        if format_:
-            match self.formatters:
-                case [] if (
-                    not self.custom_formatter
-                    and "_build_code_formatter" not in self.__dict__
-                    and type(self)._build_code_formatter is Parser._build_code_formatter  # noqa: SLF001
-                ):
-                    pass
-                case _:
-                    config = config._replace(
-                        code_formatter=self._build_code_formatter(
-                            settings_path,
-                            is_multi_module_output=self.defer_formatting or len(module_models) > 1,
-                        ),
-                    )
-
-        self._uses_standard_generation_templates = bool(
-            (code_formatter := config.code_formatter)
-            and code_formatter.use_builtin_formatter
-            and self._configured_generation_types_are_builtin
-            and not (parser_config := self.config).custom_template_dir
-            and not any((
-                parser_config.additional_imports,
-                parser_config.class_decorators,
-                parser_config.base_class,
-                parser_config.base_class_map,
-                parser_config.extra_template_data,
-                parser_config.validators,
-                parser_config.generate_schema_validators,
-                parser_config.alias_generator,
-                parser_config.custom_class_name_generator,
-                parser_config.dump_resolve_reference_action is not None
-                and not get_resolve_reference_action_capabilities(
-                    parser_config.dump_resolve_reference_action
-                ).generated_formatter_safe,
-                parser_config.type_mappings,
-                parser_config.type_overrides,
-                parser_config.import_overrides,
-            ))
-        )
-
-        return self.__process_modules(
-            module_models,
-            internal_modules=internal_modules,
-            forwarder_map=forwarder_map,
-            model_to_module_models=model_to_module_models,
-            model_path_to_module_name=model_path_to_module_name,
-            require_update_action_models=require_update_action_models,
-            sorted_data_models=sorted_data_models,
-            source_reference_paths=source_reference_paths,
-            config=config,
-        )
-
-    def __process_modules(  # noqa: PLR0913
-        self,
-        module_models: ModuleModels,
-        *,
-        internal_modules: set[ModulePath],
-        forwarder_map: ForwarderMap,
-        model_to_module_models: dict[DataModel, tuple[ModulePath, list[DataModel]]],
-        model_path_to_module_name: dict[str, str],
-        require_update_action_models: list[str],
-        sorted_data_models: SortedDataModels,
-        source_reference_paths: Mapping[DataModel, str] | None,
-        config: ParseConfig,
-    ) -> str | dict[tuple[str, ...], Result]:
-        """Process every module into one shared result mapping before rendering."""
-        results: dict[ModulePath, Result] = {}
-        unused_models: list[DataModel] = []
-        module_to_import: dict[ModulePath, Imports] = {}
-        contexts: list[ModuleContext] = []
-
-        if self.collapse_root_models:
-            self.__set_circular_root_model_paths(
-                module_models,
-                require_dict_key_edge=not self.run_context.preserve_circular_root_models,
-            )
-
-        for module_, models in module_models:
-            ctx = self._process_single_module(
-                module_,
-                models,
-                results,
-                config,
-                internal_modules,
-                model_path_to_module_name,
-                require_update_action_models,
-                unused_models,
-            )
-            module_to_import[module_] = ctx.imports
-            contexts.append(ctx)
-
-        self.__import_enum_member_literal_classes(
-            contexts,
-            internal_modules=internal_modules,
-            model_path_to_module_name=model_path_to_module_name,
-        )
-        self._finalize_modules(contexts, unused_models, model_to_module_models, module_to_import)
-        self._check_model_inheritance(contexts)
-        self.__warn_about_decimal_defaults()
-        if self.use_default_factory_for_optional_nested_models:
-            self._set_nested_model_default_factory_metadata(contexts, require_update_action_models)
-
-        root_init: ModulePath = ("__init__.py",)
-        if root_init not in results:
-            top_level_dirs = {k[0] for k in results if len(k) >= 2}  # noqa: PLR2004
-            if len(top_level_dirs) > 1:
-                results[root_init] = Result(body="")
-
-        return self.__render_modules(
-            results,
-            contexts=contexts,
-            sorted_data_models=sorted_data_models,
-            source_reference_paths=source_reference_paths,
-            config=config,
-            forwarder_map=forwarder_map,
-            require_update_action_models=require_update_action_models,
-        )
-
-    def __render_modules(  # noqa: PLR0913
-        self,
-        results: dict[ModulePath, Result],
-        *,
-        contexts: list[ModuleContext],
-        sorted_data_models: SortedDataModels,
-        source_reference_paths: Mapping[DataModel, str] | None,
-        config: ParseConfig,
-        forwarder_map: ForwarderMap,
-        require_update_action_models: list[str],
-    ) -> str | dict[tuple[str, ...], Result]:
-        """Render the shared result mapping and apply final output-only transformations."""
-        future_imports = self.imports.extract_future()
-        future_imports_str = str(future_imports)
-
-        # Export depth and collision prefixes must follow the final package layout.
-        if (
-            self.treat_dot_as_module
-            and config.all_exports_scope is not None
-            and any(_expand_export_module_path(ctx.module) != ctx.module for ctx in contexts)
+        with (
+            context_values({
+                SCHEMA_GRAPH: self._schema_graph,
+                RENDER_READY: RenderReady(type(self), self.generation_store._memo),  # noqa: SLF001
+                PARSE_MEMO: self.generation_store._memo,  # noqa: SLF001
+                PARSE_CALLER: parse_caller(),
+            }),
+            yaml_number_reading(as_text=True) if self.read_yaml_1_1_numbers_as_text else contextlib.nullcontext(),
         ):
-            contexts = [ctx._replace(module=_expand_export_module_path(ctx.module)) for ctx in contexts]
+            self.__runner().run_steps(PIPELINE, self, run)
+        return run.output
 
-        for ctx in contexts:
-            result = self._generate_module_output(
-                ctx, config, contexts, forwarder_map, require_update_action_models, future_imports_str
-            )
-            if result is not None:
-                results[ctx.module] = result
+    def __runner(self) -> Runner:
+        """Return a runner of the pipeline tables for this parser."""
+        return Runner(self.__enter_phase)
 
-        if config.all_exports_scope is not None and not self.treat_dot_as_module:
-            self._generate_empty_init_exports(results, contexts, config, future_imports_str)
-
-        self._inspect_invalid_dotted_stdout(contexts, sorted_data_models, config, results)
-
-        if source_reference_paths is not None:
-            self.model_metadata = self._build_model_metadata(contexts, source_reference_paths)
-        else:
-            self.model_metadata = None
-
-        if [*results] == [("__init__.py",)]:
-            single_result = results["__init__.py",]
-            return single_result.body
-
-        results = {
-            _normalize_result_module_path(module, treat_dot_as_module=self.treat_dot_as_module): result
-            for module, result in results.items()
-        }
-        if self.treat_dot_as_module:
-            results = self._result_modules_postprocessor(results, empty_init=config.all_exports_scope is not None)
-            if config.all_exports_scope is not None:
-                self._generate_empty_init_exports(results, contexts, config, future_imports_str)
-        return results
+    def __enter_phase(self, phase: Phase) -> None:
+        """Mark that the pipeline enters ``phase`` on the generation store."""
+        self.generation_store.enter_phase(phase)

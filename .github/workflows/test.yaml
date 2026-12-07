@@ -21,6 +21,11 @@ permissions:
 jobs:
   test-coverage:
     name: ${{ matrix.name }} on Ubuntu
+    # Mid-stack layers are covered by the lowest unmerged and top layers of the same stack.
+    if: &full-test-run >-
+      github.event.pull_request.stack == null
+      || github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref
+      || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     strategy:
       fail-fast: false
       matrix:
@@ -31,15 +36,12 @@ jobs:
           - tox_env: migration-boundary
             name: migration-boundary
             coverage_name: migration-boundary
-          - tox_env: pydantic200
-            name: pydantic200
-            coverage_name: pydantic200
-          - tox_env: pydantic20
-            name: pydantic20
-            coverage_name: pydantic20
-          - tox_env: pydantic25
-            name: pydantic25
-            coverage_name: pydantic25
+          - tox_env: pydantic282
+            name: pydantic282
+            coverage_name: pydantic282
+          - tox_env: pydantic212
+            name: pydantic212
+            coverage_name: pydantic212
           - tox_env: pydantic213
             name: pydantic213
             coverage_name: pydantic213
@@ -49,6 +51,9 @@ jobs:
           - tox_env: graphqlcore33
             name: graphqlcore33
             coverage_name: graphqlcore33
+          - tox_env: heki
+            name: heki
+            coverage_name: heki
     runs-on: ubuntu-24.04
     env:
       OS: ubuntu-24.04
@@ -59,7 +64,7 @@ jobs:
         fetch-depth: 1
         persist-credentials: false
     - name: Install the latest version of uv
-      uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         cache-local-path: .tox/uv-cache
@@ -82,22 +87,29 @@ jobs:
       shell: bash
       env:
         UV_PYTHON_PREFERENCE: "only-managed"
-    - name: Rename coverage report file
+        PYTEST_ADDOPTS: -n auto --dist=worksteal
+    - name: Collect coverage data
       run: |
-        import os
-
-        os.rename(
-            f".tox/.coverage.{os.environ['TOX_ENV']}",
-            f".tox/.coverage.${{ matrix.coverage_name }}-{os.environ['OS']}",
-        )
-      shell: python
+        # A process that outlives its test (the multiprocessing forkserver of an xdist worker) writes its coverage
+        # data when it exits, after pytest-cov combined the run: wait for the environment's Pythons to end first.
+        for _ in {1..60}; do
+          pgrep -f "[.]tox/$TOX_ENV/bin/python" > /dev/null || break
+          sleep 1
+        done
+        if pgrep -af "[.]tox/$TOX_ENV/bin/python"; then
+          echo "::warning::Processes of $TOX_ENV still run; data they write later is not in the artifact."
+        fi
+        ".tox/$TOX_ENV/bin/python" scripts/ci_coverage.py collect ".tox/.coverage.$TOX_ENV" ".tox/$COVERAGE_NAME"
+      shell: bash
+      env:
+        COVERAGE_NAME: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
     - name: Record coverage provenance
       run: python scripts/ci_coverage.py record ".tox/$COVERAGE_NAME" --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA"
       shell: bash
       env:
         COVERAGE_NAME: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
     - name: Upload coverage data
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
@@ -106,6 +118,7 @@ jobs:
 
   test-formatter-coverage:
     name: ${{ matrix.name }} coverage on Ubuntu
+    if: *full-test-run
     strategy:
       fail-fast: false
       matrix:
@@ -128,7 +141,7 @@ jobs:
         fetch-depth: 1
         persist-credentials: false
     - name: Install the latest version of uv
-      uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         cache-local-path: .tox/uv-cache
@@ -194,22 +207,28 @@ jobs:
       shell: bash
       env:
         UV_PYTHON_PREFERENCE: "only-managed"
-    - name: Rename coverage report file
+    - name: Collect coverage data
       run: |
-        import os
-
-        os.rename(
-            f".tox/.coverage.{os.environ['TOX_ENV']}",
-            f".tox/.coverage.${{ matrix.coverage_name }}-{os.environ['OS']}",
-        )
-      shell: python
+        # A process that outlives its test (the multiprocessing forkserver of an xdist worker) writes its coverage
+        # data when it exits, after pytest-cov combined the run: wait for the environment's Pythons to end first.
+        for _ in {1..60}; do
+          pgrep -f "[.]tox/$TOX_ENV/bin/python" > /dev/null || break
+          sleep 1
+        done
+        if pgrep -af "[.]tox/$TOX_ENV/bin/python"; then
+          echo "::warning::Processes of $TOX_ENV still run; data they write later is not in the artifact."
+        fi
+        ".tox/$TOX_ENV/bin/python" scripts/ci_coverage.py collect ".tox/.coverage.$TOX_ENV" ".tox/$COVERAGE_NAME"
+      shell: bash
+      env:
+        COVERAGE_NAME: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
     - name: Record coverage provenance
       run: python scripts/ci_coverage.py record ".tox/$COVERAGE_NAME" --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA"
       shell: bash
       env:
         COVERAGE_NAME: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
     - name: Upload coverage data
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: .coverage.${{ matrix.coverage_name }}-ubuntu-24.04
@@ -221,6 +240,7 @@ jobs:
       ${{ matrix.name }} on
       ${{ matrix.os == 'windows-latest' && 'Windows' || (matrix.os == 'macos-latest' && 'macOS' || 'Ubuntu') }}${{
       matrix.shard && format(' shard {0}/{1}', matrix.shard, matrix.shard_total) || '' }}
+    if: *full-test-run
     strategy:
       fail-fast: false
       matrix:
@@ -272,7 +292,7 @@ jobs:
         fetch-depth: 1
         persist-credentials: false
     - name: Install the latest version of uv
-      uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         cache-local-path: .tox/uv-cache
@@ -291,33 +311,47 @@ jobs:
         UV_PYTHON_PREFERENCE: "only-managed"
     - name: Run HTTP backend e2e suite
       run: |
-        PYTEST_ADDOPTS="--junitxml=.tox/junit.$RUN_NAME.xml"
+        shard_args=""
+        shard_suffix=""
         if [ -n "$SHARD_TOTAL" ]; then
-          PYTEST_ADDOPTS="$PYTEST_ADDOPTS --test-shard=$SHARD_INDEX/$SHARD_TOTAL"
+          shard_args=" --test-shard=$SHARD_INDEX/$SHARD_TOTAL"
+          shard_suffix="-shard$SHARD_INDEX"
         fi
-        export PYTEST_ADDOPTS
-        tox run --skip-uv-sync --skip-pkg-install -e "$TOX_ENV"
+        status=0
+        IFS=, read -ra tox_envs <<< "$TOX_ENV"
+        for tox_env in "${tox_envs[@]}"; do
+          PYTEST_ADDOPTS="--junitxml=.tox/junit.$tox_env$shard_suffix-$OS.xml$shard_args" \
+            tox run --skip-uv-sync --skip-pkg-install -e "$tox_env" || status=1
+        done
+        exit "$status"
       shell: bash
       env:
         UV_PYTHON_PREFERENCE: "only-managed"
     - name: Upload test durations
       if: ${{ !cancelled() }}
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: junit.${{ env.RUN_NAME }}
         path: ".tox/junit.*"
         retention-days: 3
-    - name: Rename coverage report file
+    - name: Collect coverage data
       if: matrix.coverage == true
       run: |
-        import os
-
-        os.rename(
-            f".tox/.coverage.{os.environ['TOX_ENV']}",
-            f".tox/.coverage.{os.environ['RUN_NAME']}",
-        )
-      shell: python
+        # A process that outlives its test (the multiprocessing forkserver of an xdist worker) writes its coverage
+        # data when it exits, after pytest-cov combined the run: wait for the environment's Pythons to end first.
+        for _ in {1..60}; do
+          pgrep -f "[.]tox/$TOX_ENV/bin/python" > /dev/null || break
+          sleep 1
+        done
+        if pgrep -af "[.]tox/$TOX_ENV/bin/python"; then
+          echo "::warning::Processes of $TOX_ENV still run; data they write later is not in the artifact."
+        fi
+        ".tox/$TOX_ENV/bin/python" scripts/ci_coverage.py collect ".tox/.coverage.$TOX_ENV" ".tox/$COVERAGE_NAME"
+      shell: bash
+      env:
+        COVERAGE_NAME: .coverage.${{ env.RUN_NAME }}
     - name: Record coverage provenance
       if: matrix.coverage == true
       run: python scripts/ci_coverage.py record ".tox/$COVERAGE_NAME" --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA"
@@ -326,7 +360,7 @@ jobs:
         COVERAGE_NAME: .coverage.${{ env.RUN_NAME }}
     - name: Upload coverage data
       if: matrix.coverage == true
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: .coverage.${{ env.RUN_NAME }}
@@ -338,50 +372,25 @@ jobs:
       ${{ matrix.name }} on
       ${{ matrix.os == 'windows-latest' && 'Windows' || (matrix.os == 'macos-latest' && 'macOS' || 'Ubuntu') }}${{
       matrix.shard && format(' shard {0}/{1}', matrix.shard, matrix.shard_total) || '' }}
+    if: *full-test-run
     strategy:
       fail-fast: false
       matrix:
         include:
-          - tox_env: httpx2-max-nocov-e2e
-            name: HTTPX2 latest HTTP(S) e2e
+          - tox_env: httpx2-max-nocov-e2e,client-httpx2-max-nocov-e2e
+            name: HTTPX2 latest HTTP(S) and client HTTP/1.1 and HTTP/2 e2e
             os: windows-latest
             coverage: false
-          - tox_env: httpx-both-nocov-e2e
-            name: HTTPX + HTTPX2 HTTP(S) e2e
+          - tox_env: httpx-both-nocov-e2e,client-httpx2-min-nocov-e2e
+            name: HTTPX + HTTPX2 HTTP(S) and client HTTPX2 minimum HTTP/1.1 and HTTP/2 e2e
             os: macos-latest
             coverage: false
-          - tox_env: client-py312-nocov-e2e
-            name: Client deadlines Python 3.12
+          - tox_env: client-py312-nocov-e2e,client-py314-nocov-e2e,client-py315-nocov-e2e
+            name: Client deadlines Python 3.12, 3.14 and 3.15
             os: ubuntu-24.04
             coverage: false
-          - tox_env: client-py314-nocov-e2e
-            name: Client deadlines Python 3.14
-            os: ubuntu-24.04
-            coverage: false
-          - tox_env: client-httpx2-min-nocov-e2e
-            name: Client HTTPX2 minimum HTTP/1.1 and HTTP/2
-            os: macos-latest
-            coverage: false
-          - tox_env: client-httpx2-max-nocov-e2e
-            name: Client HTTPX2 latest HTTP/1.1 and HTTP/2
-            os: windows-latest
-            coverage: false
-            shard: 1
-            shard_total: 3
-          - tox_env: client-httpx2-max-nocov-e2e
-            name: Client HTTPX2 latest HTTP/1.1 and HTTP/2
-            os: windows-latest
-            coverage: false
-            shard: 2
-            shard_total: 3
-          - tox_env: client-httpx2-max-nocov-e2e
-            name: Client HTTPX2 latest HTTP/1.1 and HTTP/2
-            os: windows-latest
-            coverage: false
-            shard: 3
-            shard_total: 3
-          - tox_env: fastapi-install-nocov-e2e
-            name: FastAPI server installation e2e
+          - tox_env: fastapi-py315-nocov-e2e,fastapi-install-nocov-e2e,client-install-nocov-e2e
+            name: FastAPI server e2e Python 3.15 and server and client installation e2e
             os: ubuntu-24.04
             coverage: false
           - tox_env: typing-nocov-e2e
@@ -389,31 +398,49 @@ jobs:
             os: ubuntu-24.04
             coverage: false
             shard: 1
-            shard_total: 5
+            shard_total: 4
           - tox_env: typing-nocov-e2e
             name: FastAPI server, client, and model codec typing e2e
             os: ubuntu-24.04
             coverage: false
             shard: 2
-            shard_total: 5
+            shard_total: 4
           - tox_env: typing-nocov-e2e
             name: FastAPI server, client, and model codec typing e2e
             os: ubuntu-24.04
             coverage: false
             shard: 3
-            shard_total: 5
+            shard_total: 4
           - tox_env: typing-nocov-e2e
             name: FastAPI server, client, and model codec typing e2e
             os: ubuntu-24.04
             coverage: false
             shard: 4
-            shard_total: 5
-          - tox_env: typing-nocov-e2e
-            name: FastAPI server, client, and model codec typing e2e
+            shard_total: 4
+          - tox_env: typing-pydantic214-nocov-e2e
+            name: FastAPI server, client, and model codec typing e2e with Pydantic 2.14
             os: ubuntu-24.04
             coverage: false
-            shard: 5
-            shard_total: 5
+            shard: 1
+            shard_total: 4
+          - tox_env: typing-pydantic214-nocov-e2e
+            name: FastAPI server, client, and model codec typing e2e with Pydantic 2.14
+            os: ubuntu-24.04
+            coverage: false
+            shard: 2
+            shard_total: 4
+          - tox_env: typing-pydantic214-nocov-e2e
+            name: FastAPI server, client, and model codec typing e2e with Pydantic 2.14
+            os: ubuntu-24.04
+            coverage: false
+            shard: 3
+            shard_total: 4
+          - tox_env: typing-pydantic214-nocov-e2e
+            name: FastAPI server, client, and model codec typing e2e with Pydantic 2.14
+            os: ubuntu-24.04
+            coverage: false
+            shard: 4
+            shard_total: 4
     runs-on: ${{ matrix.os }}
     env: *test-http-backends-env
     steps: *test-http-backends-steps
@@ -423,17 +450,130 @@ jobs:
       ${{ matrix.name }} on
       ${{ matrix.os == 'windows-latest' && 'Windows' || (matrix.os == 'macos-latest' && 'macOS' || 'Ubuntu') }}
       shard ${{ matrix.shard }}/${{ matrix.shard_total }}
+    if: *full-test-run
     strategy:
       fail-fast: false
       matrix:
         include:
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 1
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 2
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 3
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 4
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 5
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 6
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 7
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 8
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 9
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 10
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 11
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 12
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 13
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 14
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 15
+            shard_total: 16
+          - tox_env: py315-parallel
+            name: "3.15"
+            profile: "3.15"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 16
+            shard_total: 16
           - tox_env: py314-parallel
             name: "3.14"
             profile: "3.14"
             os: ubuntu-24.04
             coverage: true
             shard: 1
-            shard_total: 5
+            shard_total: 16
             extra_tests: tests/cli_doc/test_cli_options_sync.py
           - tox_env: py314-parallel
             name: "3.14"
@@ -441,168 +581,273 @@ jobs:
             os: ubuntu-24.04
             coverage: true
             shard: 2
-            shard_total: 5
+            shard_total: 16
           - tox_env: py314-parallel
             name: "3.14"
             profile: "3.14"
             os: ubuntu-24.04
             coverage: true
             shard: 3
-            shard_total: 5
+            shard_total: 16
           - tox_env: py314-parallel
             name: "3.14"
             profile: "3.14"
             os: ubuntu-24.04
             coverage: true
             shard: 4
-            shard_total: 5
+            shard_total: 16
           - tox_env: py314-parallel
             name: "3.14"
             profile: "3.14"
             os: ubuntu-24.04
             coverage: true
             shard: 5
-            shard_total: 5
-          - tox_env: py313-parallel
-            name: "3.13"
-            profile: "3.13"
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 1
-            shard_total: 5
-          - tox_env: py313-parallel
-            name: "3.13"
-            profile: "3.13"
+            shard: 6
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 2
-            shard_total: 5
-          - tox_env: py313-parallel
-            name: "3.13"
-            profile: "3.13"
+            shard: 7
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 3
-            shard_total: 5
-          - tox_env: py313-parallel
-            name: "3.13"
-            profile: "3.13"
+            shard: 8
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 4
-            shard_total: 5
-          - tox_env: py313-parallel
-            name: "3.13"
-            profile: "3.13"
+            shard: 9
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 5
-            shard_total: 5
-          - tox_env: py312-parallel
-            name: "3.12"
-            profile: "3.12"
+            shard: 10
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 1
-            shard_total: 5
-          - tox_env: py312-parallel
-            name: "3.12"
-            profile: "3.12"
+            shard: 11
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 2
-            shard_total: 5
-          - tox_env: py312-parallel
-            name: "3.12"
-            profile: "3.12"
+            shard: 12
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 3
-            shard_total: 5
-          - tox_env: py312-parallel
-            name: "3.12"
-            profile: "3.12"
+            shard: 13
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 4
-            shard_total: 5
-          - tox_env: py312-parallel
-            name: "3.12"
-            profile: "3.12"
+            shard: 14
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
             os: ubuntu-24.04
             coverage: true
-            shard: 5
-            shard_total: 5
+            shard: 15
+            shard_total: 16
+          - tox_env: py314-parallel
+            name: "3.14"
+            profile: "3.14"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 16
+            shard_total: 16
           - tox_env: py311-parallel
             name: "3.11"
             profile: "3.11"
             os: ubuntu-24.04
             coverage: true
             shard: 1
-            shard_total: 5
+            shard_total: 24
           - tox_env: py311-parallel
             name: "3.11"
             profile: "3.11"
             os: ubuntu-24.04
             coverage: true
             shard: 2
-            shard_total: 5
+            shard_total: 24
           - tox_env: py311-parallel
             name: "3.11"
             profile: "3.11"
             os: ubuntu-24.04
             coverage: true
             shard: 3
-            shard_total: 5
+            shard_total: 24
           - tox_env: py311-parallel
             name: "3.11"
             profile: "3.11"
             os: ubuntu-24.04
             coverage: true
             shard: 4
-            shard_total: 5
+            shard_total: 24
           - tox_env: py311-parallel
             name: "3.11"
             profile: "3.11"
             os: ubuntu-24.04
             coverage: true
             shard: 5
-            shard_total: 5
-          - tox_env: py310-parallel
-            name: "3.10"
-            profile: "3.10"
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
             os: ubuntu-24.04
             coverage: true
-            shard: 1
-            shard_total: 5
-          - tox_env: py310-parallel
-            name: "3.10"
-            profile: "3.10"
+            shard: 6
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
             os: ubuntu-24.04
             coverage: true
-            shard: 2
-            shard_total: 5
-          - tox_env: py310-parallel
-            name: "3.10"
-            profile: "3.10"
+            shard: 7
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
             os: ubuntu-24.04
             coverage: true
-            shard: 3
-            shard_total: 5
-          - tox_env: py310-parallel
-            name: "3.10"
-            profile: "3.10"
+            shard: 8
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
             os: ubuntu-24.04
             coverage: true
-            shard: 4
-            shard_total: 5
-          - tox_env: py310-parallel
-            name: "3.10"
-            profile: "3.10"
+            shard: 9
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
             os: ubuntu-24.04
             coverage: true
-            shard: 5
-            shard_total: 5
+            shard: 10
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 11
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 12
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 13
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 14
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 15
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 16
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 17
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 18
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 19
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 20
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 21
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 22
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 23
+            shard_total: 24
+          - tox_env: py311-parallel
+            name: "3.11"
+            profile: "3.11"
+            os: ubuntu-24.04
+            coverage: true
+            shard: 24
+            shard_total: 24
     runs-on: ${{ matrix.os }}
     env: &test-shard-env
       OS: ${{ matrix.os }}
@@ -612,9 +857,10 @@ jobs:
       EXTRA_TESTS: ${{ matrix.extra_tests }}
       EXCLUDE_TESTS: ${{ matrix.exclude_tests }}
       SHARD_PROFILE: ${{ matrix.profile }}
+      OS_SELECTION: ${{ matrix.os_selection }}
       WINDOWS_TOX_UV_VERSION: "1.35.2"
       WINDOWS_TOX_VERSION: "4.56.1"
-      WINDOWS_UV_VERSION: "0.11.26"
+      WINDOWS_UV_VERSION: "0.13.4"
     steps: &test-shard-steps
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -622,12 +868,14 @@ jobs:
         persist-credentials: false
     - name: Install uv (Windows)
       if: matrix.os == 'windows-latest'
-      uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         version: ${{ env.WINDOWS_UV_VERSION }}
         enable-cache: true
         cache-local-path: .tox/uv-cache
-        cache-python: true
+        # The cache restores the minor version links of uv's managed Pythons (cpython-3.1x-...) in a form uv cannot
+        # remove; uv then fails to replace them, or replaces them while the tests run and python.exe goes missing.
+        cache-python: false
         cache-dependency-glob: |
           pyproject.toml
           tox.ini
@@ -636,7 +884,7 @@ jobs:
         save-cache: ${{ matrix.shard == 1 }}
     - name: Install the latest version of uv
       if: matrix.os != 'windows-latest'
-      uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         cache-local-path: .tox/uv-cache
@@ -660,9 +908,21 @@ jobs:
         UV_PYTHON_PREFERENCE: "only-managed"
     - name: Select test shard
       run: |
+        if [ -n "$OS_SELECTION" ]; then
+          echo tests > .tox/ci-shard-tests.txt
+          exit 0
+        fi
         exclude_args=()
         if [ -n "$EXCLUDE_TESTS" ]; then
           exclude_args=(--exclude "$EXCLUDE_TESTS")
+        fi
+        if [ "$OS" != "ubuntu-24.04" ]; then
+          python_bin=".tox/$TOX_ENV/bin/python"
+          [ -x "$python_bin" ] || python_bin=".tox/$TOX_ENV/Scripts/python.exe"
+          "$python_bin" scripts/os_selection.py ubuntu-only > .tox/ubuntu-only.txt
+          while IFS= read -r module; do
+            exclude_args+=(--exclude "${module%$'\r'}")
+          done < .tox/ubuntu-only.txt
         fi
         python scripts/select_ci_test_shard.py --profile "$SHARD_PROFILE" "${exclude_args[@]}" --write-recipe .tox/ci-shard-recipe.json
         python scripts/select_ci_test_shard.py "$SHARD_INDEX" "$SHARD_TOTAL" \
@@ -674,7 +934,14 @@ jobs:
     - name: Run sharded test suite
       run: |
         test_paths=()
+        part_args=()
+        part_pattern='^(.+)@[1-9][0-9]*/[1-9][0-9]*$'
         while IFS= read -r test_path; do
+          test_path="${test_path%$'\r'}"
+          if [[ "$test_path" =~ $part_pattern ]]; then
+            part_args+=("--test-part=$test_path")
+            test_path="${BASH_REMATCH[1]}"
+          fi
           test_paths+=("$test_path")
         done < .tox/ci-shard-tests.txt
         if [ "${#test_paths[@]}" -eq 0 ]; then
@@ -694,6 +961,16 @@ jobs:
             --cov-report=
           )
         fi
+        # Pull requests run the value-comparing check areas only in the Python 3.14 coverage shards; pushes, the schedule
+        # and manual runs run them everywhere.
+        value_check_args=()
+        if [ "${{ github.event_name == 'pull_request' && (matrix.coverage != true || matrix.tox_env != 'py314-parallel') }}" = "true" ]; then
+          value_check_args=(--skip-value-checks)
+        fi
+        selection_args=()
+        if [ -n "$OS_SELECTION" ]; then
+          selection_args=("--os-selection=$OS_SELECTION" "--test-shard=$SHARD_INDEX/$SHARD_TOTAL")
+        fi
         tox run --skip-uv-sync --skip-pkg-install -e "$TOX_ENV" -- \
           -n auto \
           --dist=worksteal \
@@ -701,28 +978,38 @@ jobs:
           -m "not perf" \
           --junitxml ".tox/junit.$TOX_ENV-shard$SHARD_INDEX-$OS.xml" \
           "${coverage_args[@]}" \
+          "${value_check_args[@]}" \
+          "${selection_args[@]}" \
+          "${part_args[@]}" \
           "${test_paths[@]}"
       shell: bash
       env:
         UV_PYTHON_PREFERENCE: "only-managed"
     - name: Upload test durations
       if: ${{ !cancelled() }}
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: junit.${{ matrix.tox_env }}-shard${{ matrix.shard }}-${{ matrix.os }}
         path: ".tox/junit.*"
         retention-days: 3
-    - name: Rename coverage report file
+    - name: Collect coverage data
       if: matrix.coverage == true
       run: |
-        import os
-
-        os.rename(
-            f".tox/.coverage.{os.environ['TOX_ENV']}",
-            f".tox/.coverage.{os.environ['TOX_ENV']}-shard{os.environ['SHARD_INDEX']}-{os.environ['OS']}",
-        )
-      shell: python
+        # A process that outlives its test (the multiprocessing forkserver of an xdist worker) writes its coverage
+        # data when it exits, after pytest-cov combined the run: wait for the environment's Pythons to end first.
+        for _ in {1..60}; do
+          pgrep -f "[.]tox/$TOX_ENV/bin/python" > /dev/null || break
+          sleep 1
+        done
+        if pgrep -af "[.]tox/$TOX_ENV/bin/python"; then
+          echo "::warning::Processes of $TOX_ENV still run; data they write later is not in the artifact."
+        fi
+        ".tox/$TOX_ENV/bin/python" scripts/ci_coverage.py collect ".tox/.coverage.$TOX_ENV" ".tox/$COVERAGE_NAME"
+      shell: bash
+      env:
+        COVERAGE_NAME: .coverage.${{ matrix.tox_env }}-shard${{ matrix.shard }}-${{ matrix.os }}
     - name: Record coverage provenance
       if: matrix.coverage == true
       run: python scripts/ci_coverage.py record ".tox/$COVERAGE_NAME" --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA"
@@ -731,7 +1018,7 @@ jobs:
         COVERAGE_NAME: .coverage.${{ matrix.tox_env }}-shard${{ matrix.shard }}-${{ matrix.os }}
     - name: Upload coverage data
       if: matrix.coverage == true
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         include-hidden-files: true
         name: .coverage.${{ matrix.tox_env }}-shard${{ matrix.shard }}-${{ matrix.os }}
@@ -743,6 +1030,171 @@ jobs:
       ${{ matrix.name }} on
       ${{ matrix.os == 'windows-latest' && 'Windows' || (matrix.os == 'macos-latest' && 'macOS' || 'Ubuntu') }}
       shard ${{ matrix.shard }}/${{ matrix.shard_total }}
+    if: *full-test-run
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: tests/cli_doc/test_cli_options_sync.py
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 2
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 3
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 8
+          - tox_env: py312-blacklatest-nocov-parallel
+            name: "py312-black-latest"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 8
+            shard_total: 8
+    runs-on: ${{ matrix.os }}
+    env: *test-shard-env
+    steps: *test-shard-steps
+
+  test-shard-os-selection:
+    # Pull requests run on Windows and macOS only the tests tests/os_selection.toml selects (scripts/os_selection.py);
+    # after merging, test-shard-nocov-main runs the whole suite there.
+    name: >-
+      ${{ matrix.name }} selection on
+      ${{ matrix.os == 'windows-latest' && 'Windows' || 'macOS' }}
+      shard ${{ matrix.shard }}/${{ matrix.shard_total }}
+    if: >-
+      github.event_name == 'pull_request' && (github.event.pull_request.stack == null
+      || github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref
+      || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 1
+            shard_total: 2
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 2
+            shard_total: 2
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 1
+            shard_total: 2
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 2
+            shard_total: 2
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 1
+            shard_total: 2
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 2
+            shard_total: 2
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            os_selection: tests/os_selection.toml
+            shard: 1
+            shard_total: 1
+    runs-on: ${{ matrix.os }}
+    env: *test-shard-env
+    steps: *test-shard-steps
+
+  test-shard-nocov-main:
+    # Ubuntu on Python 3.12 and 3.13 and Windows and macOS on Python 3.11 to 3.15 run after merging, without coverage;
+    # pull requests cover every line on Ubuntu 3.11, 3.14 and 3.15 and run the tests of tests/os_selection.toml on
+    # Windows and macOS 3.11 and 3.15 (test-shard-os-selection).
+    name: >-
+      ${{ matrix.name }} on
+      ${{ matrix.os == 'windows-latest' && 'Windows' || (matrix.os == 'macos-latest' && 'macOS' || 'Ubuntu') }}
+      shard ${{ matrix.shard }}/${{ matrix.shard_total }}
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -755,7 +1207,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 6
           - tox_env: py314-nocov-parallel
             name: "3.14"
             profile: "windows"
@@ -764,7 +1216,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 6
           - tox_env: py314-nocov-parallel
             name: "3.14"
             profile: "windows"
@@ -773,7 +1225,34 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
+            shard_total: 6
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 6
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 6
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 6
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "windows"
@@ -782,7 +1261,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 7
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "windows"
@@ -791,7 +1270,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 7
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "windows"
@@ -800,7 +1279,43 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "windows"
@@ -809,7 +1324,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "windows"
@@ -818,7 +1333,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "windows"
@@ -827,61 +1342,43 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "windows"
             os: windows-latest
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 1
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
+            shard: 4
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "windows"
             os: windows-latest
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 2
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
+            shard: 5
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "windows"
             os: windows-latest
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 3
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
+            shard: 6
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "windows"
             os: windows-latest
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 1
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
-            profile: "windows"
-            os: windows-latest
-            coverage: false
-            extra_tests: ""
-            exclude_tests: tests/main/test_payload_validation.py
-            shard: 2
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
-            profile: "windows"
-            os: windows-latest
-            coverage: false
-            extra_tests: ""
-            exclude_tests: tests/main/test_payload_validation.py
-            shard: 3
-            shard_total: 3
+            shard: 7
+            shard_total: 7
           - tox_env: py314-nocov-parallel
             name: "3.14"
             profile: "macos"
@@ -890,7 +1387,7 @@ jobs:
             extra_tests: tests/cli_doc/test_cli_options_sync.py
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 7
           - tox_env: py314-nocov-parallel
             name: "3.14"
             profile: "macos"
@@ -899,7 +1396,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 7
           - tox_env: py314-nocov-parallel
             name: "3.14"
             profile: "macos"
@@ -908,7 +1405,43 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
+            shard_total: 7
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 7
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 7
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 7
+          - tox_env: py314-nocov-parallel
+            name: "3.14"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 7
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "macos"
@@ -917,7 +1450,7 @@ jobs:
             extra_tests: tests/cli_doc/test_cli_options_sync.py
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 7
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "macos"
@@ -926,7 +1459,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 7
           - tox_env: py313-nocov-parallel
             name: "3.13"
             profile: "macos"
@@ -935,7 +1468,43 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "macos"
@@ -944,7 +1513,7 @@ jobs:
             extra_tests: tests/cli_doc/test_cli_options_sync.py
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "macos"
@@ -953,7 +1522,7 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
+            shard_total: 7
           - tox_env: py312-nocov-parallel
             name: "3.12"
             profile: "macos"
@@ -962,110 +1531,554 @@ jobs:
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "macos"
             os: macos-latest
             coverage: false
-            extra_tests: tests/cli_doc/test_cli_options_sync.py
+            extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 1
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
+            shard: 4
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "macos"
             os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 7
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 7
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
-          - tox_env: py311-nocov-parallel
-            name: "3.11"
-            profile: "macos"
-            os: macos-latest
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
-            profile: "macos"
-            os: macos-latest
-            coverage: false
-            extra_tests: tests/cli_doc/test_cli_options_sync.py
-            exclude_tests: tests/main/test_payload_validation.py
-            shard: 1
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
-            profile: "macos"
-            os: macos-latest
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 2
-            shard_total: 3
-          - tox_env: py310-nocov-parallel
-            name: "3.10"
-            profile: "macos"
-            os: macos-latest
+            shard: 4
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
-            shard: 3
-            shard_total: 3
-          - tox_env: py312-blacklatest-nocov-parallel
-            name: "py312-black-latest"
+            shard: 5
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 8
+            shard_total: 9
+          - tox_env: py313-nocov-parallel
+            name: "3.13"
+            profile: "3.13"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 9
+            shard_total: 9
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "3.12"
             os: ubuntu-24.04
             coverage: false
-            extra_tests: tests/cli_doc/test_cli_options_sync.py
+            extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 1
-            shard_total: 3
-          - tox_env: py312-blacklatest-nocov-parallel
-            name: "py312-black-latest"
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "3.12"
             os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 2
-            shard_total: 3
-          - tox_env: py312-blacklatest-nocov-parallel
-            name: "py312-black-latest"
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
             profile: "3.12"
             os: ubuntu-24.04
             coverage: false
             extra_tests: ""
             exclude_tests: tests/main/test_payload_validation.py
             shard: 3
-            shard_total: 3
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 8
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 9
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 10
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 11
+            shard_total: 12
+          - tox_env: py312-nocov-parallel
+            name: "3.12"
+            profile: "3.12"
+            os: ubuntu-24.04
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 12
+            shard_total: 12
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 2
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 3
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 8
+            shard_total: 9
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 9
+            shard_total: 9
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 2
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 3
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 8
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "windows"
+            os: windows-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 8
+            shard_total: 8
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: tests/cli_doc/test_cli_options_sync.py
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 2
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 3
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 7
+          - tox_env: py315-nocov-parallel
+            name: "3.15"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 7
+            shard_total: 7
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: tests/cli_doc/test_cli_options_sync.py
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 1
+            shard_total: 6
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 2
+            shard_total: 6
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 3
+            shard_total: 6
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 4
+            shard_total: 6
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 5
+            shard_total: 6
+          - tox_env: py311-nocov-parallel
+            name: "3.11"
+            profile: "macos"
+            os: macos-latest
+            coverage: false
+            extra_tests: ""
+            exclude_tests: tests/main/test_payload_validation.py
+            shard: 6
+            shard_total: 6
     runs-on: ${{ matrix.os }}
     env: *test-shard-env
     steps: *test-shard-steps
 
   test-formatter-subset:
-    name: ${{ matrix.name }} subset on Ubuntu
+    name: ${{ matrix.name }} subset on Ubuntu shard ${{ matrix.shard }}/${{ matrix.shard_total }}
+    if: *full-test-run
     strategy:
       fail-fast: false
       matrix:
         include:
           - tox_env: py312-black24-nocov-parallel
             name: py312-black24
+            os: ubuntu-24.04
             coverage: false
+            shard: 1
+            shard_total: 2
+          - tox_env: py312-black24-nocov-parallel
+            name: py312-black24
+            os: ubuntu-24.04
+            coverage: false
+            shard: 2
+            shard_total: 2
           - tox_env: py312-isort7-nocov-parallel
             name: py312-isort7
+            os: ubuntu-24.04
             coverage: false
+            shard: 1
+            shard_total: 2
+          - tox_env: py312-isort7-nocov-parallel
+            name: py312-isort7
+            os: ubuntu-24.04
+            coverage: false
+            shard: 2
+            shard_total: 2
           - tox_env: py312-isort6-nocov-parallel
             name: py312-isort6
+            os: ubuntu-24.04
             coverage: false
-    runs-on: ubuntu-24.04
+            shard: 1
+            shard_total: 2
+          - tox_env: py312-isort6-nocov-parallel
+            name: py312-isort6
+            os: ubuntu-24.04
+            coverage: false
+            shard: 2
+            shard_total: 2
+    runs-on: ${{ matrix.os }}
     env:
-      OS: ubuntu-24.04
+      OS: ${{ matrix.os }}
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_TOTAL: ${{ matrix.shard_total }}
       TOX_ENV: ${{ matrix.tox_env }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1073,7 +2086,7 @@ jobs:
         fetch-depth: 1
         persist-credentials: false
     - name: Install the latest version of uv
-      uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       with:
         enable-cache: true
         cache-local-path: .tox/uv-cache
@@ -1082,6 +2095,7 @@ jobs:
           tox.ini
           uv.lock
         cache-suffix: "${{ matrix.tox_env }}-subset"
+        save-cache: ${{ matrix.shard == 1 }}
     - name: Install tox
       run: uv tool install --python-preference only-managed --python 3.13 tox --with tox-uv
     - name: Setup Python test environment
@@ -1097,6 +2111,7 @@ jobs:
           --dist=worksteal \
           --color=yes \
           -m "not perf" \
+          "--test-shard=$SHARD_INDEX/$SHARD_TOTAL" \
           tests/test_format.py \
           tests/main/jsonschema/test_main_jsonschema.py \
           tests/main/openapi \
@@ -1113,19 +2128,28 @@ jobs:
 
   coverage:
     name: combine coverage
+    if: >-
+      !cancelled()
+      && needs.test-coverage.result == 'success'
+      && needs.test-formatter-coverage.result == 'success'
+      && needs.test-http-backends.result == 'success'
+      && needs.test-shard.result == 'success'
     runs-on: ubuntu-latest
     needs:
       - test-coverage
       - test-formatter-coverage
       - test-http-backends
       - test-shard
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
           cache-local-path: .tox/uv-cache
@@ -1140,24 +2164,17 @@ jobs:
         run: tox run -e coverage --notest
         env:
           UV_PYTHON_PREFERENCE: only-managed
+      # actions/download-artifact stayed up to three minutes after it had written every file (2 of 4 runs on 11-24).
       - name: Download coverage data
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: .tox/coverage-input
-          pattern: .coverage.*
-          merge-multiple: false
+        run: python scripts/ci_coverage.py download .tox/coverage-input --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --api-url "$GITHUB_API_URL"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - name: Validate coverage inputs
         run: python scripts/ci_coverage.py prepare .tox/coverage-input --run-id "$GITHUB_RUN_ID" --sha "$GITHUB_SHA"
       - name: Combine and report coverage
         id: coverage
-        run: |
-          .tox/coverage/bin/coverage combine
-          .tox/coverage/bin/coverage xml -o .tox/coverage.xml
-          .tox/coverage/bin/diff-cover --compare-branch "${DIFF_AGAINST:-origin/main}" .tox/coverage.xml
-          .tox/coverage/bin/coverage report --fail-under=100 --skip-covered --show-missing
+        run: .tox/coverage/bin/python scripts/ci_coverage.py report .tox --compare-branch "${DIFF_AGAINST:-origin/main}"
         continue-on-error: true
-        env:
-          COVERAGE_FILE: .tox/.coverage
       - name: Show uncovered lines on failure
         if: steps.coverage.outcome == 'failure'
         run: |
@@ -1168,13 +2185,13 @@ jobs:
         run: COVERAGE_FILE=.tox/.coverage .tox/coverage/bin/coverage html --fail-under=0 -d .tox/htmlcov
       - name: Upload HTML report
         if: steps.coverage.outcome == 'failure'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: html-report
           path: .tox/htmlcov
       - name: Upload coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@0b35c9ecc4f0529d0eb674914510c22f85b196b4 # v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           flags: unittests
           files: .tox/coverage.xml
@@ -1187,6 +2204,7 @@ jobs:
 
   check:
     name: checks
+    if: *full-test-run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1194,7 +2212,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
           cache-local-path: .tox/uv-cache
@@ -1213,7 +2231,7 @@ jobs:
         run: |
           set -uo pipefail
           failed=0
-          for tox_env in type docs pkg_meta cli-doc-coverage; do
+          for tox_env in type docs pkg_meta cli-doc-coverage base-install; do
             if ! tox r -vv --notest --skip-missing-interpreters false -e "$tox_env"; then
               failed=1
             fi
@@ -1227,7 +2245,7 @@ jobs:
         run: |
           set -uo pipefail
           failed=0
-          for tox_env in type docs pkg_meta cli-doc-coverage; do
+          for tox_env in type docs pkg_meta cli-doc-coverage base-install; do
             if ! tox run --skip-uv-sync --skip-pkg-install -e "$tox_env"; then
               failed=1
             fi
@@ -1256,6 +2274,7 @@ jobs:
 
   e2e:
     name: e2e
+    if: *full-test-run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1263,7 +2282,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           enable-cache: true
           cache-local-path: .tox/uv-cache
@@ -1467,6 +2486,159 @@ jobs:
 
           exit "$failed"
 
+  ratchets:
+    name: ratchets
+    # Every stack layer runs this job, so a rise is attributed to the layer that adds it.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Resolve the base revision
+        id: base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request) base="$PULL_REQUEST_BASE" ;;
+            push) base="$PUSH_BEFORE" ;;
+            *) base="" ;;
+          esac
+          case "$base" in
+            *[!0]*) ;;
+            *) base="" ;;
+          esac
+          echo "sha=${base}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.base.outputs.sha != ''
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the latest version of uv
+        if: steps.base.outputs.sha != ''
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-local-path: .tox/uv-cache
+          cache-dependency-glob: |
+            pyproject.toml
+            tox.ini
+            uv.lock
+          cache-suffix: ratchets
+      - name: Count escape hatches against the base
+        if: steps.base.outputs.sha != ''
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+          UV_PYTHON_PREFERENCE: "only-managed"
+        run: |
+          set -euo pipefail
+          pin="$(uv run --no-project --python 3.13 python scripts/check_ratchets.py --ruff-pin)"
+          # A head whose ratchet has no --heki-pin (opened before it) does not run heki, so any heki does there.
+          heki="$(uv run --no-project --python 3.13 python scripts/check_ratchets.py --heki-pin 2>/dev/null || true)"
+          uv run --no-project --python 3.13 --with "ruff==${pin}" --exclude-newer-package ruff=false \
+            --with "heki${heki:+==${heki}}" --exclude-newer-package heki=false \
+            python scripts/check_ratchets.py --base "$BASE" --enforce
+
+  behaviour-gate:
+    name: behaviour gate ${{ matrix.gate_shard }}/4
+    # Every stack layer runs this job like the ratchets job. The gate's cells split by input hash over the shards, each
+    # judged in its own job; shard 1 also writes the verdicts the change-record check reads, so it runs there.
+    strategy:
+      fail-fast: false
+      matrix:
+        gate_shard: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    env:
+      GATE_SHARDS: "4"
+    steps:
+      - name: Resolve the base revision
+        id: base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request) base="$PULL_REQUEST_BASE" ;;
+            push) base="$PUSH_BEFORE" ;;
+            *) base="" ;;
+          esac
+          case "$base" in
+            *[!0]*) ;;
+            *) base="" ;;
+          esac
+          echo "sha=${base}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.base.outputs.sha != ''
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install the latest version of uv
+        if: steps.base.outputs.sha != ''
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-local-path: .tox/uv-cache
+          cache-dependency-glob: |
+            pyproject.toml
+            tox.ini
+            uv.lock
+          save-cache: ${{ matrix.gate_shard == 1 }}
+          cache-suffix: behaviour-gate
+      - name: Judge changed outputs by cell against the merge base
+        if: steps.base.outputs.sha != ''
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          GATE_SHARD: ${{ matrix.gate_shard }}/${{ env.GATE_SHARDS }}
+          UV_PYTHON_PREFERENCE: "only-managed"
+        run: |
+          set -euo pipefail
+          BASE=$(git merge-base "$BASE_SHA" HEAD)
+          # scripts/ as a whole: the gate's ORACLE_FILES (which make it run the base's gate too) live there and grow.
+          if git diff --quiet "$BASE" HEAD -- src docs/data/migration/unreleased scripts; then
+            echo "src/, change records and scripts/ unchanged since the merge base: every cell is equal"; exit 0
+          fi
+          uv sync --locked --python 3.14.6 --extra all --group dev
+          .venv/bin/python scripts/behaviour_diff.py gate "$BASE" --tier pr --shard "$GATE_SHARD" --check -j 4 \
+            --verdicts "$RUNNER_TEMP/verdicts.json"
+      - name: Check the change records with the merge base's copy of the check
+        if: steps.base.outputs.sha != '' && matrix.gate_shard == 1
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          UV_PYTHON_PREFERENCE: "only-managed"
+        run: |
+          set -euo pipefail
+          # origin/main for the release walk (the checkout's fetch-depth 0 brought the tags); kept current here
+          git fetch --no-tags --quiet origin '+refs/heads/main:refs/remotes/origin/main'
+          BASE=$(git merge-base "$BASE_SHA" HEAD)
+          args=(check --base "$BASE" --head HEAD)
+          if [ "$EVENT_NAME" = push ]; then args+=(--main); fi
+          head_args=("${args[@]}")
+          base_args=("${args[@]}")
+          if [ -f "$RUNNER_TEMP/verdicts.json" ]; then head_args+=(--verdicts "$RUNNER_TEMP/verdicts.json"); fi
+          if ! git cat-file -e "$BASE:scripts/declared_changes.py" 2>/dev/null; then
+            echo "the merge base has no records check"; exit 0
+          fi
+          # The merge base's copy of the check judges every change: a change cannot weaken the check that judges it.
+          copy="$RUNNER_TEMP/records-check-base"
+          mkdir -p "$copy"
+          git archive "$BASE" scripts tests/__init__.py tests/units.py | tar -x -C "$copy"
+          # A merge base older than the verdicts option judges without the gate's verdicts instead of rejecting the option.
+          if [ -f "$RUNNER_TEMP/verdicts.json" ] \
+            && uv run --no-project --python 3.13 python "$copy/scripts/declared_changes.py" check --help | grep -q -- '--verdicts'; then
+            base_args+=(--verdicts "$RUNNER_TEMP/verdicts.json")
+          fi
+          status=0
+          uv run --no-project --python 3.13 python "$copy/scripts/declared_changes.py" "${base_args[@]}" || status=$?
+          # A change of the check's files is also judged by its own copy, so a change that tightens the check obeys it.
+          if ! git diff --quiet "$BASE" HEAD -- scripts tests/__init__.py tests/units.py; then
+            echo "the change touches the check's files: its own copy judges it too"
+            uv run --no-project --python 3.13 python scripts/declared_changes.py "${head_args[@]}" || status=$?
+          fi
+          exit "$status"
+
   test-gate:
     name: test-gate
     if: always()
@@ -1478,14 +2650,25 @@ jobs:
       - test-http-backends-nocov
       - test-shard
       - test-shard-nocov
+      - test-shard-nocov-main
+      - test-shard-os-selection
       - test-formatter-subset
       - coverage
       - check
       - e2e
+      - ratchets
+      - behaviour-gate
     steps:
       - name: Fail if any test workflow job failed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          FULL_TEST_RUN: >-
+            ${{ github.event.pull_request.stack == null
+            || github.event.pull_request.stack.base.ref == github.event.pull_request.base.ref
+            || github.event.pull_request.stack.position == github.event.pull_request.stack.size }}
+          MAIN_ONLY_JOBS: ${{ github.event_name == 'pull_request' && 'test-shard-nocov-main' || '' }}
+          PR_ONLY_JOBS: ${{ github.event_name != 'pull_request' && 'test-shard-os-selection' || '' }}
+          ALWAYS_ON_JOBS: ratchets behaviour-gate
         run: |
           import json
           import os
@@ -1493,5 +2676,14 @@ jobs:
 
           results = {name: job["result"] for name, job in json.loads(os.environ["NEEDS"]).items()}
           print(json.dumps(results, sort_keys=True))
-          sys.exit(not results or any(result != "success" for result in results.values()))
+          expected = "success" if os.environ.get("FULL_TEST_RUN", "true") == "true" else "skipped"
+          main_only = set(os.environ.get("MAIN_ONLY_JOBS", "").split()) | set(os.environ.get("PR_ONLY_JOBS", "").split())
+          always_on = set(os.environ.get("ALWAYS_ON_JOBS", "").split())
+
+          def wanted(name):
+              if name in always_on:
+                  return "success"
+              return "skipped" if name in main_only else expected
+
+          sys.exit(not results or any(result != wanted(name) for name, result in results.items()))
         shell: python

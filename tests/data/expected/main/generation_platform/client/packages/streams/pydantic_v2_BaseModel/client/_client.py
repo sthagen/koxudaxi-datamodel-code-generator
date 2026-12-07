@@ -28,20 +28,22 @@ if TYPE_CHECKING:
     from .resources.status._sync import StatusResource
 
 _DEFAULTS = ClientDefaults(
-    helpers=(('events.messages', 'sse'), ('events.typed', 'sse'), ('events.tagged', 'sse'), ('feed.all', 'sse')),
+    helpers=(
+        ('events.messages', 'sse'),
+        ('events.typed', 'sse'),
+        ('events.tagged', 'sse'),
+        ('feed.all', 'sse'),
+    ),
 )
 
 
 class ClientView:
     """Typed operations and request option layers sharing the root's native client."""
 
-    _core: ClientCore
-
-    @classmethod
-    def _from_core(cls, core: ClientCore) -> ClientView:
-        view = cls.__new__(cls)
-        view._core = core
-        return view
+    def __init__(self, core: ClientCore) -> None:
+        """Keep the client core the operations send through."""
+        super().__init__()
+        self._core = core
 
     def with_options(
         self,
@@ -70,7 +72,7 @@ class ClientView:
             follow_redirects=follow_redirects,
             auth=auth,
         )
-        return ClientView._from_core(core)
+        return ClientView(core)
 
     def request_raw(
         self,
@@ -140,21 +142,23 @@ class Client(ClientView):
         """Borrow the native HTTP client given, or create one this root owns and closes."""
         from ._runtime.protocols.options import HelperSettings
 
-        self._core = ClientCore.create(
-            _DEFAULTS,
-            base_url=base_url,
-            server=server,
-            timeout=timeout,
-            total_timeout=total_timeout,
-            max_retries=max_retries,
-            retry=retry,
-            default_headers=default_headers,
-            default_query=default_query,
-            follow_redirects=follow_redirects,
-            auth=auth,
-            clock=clock,
-            http_client=http_client,
-            protocols=HelperSettings(defaults=helper_defaults),
+        super().__init__(
+            ClientCore.create(
+                _DEFAULTS,
+                base_url=base_url,
+                server=server,
+                timeout=timeout,
+                total_timeout=total_timeout,
+                max_retries=max_retries,
+                retry=retry,
+                default_headers=default_headers,
+                default_query=default_query,
+                follow_redirects=follow_redirects,
+                auth=auth,
+                clock=clock,
+                http_client=http_client,
+                protocols=HelperSettings(defaults=helper_defaults),
+            )
         )
 
     def close(self) -> None:
@@ -167,9 +171,9 @@ class Client(ClientView):
 
     def __exit__(
         self,
-        exc_type: type[BaseException] | None,
+        _exc_type: type[BaseException] | None,
         exc: BaseException | None,
-        traceback: TracebackType | None,
+        _traceback: TracebackType | None,
     ) -> None:
         """Close this client, keeping a close failure beside an error that leaves the block."""
         try:
@@ -185,6 +189,7 @@ class ClientWithStreamingResponse:
 
     def __init__(self, core: ClientCore) -> None:
         """Keep the client core the requests send through."""
+        super().__init__()
         self._core = core
 
     def request_raw(

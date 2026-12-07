@@ -14,10 +14,9 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any, get_args, get_origin, get_type_hints
 
-import black
 import pytest
 from pydantic import TypeAdapter, ValidationError
-from pydantic.version import VERSION as PYDANTIC_VERSION
+from pydantic.json_schema import PydanticJsonSchemaWarning
 
 from datamodel_code_generator import (
     DataModelType,
@@ -38,12 +37,19 @@ from tests.conftest import (
     assert_output,
     freeze_time,
 )
-from tests.data.python.input_model import inherited_overrides, union_annotations
+from tests.data.python.input_model import (
+    collision_a,
+    collision_b,
+    inherited_overrides,
+    structured_annotations,
+    union_annotations,
+    wire_types,
+)
 from tests.data.python.input_model.inherited_override_runtime import CASES as INHERITED_OVERRIDE_CASES
+from tests.data.python.input_model.structured_annotations import Thing
 from tests.data.python.input_model.union_runtime import CASES, VALUES, describe
 from tests.main.conftest import (
     DATA_PATH,
-    EXPECTED_MAIN_PATH,
     _generated_model,
     _model_json_validator,
     _uses_external_test_default_formatter,
@@ -53,15 +59,15 @@ from tests.main.conftest import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Generator, Sequence
 
-EXPECTED_INPUT_MODEL_PATH = Path(__file__).parent / "data" / "expected" / "main" / "input_model"
+    from pydantic import BaseModel
+
 TIMESTAMP = "1985-10-26T01:21:00-07:00"
 _MISSING_SYS_MODULE = object()
 
 
 def _assert_sys_module_missing(module_name: str) -> None:
-    """Assert sys.modules does not contain module_name."""
     __tracebackhide__ = True
     if module_name in sys.modules:  # pragma: no cover
         pytest.fail(f"Expected sys.modules to not contain {module_name!r}")
@@ -84,7 +90,7 @@ def _assert_sys_modules_with_prefix(module_prefix: str, expected_modules: set[st
 
 
 @contextmanager
-def _without_sys_module(module_name: str) -> Iterator[None]:
+def _without_sys_module(module_name: str) -> Generator[None, None, None]:
     """Temporarily remove a sys.modules entry and restore the previous state."""
     previous_module = sys.modules.pop(module_name, _MISSING_SYS_MODULE)
     try:
@@ -121,10 +127,14 @@ def run_input_model_and_assert(
     *,
     input_model: str,
     output_path: Path,
-    expected_file: Path,
     extra_args: Sequence[str] | None = None,
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
 ) -> None:
-    """Run main with --input-model and assert results."""
+    """Run main with --input-model and assert results.
+
+    ``name`` names the stored output of a second run, and ``varies_with`` the capabilities whose facts decide it.
+    """
     __tracebackhide__ = True
     with freeze_time(TIMESTAMP):
         run_main_with_args(
@@ -133,7 +143,7 @@ def run_input_model_and_assert(
             use_builtin_default_formatter=False,
             isolate_model_template_cache=True,
         )
-    assert_output(output_path.read_text(encoding="utf-8"), expected_file)
+    assert_output(output_path.read_text(encoding="utf-8"), name=name, varies_with=varies_with)
 
 
 def run_input_model_error_and_assert(
@@ -178,7 +188,6 @@ def test_input_model_pydantic_basemodel(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_basemodel.py",
     )
 
 
@@ -187,17 +196,14 @@ def test_input_model_pydantic_to_typeddict(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_to_typeddict.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_pydantic_with_jsonschema_type(tmp_path: Path) -> None:
-    """Test --input-model with explicit jsonschema input-file-type."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_with_jsonschema.py",
         extra_args=["--input-file-type", "jsonschema"],
     )
 
@@ -206,7 +212,6 @@ def test_input_model_pydantic_non_jsonschema_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when Pydantic model used with non-jsonschema input-file-type."""
     run_input_model_error_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         extra_args=["--input-file-type", "openapi", "--output", str(tmp_path / "output.py")],
@@ -216,14 +221,12 @@ def test_input_model_pydantic_non_jsonschema_error(
 
 
 def test_input_model_dict_with_jsonschema(tmp_path: Path) -> None:
-    """Test dict input with --input-file-type jsonschema."""
     from tests.data.python.input_model.dict_schemas import USER_SCHEMA
 
     with assert_inputs_not_mutated({"USER_SCHEMA": USER_SCHEMA}):
         run_input_model_and_assert(
             input_model="tests.data.python.input_model.dict_schemas:USER_SCHEMA",
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "dict_with_jsonschema.py",
             extra_args=["--input-file-type", "jsonschema"],
         )
 
@@ -246,7 +249,6 @@ def test_input_model_dict_openapi(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.dict_schemas:OPENAPI_SPEC",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "dict_openapi.py",
         extra_args=["--input-file-type", "openapi"],
     )
 
@@ -259,7 +261,6 @@ def test_input_model_dict_preserves_json_round_trip(tmp_path: Path) -> None:
         run_input_model_and_assert(
             input_model="tests.data.python.input_model.dict_schemas:JSON_COERCIBLE_SCHEMA",
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "dict_json_coercible.py",
             extra_args=["--input-file-type", "jsonschema", "--disable-timestamp"],
         )
 
@@ -282,7 +283,6 @@ def test_input_model_std_dataclass(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.dataclass_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "std_dataclass.py",
     )
 
 
@@ -291,7 +291,6 @@ def test_input_model_pydantic_dataclass(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_dataclass_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_dataclass.py",
     )
 
 
@@ -300,7 +299,6 @@ def test_input_model_typeddict(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.typeddict_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "typeddict.py",
     )
 
 
@@ -308,7 +306,6 @@ def test_input_model_dataclass_non_jsonschema_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when dataclass used with non-jsonschema input-file-type."""
     run_input_model_error_and_assert(
         input_model="tests.data.python.input_model.dataclass_models:User",
         extra_args=["--input-file-type", "openapi", "--output", str(tmp_path / "output.py")],
@@ -353,11 +350,38 @@ def test_input_model_unsupported_type(capsys: pytest.CaptureFixture[str]) -> Non
     )
 
 
+def test_input_model_unsupported_msgspec_struct(capsys: pytest.CaptureFixture[str]) -> None:
+    """Test error when object is a msgspec Struct: a class with typed fields that Pydantic has no schema for."""
+    run_input_model_error_and_assert(
+        input_model="tests.data.python.input_model.mixed_nested:NestedStruct",
+        capsys=capsys,
+        expected_stderr_contains="'NestedStruct' is not a supported type",
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param([], id="default"),
+        pytest.param(["--input-model-ref-strategy", "reuse-all"], id="reuse-all"),
+    ],
+)
+def test_input_model_unsupported_dataclass_instance(capsys: pytest.CaptureFixture[str], extra_args: list[str]) -> None:
+    """Test error when the object is an instance of a dataclass, as for an instance of a Pydantic model (#6884)."""
+    run_input_model_error_and_assert(
+        input_model="tests.data.python.input_model.dataclass_models:default_user",
+        extra_args=extra_args,
+        capsys=capsys,
+        expected_stderr_contains=(
+            "'default_user' is not a supported type. Supported: dict, Pydantic v2 BaseModel, dataclass, TypedDict"
+        ),
+    )
+
+
 def test_input_model_mutual_exclusion_with_input(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test --input-model cannot be used with --input."""
     run_input_model_error_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         extra_args=["--input", str(tmp_path / "schema.json")],
@@ -369,7 +393,6 @@ def test_input_model_mutual_exclusion_with_input(
 def test_input_model_mutual_exclusion_with_url(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test --input-model cannot be used with --url."""
     run_input_model_error_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         extra_args=["--url", "https://example.com/schema.json"],
@@ -382,7 +405,6 @@ def test_input_model_mutual_exclusion_with_watch(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test --input-model cannot be used with --watch."""
     run_input_model_error_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         extra_args=["--watch", "--output", str(tmp_path / "output.py")],
@@ -405,7 +427,6 @@ def test_input_model_restores_cwd_in_sys_path(
         run_input_model_and_assert(
             input_model="tests.data.python.input_model.pydantic_models:User",
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_basemodel.py",
         )
         assert sys.path == original_sys_path
     finally:
@@ -454,7 +475,7 @@ def test_input_model_restores_cwd_package_modules(
         run_input_model_and_assert(
             input_model=f"{package_name}.model:User",
             output_path=directory / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "pydantic_basemodel.py",
+            name="model",
         )
         assert (directory / "loaded.txt").read_text(encoding="utf-8") == marker
         _assert_sys_modules_with_prefix(package_name, existing_modules)
@@ -611,7 +632,6 @@ def test_input_model_path_format(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests/data/python/input_model/pydantic_models.py:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "path_format.py",
     )
 
 
@@ -628,7 +648,6 @@ def test_input_model_path_format_restores_sys_modules(tmp_path: Path) -> None:
         run_input_model_and_assert(
             input_model=f"{model_path}:User",
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "path_format.py",
         )
 
         _assert_sys_module_missing(module_name)
@@ -638,7 +657,6 @@ def test_input_model_path_format_restores_existing_sys_modules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test path-based --input-model restores a pre-existing sys.modules entry."""
     model_path = tmp_path / "existing_input_model.py"
     model_path.write_text(
         "from pydantic import BaseModel\n\nclass User(BaseModel):\n    name: str\n    age: int\n",
@@ -651,7 +669,6 @@ def test_input_model_path_format_restores_existing_sys_modules(
     run_input_model_and_assert(
         input_model=f"{model_path}:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "path_format.py",
     )
 
     _assert_sys_module_is(module_name, existing_module)
@@ -717,7 +734,6 @@ def test_input_model_path_format_filename_only(
     run_input_model_and_assert(
         input_model="pydantic_models.py:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "path_format_filename_only.py",
     )
 
 
@@ -754,7 +770,6 @@ def test_input_model_module_import_error(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test error when module import fails."""
     import importlib
     import importlib.util
 
@@ -861,23 +876,14 @@ def test_input_model_preserves_python_types(tmp_path: Path, test_id: str) -> Non
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithPythonTypes",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "model_with_python_types.py",
     )
 
 
-@pytest.mark.parametrize(
-    ("output_model_type", "expected_file"),
-    [
-        ("typing.TypedDict", "model_with_python_types_typeddict.py"),
-        ("dataclasses.dataclass", "model_with_python_types_dataclass.py"),
-    ],
-)
-def test_input_model_x_python_type_output_formats(tmp_path: Path, output_model_type: str, expected_file: str) -> None:
-    """Test that x-python-type works with different output model types."""
+@pytest.mark.parametrize("output_model_type", ["typing.TypedDict", "dataclasses.dataclass"])
+def test_input_model_x_python_type_output_formats(tmp_path: Path, output_model_type: str) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithPythonTypes",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / expected_file,
         extra_args=["--output-model-type", output_model_type],
     )
 
@@ -887,7 +893,6 @@ def test_input_model_dataclass_with_python_types(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.dataclass_models:DataclassWithPythonTypes",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "dataclass_with_python_types.py",
     )
 
 
@@ -896,7 +901,6 @@ def test_input_model_recursive_model_types(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:RecursiveNode",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "recursive_model_types.py",
     )
 
 
@@ -905,7 +909,6 @@ def test_input_model_structured_runtime_annotations(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.structured_annotations:StructuredAnnotations",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "structured_annotations.py",
         extra_args=["--disable-timestamp"],
     )
 
@@ -915,7 +918,6 @@ def test_input_model_transport_preserves_inheritance(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.structured_annotations:StructuredChild",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "structured_inheritance.py",
         extra_args=["--disable-timestamp"],
     )
 
@@ -925,7 +927,6 @@ def test_input_model_transport_preserves_nested_runtime_identity(tmp_path: Path)
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.structured_annotations:NestedRuntimeAnnotations",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "nested_runtime_annotations.py",
         extra_args=["--formatters", "builtin", "--disable-timestamp"],
     )
 
@@ -944,7 +945,6 @@ def test_input_model_optional_types(tmp_path: Path, test_id: str) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithPythonTypes",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "model_with_python_types.py",
     )
 
 
@@ -971,7 +971,6 @@ def test_input_model_callable_types(tmp_path: Path, test_id: str) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithCallableTypes",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "model_with_callable_types.py",
     )
 
 
@@ -980,8 +979,461 @@ def test_input_model_nested_model_with_callable(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithNestedCallable",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "nested_model_with_callable.py",
     )
+
+
+_UNSERIALIZABLE_HOLDERS = {
+    "hooks": (
+        "from collections.abc import Callable\n"
+        "from dataclasses import dataclass\n"
+        "from typing import Annotated, Generic, TypeVar\n\n"
+        "from pydantic import BaseModel, Field, RootModel\n"
+        "from pydantic.dataclasses import dataclass as pydantic_dataclass\n"
+        "from typing_extensions import TypedDict\n\n"
+        "T = TypeVar('T')\n\n\n"
+        "@dataclass\n"
+        "class Hook:\n"
+        "    name: str\n"
+        "    callback: Callable[[int], int]\n\n\n"
+        "class Probe(TypedDict):\n"
+        "    check: Callable[[str], bool] | None\n\n\n"
+        "@pydantic_dataclass\n"
+        "class Task:\n"
+        "    run: Callable[[], None]\n\n\n"
+        "@pydantic_dataclass\n"
+        "class Aliased:\n"
+        "    run: Annotated[Callable[[], None], Field(alias='runner')]\n\n\n"
+        "class Handler(RootModel[Callable[[int], int]]):\n"
+        "    pass\n\n\n"
+        "class Inner(BaseModel):\n"
+        "    callback: Callable[[int], int]\n\n\n"
+        "@dataclass\n"
+        "class Outer:\n"
+        "    inner: Inner\n"
+        "    hooks: list[Hook]\n"
+        "    fallback: Callable[[int], int] | None = None\n\n\n"
+        "class Holder(BaseModel):\n"
+        "    hook: Hook\n"
+        "    probe: Probe\n"
+        "    task: Task\n"
+        "    handler: Handler\n\n\n"
+        "class Deep(BaseModel):\n"
+        "    outer: Outer\n\n\n"
+        "class AliasedHolder(BaseModel):\n"
+        "    task: Aliased\n\n\n"
+        "@dataclass\n"
+        "class Box(Generic[T]):\n"
+        "    callback: Callable[[T], T]\n\n\n"
+        "class GenericHolder(BaseModel):\n"
+        "    box: Box[int]\n"
+    ),
+    "first": (
+        "from collections.abc import Callable\n"
+        "from dataclasses import dataclass\n\n\n"
+        "@dataclass\n"
+        "class Hook:\n"
+        "    run: Callable[[int], int]\n"
+    ),
+    "second": (
+        "from collections.abc import Callable\n\n"
+        "from typing_extensions import TypedDict\n\n\n"
+        "class Hook(TypedDict):\n"
+        "    stop: Callable[[str], str]\n"
+    ),
+    "both": (
+        "from pydantic import BaseModel\n\n"
+        "import first\n"
+        "import second\n\n\n"
+        "class Both(BaseModel):\n"
+        "    first: first.Hook\n"
+        "    second: second.Hook\n"
+    ),
+}
+
+
+_ALL_KEYS = "--field-include-all-keys"
+
+
+@pytest.mark.parametrize(
+    ("input_models", "extra_args"),
+    [
+        pytest.param(["hooks:Holder"], [_ALL_KEYS], id="held-classes"),
+        pytest.param(
+            ["hooks:Holder"], ["--input-model-ref-strategy", "reuse-foreign"], id="held-classes-reuse-foreign"
+        ),
+        pytest.param(["hooks:Deep"], [_ALL_KEYS], id="nested-held-classes"),
+        pytest.param(["hooks:Handler"], [], id="root-model-root"),
+        pytest.param(["hooks:Holder", "hooks:Deep"], [], id="two-models"),
+        pytest.param(
+            ["hooks:AliasedHolder"], ["--read-input-model-dataclass-fields-by-alias"], id="pydantic-dataclass-by-alias"
+        ),
+        pytest.param(["hooks:AliasedHolder"], [_ALL_KEYS], id="pydantic-dataclass-by-name"),
+        pytest.param(["hooks:GenericHolder"], [_ALL_KEYS], id="generic-dataclass"),
+        pytest.param(["both:Both"], [_ALL_KEYS], id="same-named-classes"),
+        pytest.param(["both:Both"], ["--input-model-ref-strategy", "reuse-all"], id="same-named-classes-reuse-all"),
+    ],
+)
+def test_input_model_unserializable_fields_of_held_classes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_models: list[str], extra_args: list[str]
+) -> None:
+    """A field JSON Schema cannot express keeps its Python type in every kind of class the model holds (#6885).
+
+    The class of a definition is the class the schema generation recorded for it, not a Pydantic model found by name:
+    a dataclass, a TypedDict, a Pydantic dataclass and a ``RootModel`` held by the model keep their ``Callable``
+    fields where the output used to type them ``str``, and so does a ``RootModel`` as the input.
+    ``first.Hook`` and ``second.Hook`` share a name and each keeps its own field. A Pydantic dataclass read by name,
+    not by alias, keeps its aliased ``Callable`` field too, paired by the property name Pydantic writes (#7706). A
+    generic dataclass (the class recorded for ``Box[int]`` is ``Box``, whose annotation names ``T``) has no field to
+    pair, and its internal marker leaves no trace in the output (``--field-include-all-keys`` writes every key of a
+    field). The input modules are written for the test.
+    """
+    monkeypatch.chdir(tmp_path)
+    for module, source in _UNSERIALIZABLE_HOLDERS.items():
+        monkeypatch.delitem(sys.modules, module, raising=False)
+        (tmp_path / f"{module}.py").write_text(source, encoding="utf-8")
+    first, *others = input_models
+    run_input_model_and_assert(
+        input_model=first,
+        output_path=tmp_path / "output.py",
+        extra_args=[
+            *(arg for other in others for arg in ("--input-model", other)),
+            *extra_args,
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+_TYPED_ROOTS = (
+    "from __future__ import annotations\n\n"
+    "import collections.abc\n"
+    "from dataclasses import dataclass, field\n"
+    "from typing import Annotated, Callable, Generic, Optional, TypeVar, Union\n\n"
+    "from pydantic import BaseModel, ConfigDict, Field\n"
+    "from pydantic.dataclasses import dataclass as pydantic_dataclass\n"
+    "from typing_extensions import NotRequired, TypedDict\n\n"
+    "T = TypeVar('T')\n\n\n"
+    "class Thing:\n"
+    "    pass\n\n\n"
+    "@dataclass\n"
+    "class Job:\n"
+    "    name: str\n"
+    "    hook: Callable\n\n\n"
+    "class Probe(TypedDict):\n"
+    "    name: str\n"
+    "    hook: Callable[[int], int]\n\n\n"
+    "@pydantic_dataclass\n"
+    "class Task:\n"
+    "    name: str\n"
+    "    hook: Callable[[int], int]\n\n\n"
+    "@dataclass\n"
+    "class Forms:\n"
+    "    convert: Callable[[int], str]\n"
+    "    count: collections.abc.Callable[..., int]\n\n\n"
+    "@dataclass\n"
+    "class OptionalHook:\n"
+    "    name: str\n"
+    "    hook: Optional[Callable[[int], int]] = None\n\n\n"
+    "class OptionalProbe(TypedDict):\n"
+    "    name: str\n"
+    "    hook: Optional[Callable[[int], int]]\n\n\n"
+    "@dataclass\n"
+    "class Containers:\n"
+    "    hooks: list[Callable[[int], int]]\n"
+    "    table: dict[str, Callable[[int], int]]\n\n\n"
+    "@dataclass\n"
+    "class Pair:\n"
+    "    pair: tuple[Callable[[int], int], int]\n\n\n"
+    "@dataclass\n"
+    "class Defaults:\n"
+    "    name: str\n"
+    "    printer: Callable[[object], None] = print\n"
+    "    hooks: list[Callable[[], None]] = field(default_factory=list)\n\n\n"
+    "class PartialProbe(TypedDict, total=False):\n"
+    "    name: str\n"
+    "    hook: Callable[[int], int]\n\n\n"
+    "class LaterProbe(TypedDict):\n"
+    "    name: str\n"
+    "    hook: NotRequired[Callable[[int], int]]\n\n\n"
+    "@dataclass\n"
+    "class Box(Generic[T]):\n"
+    "    name: str\n"
+    "    hook: Callable[[T], T]\n\n\n"
+    "@dataclass\n"
+    "class Leaf:\n"
+    "    run: Callable[[int], int]\n\n\n"
+    "class LeafModel(BaseModel):\n"
+    "    run: Callable[[int], int]\n\n\n"
+    "class LeafProbe(TypedDict):\n"
+    "    stop: Callable[[str], str]\n\n\n"
+    "@dataclass\n"
+    "class Tree:\n"
+    "    name: str\n"
+    "    leaf: Leaf\n"
+    "    leaves: list[Leaf]\n"
+    "    model: LeafModel\n\n\n"
+    "class ProbeTree(TypedDict):\n"
+    "    name: str\n"
+    "    probe: LeafProbe\n"
+    "    leaf: Leaf\n\n\n"
+    "@dataclass\n"
+    "class FailingUnion:\n"
+    "    hook: Callable[[int], int]\n"
+    "    value: Union[int, Callable]\n"
+    "    kind: type[int]\n\n\n"
+    "@pydantic_dataclass\n"
+    "class Aliased:\n"
+    "    name: str\n"
+    "    run: Annotated[Callable[[], None], Field(alias='runner')]\n\n\n"
+    "@pydantic_dataclass(config=ConfigDict(arbitrary_types_allowed=True))\n"
+    "class Holder:\n"
+    "    name: str\n"
+    "    thing: Thing\n\n\n"
+    "@dataclass\n"
+    "class Plain:\n"
+    "    tags: list[str]\n\n\n"
+    "@dataclass\n"
+    "class ReusedHook:\n"
+    "    job: Plain\n"
+    "    hook: Callable[[int], int]\n\n\n"
+    "@dataclass\n"
+    "class ReusedOptionalHook:\n"
+    "    job: Plain\n"
+    "    hook: Optional[Callable[[int], int]] = None\n\n\n"
+    "@dataclass\n"
+    "class ReusedUnion:\n"
+    "    job: Plain\n"
+    "    value: Union[int, Callable]\n"
+    "    choice: Union[int, Callable, None] = None\n"
+    "    values: list[Union[int, Callable]] = field(default_factory=list)\n\n\n"
+    "@dataclass\n"
+    "class ReusedType:\n"
+    "    job: Plain\n"
+    "    kind: type[int]\n\n\n"
+    "class Wrapped(BaseModel, Generic[T]):\n"
+    "    value: T\n\n\n"
+    "@dataclass\n"
+    "class ForeignGeneric:\n"
+    "    box: Wrapped[int]\n"
+    "    hook: Callable[[int], int]\n"
+    "    value: Union[int, Callable]\n"
+    "    kind: type[int]\n\n\n"
+    "@pydantic_dataclass\n"
+    "class Collide:\n"
+    "    job: Plain\n"
+    "    a: int = Field(validation_alias='b')\n"
+    "    b: str = 'x'\n\n\n"
+    "@dataclass\n"
+    "class HeldHook:\n"
+    "    hook: Callable[[int], int]\n"
+    "    value: Union[int, Callable]\n"
+    "    kind: type[int]\n"
+    "    opt: Optional[Union[int, Callable]] = None\n\n\n"
+    "@dataclass\n"
+    "class ForeignHolds:\n"
+    "    box: Wrapped[int]\n"
+    "    held: HeldHook\n"
+    "    items: list[HeldHook] = field(default_factory=list)\n\n\n"
+    "@dataclass\n"
+    "class WorkingUnion:\n"
+    "    value: Union[int, Callable]\n\n\n"
+    "class WorkingProbe(TypedDict):\n"
+    "    value: Union[int, Callable]\n\n\n"
+    "@dataclass\n"
+    "class WorkingType:\n"
+    "    kind: type[int]\n"
+    "    inner: WorkingUnion\n\n\n"
+    "@dataclass\n"
+    "class WorkingKind:\n"
+    "    kind: type[int]\n\n\n"
+    "@dataclass\n"
+    "class WorkingNested:\n"
+    "    inner: WorkingUnion\n"
+    "    inners: list[WorkingUnion] = field(default_factory=list)\n\n\n"
+    "@dataclass\n"
+    "class Settings:\n"
+    "    retries: Union[int, Callable]\n"
+    "    kind: type[int]\n"
+)
+
+_OUTPUT_MODEL_TYPES = (
+    "pydantic_v2.BaseModel",
+    "pydantic_v2.dataclass",
+    "dataclasses.dataclass",
+    "typing.TypedDict",
+    "msgspec.Struct",
+)
+_REUSE_ALL = ("--input-model-ref-strategy", "reuse-all")
+
+
+@pytest.mark.parametrize(
+    ("root", "extra_args"),
+    [
+        *(
+            pytest.param("Job", ["--output-model-type", output], id=f"dataclass-root-{output}")
+            for output in _OUTPUT_MODEL_TYPES
+        ),
+        pytest.param("Probe", [], id="typeddict-root"),
+        pytest.param("Task", [], id="pydantic-dataclass-root"),
+        pytest.param("Forms", [], id="callable-forms"),
+        pytest.param("OptionalHook", [], id="optional-callable"),
+        pytest.param("OptionalProbe", ["--output-model-type", "typing.TypedDict"], id="optional-callable-typeddict"),
+        pytest.param("Containers", [], id="callable-in-containers"),
+        pytest.param("Pair", [], id="callable-in-tuple"),
+        pytest.param("PartialProbe", ["--output-model-type", "typing.TypedDict"], id="typeddict-total-false"),
+        pytest.param("LaterProbe", ["--output-model-type", "typing.TypedDict"], id="typeddict-not-required"),
+        pytest.param("Box", [], id="generic-dataclass-root"),
+        pytest.param("Tree", [], id="nested-held-classes"),
+        pytest.param("Tree", ["--input-model-ref-strategy", "regenerate-all"], id="nested-held-classes-regenerate-all"),
+        pytest.param("Tree", ["--input-model-ref-strategy", "reuse-foreign"], id="nested-held-classes-reuse-foreign"),
+        pytest.param("ProbeTree", [], id="typeddict-holds-dataclass"),
+        pytest.param("FailingUnion", [], id="union-in-failing-root"),
+        pytest.param("Aliased", ["--read-input-model-dataclass-fields-by-alias"], id="pydantic-dataclass-by-alias"),
+        pytest.param("Aliased", [_ALL_KEYS], id="pydantic-dataclass-by-name"),
+        pytest.param("Holder", ["--output-model-type", "dataclasses.dataclass"], id="arbitrary-type"),
+        pytest.param("ReusedHook", [*_REUSE_ALL, _ALL_KEYS], id="reuse-all-root-field"),
+        *(
+            pytest.param(
+                "ReusedHook", [*_REUSE_ALL, "--output-model-type", output], id=f"reuse-all-root-field-{output}"
+            )
+            for output in _OUTPUT_MODEL_TYPES[1:]
+        ),
+        pytest.param("ReusedOptionalHook", [*_REUSE_ALL, _ALL_KEYS], id="reuse-all-optional"),
+        pytest.param("ReusedUnion", list(_REUSE_ALL), id="reuse-all-union"),
+        pytest.param("ReusedType", list(_REUSE_ALL), id="reuse-all-type-kept"),
+        pytest.param("ForeignGeneric", ["--input-model-ref-strategy", "reuse-foreign"], id="reuse-foreign-generic"),
+        pytest.param("Collide", [*_REUSE_ALL, _ALL_KEYS], id="reuse-all-field-name-marker"),
+        pytest.param(
+            "ForeignHolds", ["--input-model-ref-strategy", "reuse-foreign", _ALL_KEYS], id="reuse-foreign-held-class"
+        ),
+        pytest.param("WorkingUnion", [], id="working-union"),
+        pytest.param("WorkingProbe", [], id="working-union-typeddict"),
+        pytest.param("WorkingType", [], id="working-type"),
+    ],
+)
+def test_input_model_unserializable_fields_of_typed_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str, extra_args: list[str]
+) -> None:
+    """A dataclass or TypedDict root writes the fields JSON Schema cannot express as a Pydantic root does (#7435).
+
+    A root whose schema Pydantic's standard generator cannot write, because a field of it or of a class it holds is a
+    ``Callable`` or an arbitrary class, takes the generation of a Pydantic root: such a field keeps its Python type,
+    where the run used to fail. On the reuse path (``reuse-all`` with held classes, ``reuse-foreign`` with a Pydantic
+    generic) a ``Callable`` field the output typed ``str``, which refused every valid value, and wrote an internal
+    number under ``--field-include-all-keys``, keeps its type too. A union with another branch and ``type[int]`` keep
+    the forms the released output writes there (``int | str``, ``Any``), as does a root the standard generator writes
+    (``int``, ``Any``). A Pydantic dataclass read by name, not by alias, keeps its aliased field's type, paired by the
+    property name Pydantic writes, as for a held class (#7706). The input module is written for the test.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "typed_roots", raising=False)
+    (tmp_path / "typed_roots.py").write_text(_TYPED_ROOTS, encoding="utf-8")
+    run_input_model_and_assert(
+        input_model=f"typed_roots:{root}",
+        output_path=tmp_path / "output.py",
+        extra_args=[*extra_args, "--disable-timestamp", "--formatters", "builtin"],
+    )
+
+
+@pytest.mark.cli_doc(
+    options=["--keep-typed-input-model-root-python-types"],
+    option_description="""Write a dataclass or TypedDict root with the Python types of a Pydantic model root.
+
+`--input-model` writes a Pydantic model with the Python types JSON Schema cannot spell: a `Callable` branch of a union
+and a `type[X]` field keep their types. Outside the reuse path, a dataclass or TypedDict root takes the JSON Schema
+Pydantic's standard generator writes for it instead, which drops the `Callable` branch (`retries: int`) and writes
+`type[int]` as `Any`.
+With this option such a root is written as a Pydantic model root is, so the output keeps both.""",
+    cli_args=["--input-model", "mymodule:Settings", "--keep-typed-input-model-root-python-types"],
+    input_model="mymodule:Settings",
+    golden_output="input_model/keep_typed_input_model_root_python_types[option].txt",
+    comparison_output="input_model/keep_typed_input_model_root_python_types[released].txt",
+)
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param([], id="released"),
+        pytest.param(["--keep-typed-input-model-root-python-types"], id="option"),
+        pytest.param(
+            ["--keep-typed-input-model-root-python-types", "--no-keep-typed-input-model-root-python-types"],
+            id="no-option",
+        ),
+        pytest.param(["--preset", "standard-py310-20261127"], id="preset"),
+    ],
+)
+def test_input_model_keep_typed_input_model_root_python_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    """Keep the Python types of a dataclass root under the option (#7565).
+
+    Without it the root takes the forms of Pydantic's standard JSON Schema: ``retries: int`` without its ``Callable``
+    branch, ``kind: Any``. The input module is written for the test.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "typed_roots", raising=False)
+    (tmp_path / "typed_roots.py").write_text(_TYPED_ROOTS, encoding="utf-8")
+    run_input_model_and_assert(
+        input_model="typed_roots:Settings",
+        output_path=tmp_path / "output.py",
+        extra_args=[*extra_args, "--disable-timestamp", "--formatters", "builtin"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("root", "extra_args"),
+    [
+        pytest.param("WorkingUnion", [], id="union"),
+        pytest.param("WorkingProbe", [], id="union-typeddict"),
+        pytest.param("WorkingKind", [], id="type"),
+        pytest.param("WorkingNested", [], id="nested-union"),
+        pytest.param("WorkingType", [], id="type-and-nested-union"),
+        pytest.param("Job", [], id="failing-root"),
+        pytest.param("ReusedUnion", list(_REUSE_ALL), id="reuse-all-union"),
+        pytest.param("ReusedType", list(_REUSE_ALL), id="reuse-all-type"),
+        pytest.param("ForeignGeneric", ["--input-model-ref-strategy", "reuse-foreign"], id="reuse-foreign-generic"),
+        pytest.param("WorkingUnion", ["--output-model-type", "dataclasses.dataclass"], id="union-dataclass"),
+        pytest.param("WorkingUnion", ["--output-model-type", "msgspec.Struct"], id="union-msgspec"),
+    ],
+)
+def test_input_model_typed_root_python_types_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: str, extra_args: list[str]
+) -> None:
+    """A dataclass or TypedDict root keeps its Python types under the option, as a Pydantic root does (#7565).
+
+    A union keeps the branch Pydantic's standard JSON Schema drops (``int | Callable``) and ``type[int]`` is written
+    as such, in the root and in the classes it holds, on the reuse path too. A root that already took the generation
+    of a Pydantic model (``failing-root``) is written as without the option. Each case writes its output twice, with the
+    option and without it, which the stored outputs compare. The input module is written for the test.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "typed_roots", raising=False)
+    (tmp_path / "typed_roots.py").write_text(_TYPED_ROOTS, encoding="utf-8")
+    for name, option in (("released", []), ("option", ["--keep-typed-input-model-root-python-types"])):
+        run_input_model_and_assert(
+            input_model=f"typed_roots:{root}",
+            output_path=tmp_path / f"{name}.py",
+            extra_args=[*extra_args, *option, "--disable-timestamp", "--formatters", "builtin"],
+            name=name,
+        )
+
+
+def test_input_model_typed_root_callable_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dataclass root with ``Callable`` defaults writes them as a Pydantic root does (#7435).
+
+    Pydantic cannot write the default ``print`` and warns, as for a Pydantic root, and the field is written optional
+    with a ``None`` default. The input module is written for the test.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DATAMODEL_CODE_GENERATOR_CHECK_BUILTIN_FORMATTER_PARITY", raising=False)
+    monkeypatch.delitem(sys.modules, "typed_roots", raising=False)
+    (tmp_path / "typed_roots.py").write_text(_TYPED_ROOTS, encoding="utf-8")
+    with pytest.warns(PydanticJsonSchemaWarning, match=r"Default value <built-in function print> is not JSON"):
+        run_input_model_and_assert(
+            input_model="typed_roots:Defaults",
+            output_path=tmp_path / "output.py",
+            extra_args=["--disable-timestamp", "--formatters", "builtin"],
+        )
 
 
 def test_input_model_custom_class(tmp_path: Path) -> None:
@@ -989,8 +1441,305 @@ def test_input_model_custom_class(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithCustomClass",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "custom_class.py",
     )
+
+
+ARBITRARY_CLASSES_MODULE = "tests.data.python.input_model.structured_annotations"
+_ROOT_MODEL_ALIAS = ("--use-root-model-type-alias",)
+_TYPE_ALIAS = ("--use-type-alias",)
+_DATACLASS = ("--output-model-type", "pydantic_v2.dataclass")
+ARBITRARY_CLASS_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "issue": ("Holder", ()),
+    "containers": ("Containers", ()),
+    "containers-only": ("ListOnly", ()),
+    "containers-only-as-written": ("ListOnly", ("--use-x-python-type-as-written",)),
+    "nested": ("Outer", ()),
+    "holds-dataclass": ("OuterDataclass", ()),
+    "pydantic-dataclass-root": ("PydanticDataclassHolder", ()),
+    "dataclass-root": ("DataclassHolder", ()),
+    "typeddict-root": ("TypedDictHolder", ()),
+    "instance-of": ("InstanceOfOnly", ()),
+    "hooked": ("HookedOnly", ()),
+    "hooked-allowed": ("HookedAllowed", ()),
+    "user-dict": ("UserDictHolder", ()),
+    "extra-forbid": ("Forbid", ("--extra-fields", "forbid")),
+    "custom-base": ("Custom", ("--base-class", f"{ARBITRARY_CLASSES_MODULE}.Base")),
+    "type-override": ("Holder", ("--type-overrides", json.dumps({"Holder.thing": "typing.Any"}))),
+    "type-override-whole-type": (
+        "Holder",
+        ("--type-overrides", json.dumps({"Holder.thing": "typing.Any"}), "--type-overrides-replace-whole-type"),
+    ),
+    "reuse-foreign": ("Outer", ("--input-model-ref-strategy", "reuse-foreign")),
+    "reuse-all": (
+        "OuterDataclass",
+        ("--input-model-ref-strategy", "reuse-all", "--reuse-every-reached-input-model-type"),
+    ),
+    "subclass-of": ("SubclassOf", ()),
+    "optional-subclass-of": ("OptionalSubclassOf", ()),
+    "callable-of": ("CallableOf", ()),
+    "callable-returning": ("CallableReturning", ()),
+    "any-type": ("AnyType", ()),
+    "root-optional": ("RootOptional", ()),
+    "root-union": ("RootUnion", ()),
+    "root-in-model": ("HoldsRoot", ()),
+    "root-in-model-root-alias": ("HoldsRoot", _ROOT_MODEL_ALIAS),
+    "root-alias": ("RootOptional", _ROOT_MODEL_ALIAS),
+    "root-in-model-type-alias": ("HoldsRoot", _TYPE_ALIAS),
+    "root-class": ("RootThing", ()),
+    "root-instance-of": ("RootInstanceOf", ()),
+    "root-hooked": ("RootHooked", ()),
+    "root-of-root": ("RootOfRootThing", ()),
+    "root-held": ("HoldsRootThing", ()),
+    "root-held-hooked": ("HoldsRootHooked", ()),
+    "root-field-list": ("ListsRootThing", ()),
+    "root-held-reuse-model": ("HoldsRootThing", ("--reuse-model",)),
+    "root-held-collapse": ("HoldsRootThing", ("--collapse-root-models",)),
+    "root-held-preset": ("HoldsRootThing", ("--preset", "standard-py314-20261125")),
+    "root-held-preset-20261127": ("HoldsRootThing", ("--preset", "standard-py314-20261127")),
+    "root-class-root-alias": ("RootThing", _ROOT_MODEL_ALIAS),
+    "root-held-type-alias": ("HoldsRootThing", _TYPE_ALIAS),
+    "root-held-reuse-foreign": ("HoldsRootThing", ("--input-model-ref-strategy", "reuse-foreign")),
+    "root-held-reuse-all": ("HoldsRootThing", ("--input-model-ref-strategy", "reuse-all")),
+    "preserved-union": ("PreservedUnion", ()),
+    "preserved-union-dataclass": ("PreservedUnion", _DATACLASS),
+    "optional-preserved-union": ("OptionalPreservedUnion", ()),
+    "list-beside-preserved": ("ListBesidePreserved", ()),
+    "constrained-branch": ("ConstrainedBranch", ()),
+    "preserved-union-root": ("PreservedUnionRoot", ()),
+    "preserved-union-root-alias": ("PreservedUnionRoot", _ROOT_MODEL_ALIAS),
+    "child": ("Child", ()),
+    "child-only": ("ChildOnly", ()),
+    "child-dataclass": ("Child", _DATACLASS),
+    "child-only-dataclass": ("ChildOnly", _DATACLASS),
+    "child-dataclass-extra-forbid": ("Child", (*_DATACLASS, "--extra-fields", "forbid")),
+}
+
+
+@pytest.mark.parametrize("case", ARBITRARY_CLASS_CASES)
+def test_input_model_arbitrary_class_fields(case: str, tmp_path: Path) -> None:
+    """Allow arbitrary types where a model builds a class Pydantic builds only with them, and import the module (#7562).
+
+    A class with its own schema, a subclass (``type[...]``), a callable and a class the config of a base allows write
+    as before.
+    """
+    model, extra_args = ARBITRARY_CLASS_CASES[case]
+    output = tmp_path / "output.py"
+    run_input_model_and_assert(
+        input_model=f"{ARBITRARY_CLASSES_MODULE}:{model}",
+        output_path=output,
+        extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+    )
+    with _generated_model(output, "_generated_arbitrary_classes", model) as generated:
+        assert generated.__name__ == model
+
+
+WRITTEN_PROPERTY_MODULE = "tests.data.python.input_model.wire_types"
+WRITTEN_PROPERTY_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "by-name": ("ByName", ()),
+    "alias-generator": ("AliasGenerator", ()),
+    "containers": ("Containers", ()),
+    "arbitrary-class": ("ArbitraryClass", ()),
+    "set-beside-callable": ("SetBesideCallable", ()),
+    "nested-config": ("NestedConfig", ()),
+    "inherited": ("Inherited", ()),
+    "inherited-override": ("InheritedOverride", ()),
+    "serialization-schema": ("SerializationSchema", ()),
+    "alias-choices": ("AliasChoicesByName", ()),
+    "alias-names-other-field": ("AliasNamesOtherField", ()),
+    "duplicate-property": ("DuplicateProperty", ()),
+    "omitted-field": ("OmittedField", ()),
+    "pydantic-dataclass": ("HoldsByNameDataclass", ()),
+    "pydantic-dataclass-by-alias": ("HoldsByNameDataclass", ("--read-input-model-dataclass-fields-by-alias",)),
+    "stdlib-dataclass-typeddict": ("StdlibDataclassTypedDict", ()),
+    "no-alias": ("NoAlias", ()),
+    "both-modes": ("BothModes", ()),
+    "by-name-reuse-all": ("ByName", _REUSE_ALL),
+    "nested-config-reuse-all": ("NestedConfig", _REUSE_ALL),
+    "by-name-dataclass": ("ByName", ("--output-model-type", "dataclasses.dataclass")),
+    "by-name-msgspec": ("ByName", ("--output-model-type", "msgspec.Struct")),
+}
+
+
+@pytest.mark.parametrize("case", WRITTEN_PROPERTY_CASES)
+def test_input_model_unserializable_field_of_written_property(case: str, tmp_path: Path) -> None:
+    """A field JSON Schema cannot type keeps its Python type under the property name Pydantic writes for it (#7706).
+
+    A model read by name, not by alias (``validate_by_alias=False``), writes its aliased field under the field name,
+    where the output used to type a ``Callable`` ``str`` and an arbitrary class ``dict[str, Any]``, which no value of
+    the field validates. Each field is paired with the property written for it, also in a class held by another, a
+    child, a serialization schema, a Pydantic dataclass, a stdlib dataclass and a TypedDict. An aliased ``set`` keeps
+    its schema's ``list[str]``, two fields of one property keep the last one's schema, and a field Pydantic omits
+    writes nothing.
+    """
+    model, extra_args = WRITTEN_PROPERTY_CASES[case]
+    run_input_model_and_assert(
+        input_model=f"{WRITTEN_PROPERTY_MODULE}:{model}",
+        output_path=tmp_path / "output.py",
+        extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+    )
+
+
+INPUT_MODEL_FIXTURES = "tests.data.python.input_model"
+VALUE_DEFINITION_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "issue": ("structured_annotations:RefHolder", ()),
+    "twice": ("structured_annotations:Twice", ()),
+    "containers": ("structured_annotations:RefContainers", ()),
+    "nested": ("structured_annotations:RefOuter", ()),
+    "others": ("structured_annotations:Others", ()),
+    "type-aliases": ("structured_annotations:Aliases", ()),
+    "held-root": ("structured_annotations:HoldsArbitraryRoot", ()),
+    "stdlib-dataclass-root": ("structured_annotations:StdlibHolder", ()),
+    "stdlib-dataclass-root-keep": (
+        "structured_annotations:StdlibHolder",
+        ("--keep-typed-input-model-root-python-types",),
+    ),
+    "pydantic-dataclass-root": ("structured_annotations:RefPydanticDataclassHolder", ()),
+    "typeddict-root": ("structured_annotations:RefTypedDictHolder", ()),
+    "issue-reuse-all": ("structured_annotations:RefHolder", _REUSE_ALL),
+    "twice-reuse-all": ("structured_annotations:Twice", _REUSE_ALL),
+    "issue-reuse-foreign": ("structured_annotations:RefHolder", ("--input-model-ref-strategy", "reuse-foreign")),
+    "issue-pydantic-dataclass": ("structured_annotations:RefHolder", ("--output-model-type", "pydantic_v2.dataclass")),
+    "issue-dataclass": ("structured_annotations:RefHolder", ("--output-model-type", "dataclasses.dataclass")),
+    "issue-typeddict": ("structured_annotations:RefHolder", ("--output-model-type", "typing.TypedDict")),
+    "issue-msgspec": ("structured_annotations:RefHolder", ("--output-model-type", "msgspec.Struct")),
+    "container-shapes": ("structured_annotations:ContainerShapes", ()),
+    "mutual-recursion": ("structured_annotations:MutualRoot", ()),
+    "mutual-recursion-reuse-all": ("structured_annotations:MutualRoot", _REUSE_ALL),
+    "two-modules": ("collision_b:HolderB", ()),
+    "two-modules-exact-imports": ("collision_b:HolderB", ("--use-exact-imports",)),
+    "two-modules-reuse-model": ("collision_b:HolderB", ("--reuse-model",)),
+    "two-modules-reuse-all": ("collision_b:HolderB", _REUSE_ALL),
+}
+
+
+@pytest.mark.parametrize("case", VALUE_DEFINITION_CASES)
+def test_input_model_value_definition_with_ref(case: str, tmp_path: Path) -> None:
+    """A class whose core schema has a ``ref`` and no JSON Schema is imported, not written as an empty class (#7602).
+
+    Pydantic writes such a schema (an instance check, a plain validator, a type alias of one) as a definition that the
+    output wrote as a class no instance of the class validates. Each reference now reads as the same schema without a
+    ``ref``, so the field takes the class it is annotated with, in a union, a container, a held class and each output
+    type, whatever order the definitions referring to it are written in (models that refer to each other, in one
+    module or two that each have a class of the name). A definition holding the class in a list (``ListRef``) and a
+    referenced schema Pydantic writes stay definitions. In a container, each item and value of a class with no JSON
+    Schema takes its class, with or without a ``ref`` (#7828).
+    """
+    model, extra_args = VALUE_DEFINITION_CASES[case]
+    run_input_model_and_assert(
+        input_model=f"{INPUT_MODEL_FIXTURES}.{model}",
+        output_path=tmp_path / "output.py",
+        extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "valid", "invalid"),
+    [
+        pytest.param(
+            wire_types.ByName,
+            {"cb": str, "plain_cb": str},
+            {"cb": "x", "plain_cb": str},
+            id="by-name",
+        ),
+        pytest.param(
+            wire_types.ArbitraryClass,
+            {"p": wire_types.SchemalessClass()},
+            {"p": {}},
+            id="arbitrary-class",
+        ),
+        pytest.param(
+            structured_annotations.RefHolder,
+            {"a": structured_annotations.Arbitrary(), "b": structured_annotations.NoRef()},
+            {"a": {}},
+            id="issue",
+        ),
+        pytest.param(structured_annotations.Twice, {"a1": structured_annotations.Arbitrary()}, {"u": {}}, id="twice"),
+        pytest.param(
+            structured_annotations.RefContainers,
+            {"la": [structured_annotations.Arbitrary()], "da": {"k": structured_annotations.Arbitrary()}},
+            {"la": [{}], "da": {}},
+            id="containers",
+        ),
+        pytest.param(
+            structured_annotations.ListOnly,
+            {"things": [structured_annotations.Thing()], "by_key": {"k": structured_annotations.Thing()}},
+            {"things": [{}], "by_key": {}},
+            id="containers-without-ref",
+        ),
+        pytest.param(
+            structured_annotations.MutualRoot,
+            {
+                "pong": {"a": structured_annotations.Arbitrary(), "ping": {"a": structured_annotations.Arbitrary()}},
+                "ping": {"a": structured_annotations.Arbitrary()},
+            },
+            {"pong": {"a": {}}, "ping": {"a": {}}},
+            id="mutual-recursion",
+        ),
+        pytest.param(
+            collision_b.HolderB,
+            {"a": collision_b.Arb(), "holder": {"a": collision_a.Arb()}, "other": collision_a.Arb()},
+            {"a": collision_a.Arb()},
+            id="two-modules",
+        ),
+    ],
+)
+def test_input_model_unserializable_types_validate(
+    source: type[BaseModel], valid: dict[str, object], invalid: dict[str, object], tmp_path: Path
+) -> None:
+    """The model generated where the output used to accept no value of a field validates as its source (#7602, #7706).
+
+    A valid input gives the values the source model gives, the default included; an input the source rejects fails.
+    """
+    output = tmp_path / "output.py"
+    run_input_model_and_assert(
+        input_model=f"{source.__module__}:{source.__name__}",
+        output_path=output,
+        extra_args=["--disable-timestamp", "--formatters", "builtin"],
+    )
+    model = source.__name__
+    with _generated_model(output, f"_generated_unserializable_{model.lower()}", model) as generated:
+        assert generated.model_validate(valid).model_dump() == source.model_validate(valid).model_dump()
+        for validated in (generated, source):
+            with pytest.raises(ValidationError):
+                validated.model_validate(invalid)
+
+
+@pytest.mark.parametrize("model", ["RootThing", "RootInstanceOf", "HoldsRootThing"])
+def test_input_model_root_of_arbitrary_class_holds_its_value(model: str, tmp_path: Path) -> None:
+    """Write a root of a class no schema can describe as a root that holds the class, not an empty model (#7581)."""
+    output = tmp_path / "output.py"
+    run_input_model_and_assert(
+        input_model=f"{ARBITRARY_CLASSES_MODULE}:{model}",
+        output_path=output,
+        extra_args=["--disable-timestamp", "--formatters", "builtin"],
+    )
+    thing = Thing()
+    holds = model == "HoldsRootThing"
+    with _generated_model(output, "_generated_root_arbitrary_class", model) as generated:
+        assert generated.model_validate({"a": thing, "b": 1} if holds else thing).model_dump() == (
+            {"a": thing, "b": 1} if holds else thing
+        )
+        with pytest.raises(ValidationError):
+            generated.model_validate({"a": {}, "b": 1} if holds else {})
+
+
+@pytest.mark.parametrize(
+    "model", ["Holder", "PydanticDataclassHolder", "DataclassHolder", "TypedDictHolder", "HoldsRootThing"]
+)
+@pytest.mark.parametrize(
+    "output_model_type",
+    ["pydantic_v2.BaseModel", "pydantic_v2.dataclass", "dataclasses.dataclass", "typing.TypedDict", "msgspec.Struct"],
+)
+def test_input_model_arbitrary_class_fields_by_output_type(model: str, output_model_type: str, tmp_path: Path) -> None:
+    """Allow arbitrary types in the Pydantic outputs of each root kind, and leave the other outputs as they were."""
+    output = tmp_path / "output.py"
+    run_input_model_and_assert(
+        input_model=f"{ARBITRARY_CLASSES_MODULE}:{model}",
+        output_path=output,
+        extra_args=["--disable-timestamp", "--formatters", "builtin", "--output-model-type", output_model_type],
+    )
+    with _generated_model(output, "_generated_arbitrary_classes", model) as generated:
+        assert generated.__name__ == model
 
 
 def test_input_model_union_callable(tmp_path: Path) -> None:
@@ -998,7 +1747,6 @@ def test_input_model_union_callable(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithUnionCallable",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "union_callable.py",
     )
 
 
@@ -1007,7 +1755,6 @@ def test_input_model_custom_generic_type_import(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithCustomGeneric",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "custom_generic_type_import.py",
     )
 
 
@@ -1016,8 +1763,468 @@ def test_input_model_default_put_dict_import(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:ModelWithDefaultPutDict",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "default_put_dict_import.py",
     )
+
+
+@pytest.mark.cli_doc(
+    options=["--read-input-model-dataclass-fields-by-alias"],
+    option_description="""Read the fields of a Pydantic dataclass by their aliases with --input-model.
+
+`--input-model` gives each field the Python type of its model, such as `deque[int]`, where JSON Schema cannot spell
+it. A Pydantic dataclass is read by its annotations, keyed by field name, so a field with an alias takes the type its
+JSON Schema spells (`list[int]`) instead. With this option the fields of a Pydantic dataclass are read with their
+aliases, as those of a model, so an aliased field keeps its Python type like one without.""",
+    cli_args=["--input-model", "mymodule:Outer", "--read-input-model-dataclass-fields-by-alias"],
+    input_model="mymodule:Outer",
+    golden_output="input_model/read_dataclass_fields_by_alias[option].txt",
+    comparison_output="input_model/read_dataclass_fields_by_alias[no-option].txt",
+)
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param([], id="released"),
+        pytest.param(["--read-input-model-dataclass-fields-by-alias"], id="option"),
+        pytest.param(
+            ["--read-input-model-dataclass-fields-by-alias", "--no-read-input-model-dataclass-fields-by-alias"],
+            id="no-option",
+        ),
+        pytest.param(["--preset", "standard-py310-20261104"], id="preset"),
+    ],
+)
+def test_input_model_read_dataclass_fields_by_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    """Give an aliased field of a Pydantic dataclass its Python type under the option (#5541).
+
+    Without it ``myItems`` is typed ``list[int]`` and ``other_items`` ``deque[int]``, as in 0.89.0. The input module,
+    a Pydantic dataclass whose deque fields JSON Schema cannot spell, one of them under an alias, is written for the
+    test, as tests/data/python holds no new modules.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "dataclass_field_aliases", raising=False)
+    (tmp_path / "dataclass_field_aliases.py").write_text(
+        "from collections import deque\n\n"
+        "from pydantic import BaseModel, Field\n"
+        "from pydantic.dataclasses import dataclass\n\n\n"
+        "@dataclass\n"
+        "class Inner:\n"
+        "    my_items: deque[int] = Field(default_factory=deque, alias='myItems')\n"
+        "    other_items: deque[int] = Field(default_factory=deque)\n\n\n"
+        "class Outer(BaseModel):\n"
+        "    inner: Inner\n",
+        encoding="utf-8",
+    )
+    run_input_model_and_assert(
+        input_model="dataclass_field_aliases:Outer",
+        output_path=tmp_path / "output.py",
+        extra_args=extra_args,
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [pytest.param([], id="released"), pytest.param(["--read-input-model-dataclass-fields-by-alias"], id="option")],
+)
+def test_input_model_dataclass_fields_of_one_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    """Type the property two fields of a Pydantic dataclass share by the last of them, whose schema Pydantic writes.
+
+    The input is the dataclass itself, whose schema marks no owner of a property, so ``shared`` is ``str`` under
+    ``--read-input-model-dataclass-fields-by-alias`` as without it, not the ``deque[int]`` of the first field.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "dataclass_fields_of_one_alias", raising=False)
+    (tmp_path / "dataclass_fields_of_one_alias.py").write_text(
+        "from collections import deque\n\n"
+        "from pydantic import Field\n"
+        "from pydantic.dataclasses import dataclass\n\n\n"
+        "@dataclass\n"
+        "class Shared:\n"
+        "    first: deque[int] = Field(alias='shared')\n"
+        "    last: str = Field(alias='shared')\n",
+        encoding="utf-8",
+    )
+    run_input_model_and_assert(
+        input_model="dataclass_fields_of_one_alias:Shared",
+        output_path=tmp_path / "output.py",
+        extra_args=extra_args,
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param([], id="released"),
+        pytest.param(["--use-x-python-type-as-written"], id="option"),
+        pytest.param(["--preset", "standard-py310-20261106"], id="preset"),
+    ],
+)
+def test_input_model_abstract_containers_as_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    """Write the container classes of a Pydantic model's fields as the model types them under the option (#6138).
+
+    Without it ``MutableSequence`` is written as ``Sequence``, ``MutableSet`` as ``set``, ``AbstractSet`` as
+    ``frozenset`` and ``MutableMapping`` as ``Mapping``, as in 0.90.0. With it each keeps its class around the schema's
+    items: ``Pet`` stays the generated model, with no import of the input module, and the nicknames keep their length.
+    The input module is written for the test, as tests/data/python holds no new modules.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "abstract_containers", raising=False)
+    (tmp_path / "abstract_containers.py").write_text(
+        "from collections.abc import MutableMapping, MutableSequence, MutableSet, Sequence\n"
+        "from typing import AbstractSet, Annotated\n\n"
+        "from pydantic import BaseModel, Field\n\n\n"
+        "class Pet(BaseModel):\n"
+        "    name: str\n\n\n"
+        "class Owner(BaseModel):\n"
+        "    pets: MutableSequence[Pet]\n"
+        "    nicknames: MutableSequence[Annotated[str, Field(max_length=3)]]\n"
+        "    ids: MutableSet[int]\n"
+        "    frozen_ids: AbstractSet[int]\n"
+        "    by_name: MutableMapping[str, Pet]\n"
+        "    scores: Sequence[int]\n",
+        encoding="utf-8",
+    )
+    run_input_model_and_assert(
+        input_model="abstract_containers:Owner",
+        output_path=tmp_path / "output.py",
+        extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+    )
+
+
+def test_input_model_collection_classes_beside_the_preserved_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Write a ``collections`` class no preserved row names, and a bare ``deque``, as the model types them."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "collection_classes", raising=False)
+    (tmp_path / "collection_classes.py").write_text(
+        "from collections import UserDict\n"
+        "from typing import Deque\n\n"
+        "from pydantic import BaseModel, ConfigDict\n\n\n"
+        "class Owner(BaseModel):\n"
+        "    model_config = ConfigDict(arbitrary_types_allowed=True)\n\n"
+        "    nicknames: UserDict[str, int]\n"
+        "    queue: Deque\n",
+        encoding="utf-8",
+    )
+    run_input_model_and_assert(
+        input_model="collection_classes:Owner",
+        output_path=tmp_path / "output.py",
+        extra_args=["--disable-timestamp", "--formatters", "builtin"],
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param([], id="released"),
+        pytest.param(["--use-x-python-type-as-written"], id="option"),
+    ],
+)
+def test_input_model_variadic_tuple_as_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_args: list[str]
+) -> None:
+    """Write a variadic tuple field of a Pydantic model as a tuple under the option (#6458).
+
+    Without it the field is a list, as in 0.90.0; a fixed-length tuple is a tuple either way, as its schema keeps the
+    item types by position.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "variadic_tuples", raising=False)
+    (tmp_path / "variadic_tuples.py").write_text(
+        "from typing import Annotated\n\n"
+        "from pydantic import BaseModel, Field\n\n\n"
+        "class Owner(BaseModel):\n"
+        "    point: tuple[int, ...]\n"
+        "    named: Annotated[tuple[int, ...], Field(min_length=1)]\n"
+        "    pair: tuple[int, str]\n"
+        "    maybe: tuple[str, ...] | None = None\n",
+        encoding="utf-8",
+    )
+    run_input_model_and_assert(
+        input_model="variadic_tuples:Owner",
+        output_path=tmp_path / "output.py",
+        extra_args=["--disable-timestamp", "--formatters", "builtin", *extra_args],
+    )
+
+
+@pytest.mark.cli_doc(
+    options=["--reuse-every-reached-input-model-type"],
+    option_description="""Reach the types to reuse through every model kind and write no copy of an imported type.
+
+With `--input-model-ref-strategy reuse-all` or `reuse-foreign` the types an input model reaches are imported from its
+module instead of generated. Reuse follows the fields of Pydantic models only, so a type reached through a dataclass
+field is still generated: `Color`, which only the dataclass `Box` uses, is written although `Box` is imported
+(reuse-all), or written beside the imported `Size` (reuse-foreign). A field whose Python type the output keeps, such as
+`Mapping[str, Item]`, imports `Item`, and a copy of `Item` (`ItemModel`) is written too. With this option reuse follows
+the fields of dataclasses, TypedDicts and msgspec Structs too, and a type that the Python type of a field imports is
+reused instead of copied, so references to it name the import.""",
+    cli_args=[
+        "--input-model",
+        "mymodule:Order",
+        "--input-model-ref-strategy",
+        "reuse-foreign",
+        "--reuse-every-reached-input-model-type",
+    ],
+    input_model="mymodule:Order",
+    golden_output="input_model/reuse_every_reached_input_model_type[order-reuse-foreign-option].txt",
+    comparison_output="input_model/reuse_every_reached_input_model_type[order-reuse-foreign].txt",
+)
+@pytest.mark.parametrize(
+    ("input_models", "extra_args"),
+    [
+        pytest.param(["Order"], ["--input-model-ref-strategy", "reuse-all"], id="order-reuse-all"),
+        pytest.param(
+            ["Order"],
+            ["--input-model-ref-strategy", "reuse-all", "--reuse-every-reached-input-model-type"],
+            id="order-reuse-all-option",
+        ),
+        pytest.param(["Order"], ["--input-model-ref-strategy", "reuse-foreign"], id="order-reuse-foreign"),
+        pytest.param(
+            ["Order"],
+            ["--input-model-ref-strategy", "reuse-foreign", "--reuse-every-reached-input-model-type"],
+            id="order-reuse-foreign-option",
+        ),
+        pytest.param(
+            ["Order"],
+            [
+                "--input-model-ref-strategy",
+                "reuse-foreign",
+                "--reuse-every-reached-input-model-type",
+                "--no-reuse-every-reached-input-model-type",
+            ],
+            id="order-reuse-foreign-no-option",
+        ),
+        pytest.param(
+            ["Order"],
+            ["--input-model-ref-strategy", "reuse-foreign", "--preset", "standard-py310-20261106"],
+            id="order-reuse-foreign-preset",
+        ),
+        pytest.param(
+            ["Outer"],
+            ["--input-model-ref-strategy", "reuse-foreign", "--output-model-type", "typing.TypedDict"],
+            id="outer-reuse-foreign",
+        ),
+        pytest.param(
+            ["Outer"],
+            [
+                "--input-model-ref-strategy",
+                "reuse-foreign",
+                "--output-model-type",
+                "typing.TypedDict",
+                "--reuse-every-reached-input-model-type",
+            ],
+            id="outer-reuse-foreign-option",
+        ),
+        pytest.param(
+            ["Outer", "Plain"],
+            ["--input-model-ref-strategy", "reuse-foreign", "--output-model-type", "typing.TypedDict"],
+            id="outer-plain-reuse-foreign",
+        ),
+        pytest.param(
+            ["Outer", "Plain"],
+            [
+                "--input-model-ref-strategy",
+                "reuse-foreign",
+                "--output-model-type",
+                "typing.TypedDict",
+                "--reuse-every-reached-input-model-type",
+            ],
+            id="outer-plain-reuse-foreign-option",
+        ),
+    ],
+)
+def test_input_model_reuse_every_reached_input_model_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_models: list[str], extra_args: list[str]
+) -> None:
+    """Reuse the types reached through a dataclass and import a type a field's Python type imports (#5949, #5542).
+
+    Without the option ``Color``, reached only through the dataclass ``Box``, is generated (reuse-all), or generated
+    beside the imported ``Size`` (reuse-foreign), and ``Outer`` writes ``ItemModel``, an unused copy of the ``Item`` its
+    ``Mapping[str, Item]`` and ``Mapping[str, list[Item]]`` fields import, as in 0.89.0. With it ``Color`` is imported
+    or left out, and ``Item`` is imported only, also where ``Plain`` names it by a reference. The input module is
+    written for the test, as tests/data/python holds no new modules.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "reached_types", raising=False)
+    (tmp_path / "reached_types.py").write_text(
+        "from collections.abc import Mapping\n"
+        "from dataclasses import dataclass\n"
+        "from enum import Enum\n\n"
+        "from pydantic import BaseModel\n\n\n"
+        "class Color(Enum):\n"
+        "    RED = 'red'\n"
+        "    BLUE = 'blue'\n\n\n"
+        "class Size(Enum):\n"
+        "    S = 's'\n"
+        "    L = 'l'\n\n\n"
+        "@dataclass\n"
+        "class Box:\n"
+        "    color: Color\n\n\n"
+        "class Order(BaseModel):\n"
+        "    box: Box\n"
+        "    size: Size\n\n\n"
+        "class Item(BaseModel):\n"
+        "    name: str\n\n\n"
+        "class Outer(BaseModel):\n"
+        "    items: Mapping[str, Item] | None = None\n"
+        "    groups: Mapping[str, list[Item]] | None = None\n\n\n"
+        "class Plain(BaseModel):\n"
+        "    item: Item\n",
+        encoding="utf-8",
+    )
+    first, *others = input_models
+    run_input_model_and_assert(
+        input_model=f"reached_types:{first}",
+        output_path=tmp_path / "output.py",
+        extra_args=[*(arg for other in others for arg in ("--input-model", f"reached_types:{other}")), *extra_args],
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_models", "strategy"),
+    [
+        pytest.param(["shop:Order"], "reuse-all", id="model-reuse-all"),
+        pytest.param(["shop:Order"], "reuse-foreign", id="model-reuse-foreign"),
+        pytest.param(["shop:Record"], "reuse-all", id="dataclass-reuse-all"),
+        pytest.param(["shop:Record"], "reuse-foreign", id="dataclass-reuse-foreign"),
+        pytest.param(["shop:Basket"], "reuse-all", id="nested-class-reuse-all"),
+        pytest.param(["shop:Order", "shop:Basket"], "reuse-all", id="two-models-reuse-all"),
+        pytest.param(["shop:Child"], "reuse-all", id="inherited-reuse-all"),
+        pytest.param(["shop:Override"], "reuse-all", id="overridden-reuse-all"),
+        pytest.param(["shop:Override"], "reuse-foreign", id="overridden-reuse-foreign"),
+        pytest.param(["shop:Painting"], "reuse-all", id="merged-reuse-all"),
+    ],
+)
+def test_input_model_reuse_same_named_classes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, input_models: list[str], strategy: str
+) -> None:
+    """Reuse imports the class a definition comes from, not another class of its name the model mentions (#6883).
+
+    ``Order`` holds ``shop.Item`` and ``shop.Status`` and names ``legacy.Item`` and ``legacy.Status`` in ``type[...]``
+    fields; ``Basket`` names the nested ``Basket.Legacy.Item``, and the parent ``Base`` of ``Child`` holds
+    ``shop.Item`` where ``Child`` names ``legacy.Item``. ``Override`` redeclares the ``legacy.Item`` field of its parent
+    ``LegacyBase`` as ``shop.Item``: the two classes get distinct definition names across the schemas of the model and
+    its parent, so each field imports its own class. ``Child`` still redeclares the ``item`` of ``Base``, which the
+    schema of ``Child`` names apart from ``legacy.Item``, so ``Item`` stays ``shop.Item`` as in 0.100.0. Up to 0.100.0
+    the field of a Pydantic model or a dataclass input was typed by the class of that name the fields reach last, which
+    rejects every valid value; the definitions of two input models were already read by identity. The ``Color`` of
+    ``Painting`` and the ``legacy.Color`` of its ``Frame`` have one schema, which Pydantic merges into one definition,
+    so the definition keeps the class of its name. The input modules are written for the test, as tests/data/python
+    holds no new modules.
+    """
+    monkeypatch.chdir(tmp_path)
+    for module in ("shop", "legacy"):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    (tmp_path / "legacy.py").write_text(
+        "from enum import Enum\n\n"
+        "from pydantic import BaseModel\n\n\n"
+        "class Item(BaseModel):\n"
+        "    name: str\n\n\n"
+        "class Status(Enum):\n"
+        "    OLD = 'old'\n\n\n"
+        "class Color(Enum):\n"
+        "    RED = 'red'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "shop.py").write_text(
+        "from dataclasses import dataclass\n"
+        "from enum import Enum\n\n"
+        "from pydantic import BaseModel\n\n"
+        "import legacy\n\n\n"
+        "class Item(BaseModel):\n"
+        "    count: int\n\n\n"
+        "class Status(Enum):\n"
+        "    NEW = 'new'\n\n\n"
+        "class Order(BaseModel):\n"
+        "    item: Item\n"
+        "    status: Status\n"
+        "    legacy_item_type: type[legacy.Item] | None = None\n"
+        "    legacy_status_type: type[legacy.Status] | None = None\n\n\n"
+        "@dataclass\n"
+        "class Record:\n"
+        "    item: Item\n"
+        "    status: Status\n"
+        "    legacy_item_type: type[legacy.Item] | None = None\n\n\n"
+        "class Basket(BaseModel):\n"
+        "    class Legacy:\n"
+        "        class Item(BaseModel):\n"
+        "            name: str\n\n"
+        "    item: Item\n"
+        "    legacy_item_type: type[Legacy.Item] | None = None\n\n\n"
+        "class Base(BaseModel):\n"
+        "    item: Item\n\n\n"
+        "class Child(Base):\n"
+        "    legacy_item: legacy.Item\n\n\n"
+        "class LegacyBase(BaseModel):\n"
+        "    item: legacy.Item\n\n\n"
+        "class Override(LegacyBase):\n"
+        "    item: Item\n\n\n"
+        "class Color(Enum):\n"
+        "    RED = 'red'\n\n\n"
+        "@dataclass\n"
+        "class Frame:\n"
+        "    color: legacy.Color\n\n\n"
+        "@dataclass\n"
+        "class Painting:\n"
+        "    color: Color\n"
+        "    frame: Frame\n",
+        encoding="utf-8",
+    )
+    first, *others = input_models
+    run_input_model_and_assert(
+        input_model=first,
+        output_path=tmp_path / "output.py",
+        extra_args=[
+            *(arg for other in others for arg in ("--input-model", other)),
+            "--input-model-ref-strategy",
+            strategy,
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_input_model_reuse_same_named_discriminator_mapping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A discriminator mapping names the definition its union branch names after a same-named class is renamed.
+
+    ``Kennel.pet`` is a discriminated union of ``legacy_pets.Cat`` and ``Dog``, and ``Pound`` redeclares it with
+    ``pets.Cat``, so reuse names the parent's ``Cat`` definition ``Cat_2``. The mapping of the parent's union names
+    ``Cat_2`` as its ``oneOf`` branch does; it named the child's ``Cat`` before. The generated module is the same
+    either way, as each variant carries its tag, so the loaded schema is compared.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for module in ("pets", "legacy_pets"):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    (tmp_path / "legacy_pets.py").write_text(
+        "from typing import Literal\n\n"
+        "from pydantic import BaseModel\n\n\n"
+        "class Cat(BaseModel):\n"
+        "    kind: Literal['cat']\n"
+        "    name: str\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pets.py").write_text(
+        "from typing import Annotated, Literal\n\n"
+        "from pydantic import BaseModel, Field\n\n"
+        "import legacy_pets\n\n\n"
+        "class Cat(BaseModel):\n"
+        "    kind: Literal['kitten']\n\n\n"
+        "class Dog(BaseModel):\n"
+        "    kind: Literal['dog']\n\n\n"
+        "class Kennel(BaseModel):\n"
+        "    pet: Annotated[legacy_pets.Cat | Dog, Field(discriminator='kind')]\n\n\n"
+        "class Pound(Kennel):\n"
+        "    pet: Annotated[Cat | Dog, Field(discriminator='kind')]\n",
+        encoding="utf-8",
+    )
+    schema = load_model_schema(["pets:Pound"], InputFileType.JsonSchema, InputModelRefStrategy.ReuseAll)
+    assert_output(json.dumps(schema, indent=2))
 
 
 # ============================================================================
@@ -1039,21 +2246,17 @@ referenced types directly.""",
     expected_stdout="",
 )
 def test_input_model_ref_strategy_regenerate_all_default(tmp_path: Path) -> None:
-    """Test default regenerate-all strategy regenerates all types."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_regenerate_all.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_ref_strategy_regenerate_all_explicit(tmp_path: Path) -> None:
-    """Test explicit regenerate-all strategy regenerates all types."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_regenerate_all.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1068,7 +2271,6 @@ def test_input_model_ref_strategy_reuse_foreign(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1083,7 +2285,6 @@ def test_input_model_ref_strategy_reuse_foreign_no_regeneration(tmp_path: Path) 
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1098,7 +2299,6 @@ def test_input_model_ref_strategy_reuse_all(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_all.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1113,7 +2313,6 @@ def test_input_model_path_ref_strategy_reuse_all_keeps_stem_imports(tmp_path: Pa
     run_input_model_and_assert(
         input_model="tests/data/python/input_model/nested_models.py:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "path_ref_strategy_reuse_all.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1128,7 +2327,6 @@ def test_input_model_ref_strategy_reuse_all_no_regeneration(tmp_path: Path) -> N
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.nested_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_all.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1164,7 +2362,6 @@ def test_input_model_ref_strategy_no_nested_types(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.pydantic_models:User",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_no_nested_types.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -1175,11 +2372,9 @@ def test_input_model_ref_strategy_no_nested_types(tmp_path: Path) -> None:
 
 
 def test_input_model_ref_strategy_dataclass_reuse_foreign(tmp_path: Path) -> None:
-    """Test reuse-foreign strategy with dataclass input."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.dataclass_nested:Task",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_dataclass_reuse_foreign.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1190,11 +2385,9 @@ def test_input_model_ref_strategy_dataclass_reuse_foreign(tmp_path: Path) -> Non
 
 
 def test_input_model_ref_strategy_typeddict_reuse_all(tmp_path: Path) -> None:
-    """Test reuse-all strategy with TypedDict input."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.typeddict_nested:Member",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_typeddict_reuse_all.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -1209,7 +2402,6 @@ def test_input_model_ref_strategy_typeddict_reuse_foreign(tmp_path: Path) -> Non
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.typeddict_nested:Member",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_typeddict_reuse_foreign.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -1224,7 +2416,6 @@ def test_input_model_ref_strategy_reuse_foreign_same_family_typeddict(tmp_path: 
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithTypedDict",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_same_family_typeddict.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1239,7 +2430,6 @@ def test_input_model_ref_strategy_reuse_foreign_different_family_regenerate(tmp_
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithPydantic",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_different_family.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1254,7 +2444,6 @@ def test_input_model_ref_strategy_reuse_foreign_same_family_dataclass(tmp_path: 
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithDataclass",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_same_family_dataclass.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -1269,7 +2458,6 @@ def test_input_model_ref_strategy_reuse_foreign_mixed_types(tmp_path: Path) -> N
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithMixed",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_mixed_types.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1284,7 +2472,6 @@ def test_input_model_ref_strategy_reuse_foreign_pydantic_output(tmp_path: Path) 
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithPydantic",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_pydantic_output.py",
         extra_args=[
             "--output-model-type",
             "pydantic_v2.BaseModel",
@@ -1299,7 +2486,6 @@ def test_input_model_ref_strategy_reuse_foreign_msgspec_output(tmp_path: Path) -
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.mixed_nested:ModelWithPydantic",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "ref_strategy_reuse_foreign_msgspec_output.py",
         extra_args=[
             "--output-model-type",
             "msgspec.Struct",
@@ -1309,12 +2495,33 @@ def test_input_model_ref_strategy_reuse_foreign_msgspec_output(tmp_path: Path) -
     )
 
 
+def test_input_model_ref_strategy_reuse_foreign_msgspec_struct_field(tmp_path: Path) -> None:
+    """Test a msgspec Struct field of a Pydantic model keeps its Python type: Pydantic has no schema to reuse."""
+    run_input_model_and_assert(
+        input_model="tests.data.python.input_model.mixed_nested:ModelWithStruct",
+        output_path=tmp_path / "output.py",
+        extra_args=[
+            "--output-model-type",
+            "msgspec.Struct",
+            "--input-model-ref-strategy",
+            "reuse-foreign",
+        ],
+    )
+
+
+def test_input_model_dataclass_field_named_model_fields(tmp_path: Path) -> None:
+    """Test a dataclass with a field named ``model_fields`` is read as a dataclass, not as a Pydantic model."""
+    run_input_model_and_assert(
+        input_model="tests.data.python.input_model.mixed_nested:ModelWithExportOptions",
+        output_path=tmp_path / "output.py",
+    )
+
+
 def test_input_model_config_class(tmp_path: Path) -> None:
     """Test that config classes like GenerateConfig are properly handled."""
     run_input_model_and_assert(
         input_model="datamodel_code_generator.config:GenerateConfig",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "config_class.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
@@ -1328,7 +2535,6 @@ def run_multiple_input_models_and_assert(
     *,
     input_models: Sequence[str],
     output_path: Path,
-    expected_file: Path,
     extra_args: Sequence[str] | None = None,
 ) -> None:
     """Run main with multiple --input-model and assert results."""
@@ -1340,7 +2546,7 @@ def run_multiple_input_models_and_assert(
             use_builtin_default_formatter=False,
             isolate_model_template_cache=True,
         )
-    assert_output(output_path.read_text(encoding="utf-8"), expected_file)
+    assert_output(output_path.read_text(encoding="utf-8"))
 
 
 def run_multiple_input_models_error_and_assert(
@@ -1368,27 +2574,22 @@ def test_input_model_single_with_inheritance(tmp_path: Path) -> None:
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.inheritance_models:ChildA",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "single_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_single_multi_level_inheritance(tmp_path: Path) -> None:
-    """Test single --input-model with multi-level inheritance."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.inheritance_models:GrandChild",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multi_level_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_single_no_inheritance(tmp_path: Path) -> None:
-    """Test single --input-model with model that has no inheritance."""
     run_input_model_and_assert(
         input_model="tests.data.python.input_model.inheritance_models:NoInheritance",
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "no_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
@@ -1401,7 +2602,6 @@ def test_input_model_multiple_forked_inheritance(tmp_path: Path) -> None:
             "tests.data.python.input_model.inheritance_models:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "forked_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
@@ -1414,33 +2614,28 @@ def test_input_model_multiple_mixed_inheritance(tmp_path: Path) -> None:
             "tests.data.python.input_model.inheritance_models:GrandChild",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "mixed_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_multiple_with_pydantic_output(tmp_path: Path) -> None:
-    """Test multiple --input-model works with Pydantic output."""
     run_multiple_input_models_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
             "tests.data.python.input_model.inheritance_models:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_with_pydantic_output.py",
         extra_args=["--output-model-type", "pydantic_v2.BaseModel"],
     )
 
 
 def test_input_model_multiple_with_dataclass_output(tmp_path: Path) -> None:
-    """Test multiple --input-model works with dataclass output."""
     run_multiple_input_models_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
             "tests.data.python.input_model.inheritance_models:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_with_dataclass_output.py",
         extra_args=["--output-model-type", "dataclasses.dataclass"],
     )
 
@@ -1449,7 +2644,6 @@ def test_input_model_multiple_non_basemodel_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model includes non-BaseModel."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1464,7 +2658,6 @@ def test_input_model_multiple_non_basemodel_error(
 def test_input_model_multiple_invalid_format_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model has invalid format."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1478,7 +2671,6 @@ def test_input_model_multiple_invalid_format_error(
 def test_input_model_multiple_file_not_found_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model file doesn't exist."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1492,7 +2684,6 @@ def test_input_model_multiple_file_not_found_error(
 def test_input_model_multiple_module_not_found_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model module doesn't exist."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1506,7 +2697,6 @@ def test_input_model_multiple_module_not_found_error(
 def test_input_model_multiple_attribute_not_found_error(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model attribute doesn't exist."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1521,7 +2711,6 @@ def test_input_model_multiple_non_jsonschema_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test error when multiple --input-model used with non-jsonschema type."""
     run_multiple_input_models_error_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
@@ -1542,20 +2731,17 @@ def test_input_model_multiple_same_module(tmp_path: Path) -> None:
             "tests.data.python.input_model.inheritance_models:GrandChild",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_same_module.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
 
 def test_input_model_multiple_file_path_format(tmp_path: Path) -> None:
-    """Test multiple --input-model with file path format."""
     run_multiple_input_models_and_assert(
         input_models=[
             "tests/data/python/input_model/inheritance_models.py:ChildA",
             "tests/data/python/input_model/inheritance_models.py:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "forked_inheritance.py",
         extra_args=["--output-model-type", "typing.TypedDict"],
     )
 
@@ -1599,7 +2785,6 @@ def test_input_model_multiple_file_path_same_basename_forward_refs(tmp_path: Pat
                 f"{second_model_path}:UserB",
             ],
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_same_basename_paths.py",
         )
 
         _assert_sys_module_missing(module_name)
@@ -1630,7 +2815,6 @@ def test_input_model_multiple_file_path_format_restores_sys_modules(tmp_path: Pa
                 f"{model_path}:ChildB",
             ],
             output_path=tmp_path / "output.py",
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "forked_inheritance.py",
             extra_args=["--output-model-type", "typing.TypedDict"],
         )
 
@@ -1638,14 +2822,12 @@ def test_input_model_multiple_file_path_format_restores_sys_modules(tmp_path: Pa
 
 
 def test_input_model_multiple_with_ref_strategy(tmp_path: Path) -> None:
-    """Test multiple --input-model works with --input-model-ref-strategy."""
     run_multiple_input_models_and_assert(
         input_models=[
             "tests.data.python.input_model.inheritance_models:ChildA",
             "tests.data.python.input_model.inheritance_models:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "forked_inheritance.py",
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -1691,7 +2873,6 @@ def test_input_model_multiple_import_error(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Test error when module import fails for multiple models."""
     import importlib
     import importlib.util
 
@@ -1735,7 +2916,6 @@ def test_input_model_empty_child_no_properties(
     run_multiple_input_models_and_assert(
         input_models=["tests.data.python.input_model.inheritance_models:EmptyChild"],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "empty_child_no_properties.py",
     )
 
 
@@ -1746,7 +2926,6 @@ def test_input_model_optional_only_child_no_required(
     run_multiple_input_models_and_assert(
         input_models=["tests.data.python.input_model.inheritance_models:OptionalOnlyChild"],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "optional_only_child_no_required.py",
     )
 
 
@@ -1765,7 +2944,6 @@ def test_input_model_cwd_already_in_path(
             "tests.data.python.input_model.inheritance_models:ChildB",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_with_pydantic_output.py",
         extra_args=["--output-model-type", "pydantic_v2.BaseModel"],
     )
     final_count = sys.path.count(cwd)
@@ -1794,7 +2972,6 @@ class TempModel(BaseModel):
             "temp_model.py:TempModel",
         ],
         output_path=tmp_path / "output.py",
-        expected_file=EXPECTED_INPUT_MODEL_PATH / "multiple_py_file_without_path_separator.py",
     )
 
 
@@ -1817,10 +2994,7 @@ output-model-type = "typing.TypedDict"
             use_builtin_default_formatter=False,
             isolate_model_template_cache=True,
         )
-    assert_output(
-        output_path.read_text(encoding="utf-8"),
-        EXPECTED_INPUT_MODEL_PATH / "no_inheritance.py",
-    )
+    assert_output(output_path.read_text(encoding="utf-8"))
 
 
 def test_input_model_output_model_type_default() -> None:
@@ -1844,7 +3018,6 @@ def test_input_model_output_model_type_default() -> None:
 
 
 def test_simple_type_name_none_type() -> None:
-    """Test _simple_type_name with NoneType."""
     from datamodel_code_generator.input_model import _simple_type_name
 
     result = _simple_type_name(type(None))
@@ -1860,21 +3033,19 @@ def test_simple_type_name_generic_type() -> None:
 
 
 def test_full_type_name_string_annotation() -> None:
-    """Test _full_type_name with string annotation."""
     from datamodel_code_generator.input_model import _full_type_name
 
-    result = _full_type_name("SomeType")  # pyright: ignore[reportArgumentType]
+    result = _full_type_name("SomeType")
     assert result == "SomeType"
 
 
 def test_full_type_name_forward_ref() -> None:
-    """Test _full_type_name with ForwardRef."""
     from typing import ForwardRef
 
     from datamodel_code_generator.input_model import _full_type_name
 
     ref = ForwardRef("MyClass")
-    result = _full_type_name(ref)  # pyright: ignore[reportArgumentType]
+    result = _full_type_name(ref)
     assert result == "MyClass"
 
 
@@ -1885,7 +3056,7 @@ def test_full_type_name_generic_no_args() -> None:
     # Create a GenericAlias with origin=list but args=() - hits line 365
     # list.__class_getitem__(()) creates list[()] which has origin but no args
     generic_with_no_args = list.__class_getitem__(())
-    result = _full_type_name(generic_with_no_args)  # pyright: ignore[reportArgumentType]
+    result = _full_type_name(generic_with_no_args)
     assert result == "list"
 
 
@@ -1895,12 +3066,11 @@ def test_full_type_name_typing_special() -> None:
 
     from datamodel_code_generator.input_model import _full_type_name
 
-    result = _full_type_name(Any)  # pyright: ignore[reportArgumentType]
+    result = _full_type_name(Any)
     assert result == "Any"
 
 
 def test_serialize_python_type_full_annotated() -> None:
-    """Test _serialize_python_type_full with Annotated type."""
     from typing import Annotated
 
     from datamodel_code_generator.input_model import _serialize_python_type_full
@@ -1937,17 +3107,13 @@ def test_full_type_name_builtin_type() -> None:
 
 
 def test_full_type_name_collections_abc_type() -> None:
-    """Test _full_type_name with collections.abc type."""
     from collections.abc import Iterable
 
     from datamodel_code_generator.input_model import _full_type_name
 
     # Iterable is from collections.abc
-    result = _full_type_name(Iterable)  # pyright: ignore[reportArgumentType]
+    result = _full_type_name(Iterable)
     assert result == "Iterable"
-
-
-INPUT_UNION_EXPECTED = Path(__file__).parent / "data" / "expected" / "main" / "input_model" / "union_annotations"
 
 
 INPUT_UNION_INPUT_MODULE = "tests.data.python.input_model.union_annotations"
@@ -1963,18 +3129,15 @@ def test_input_model_union_branch_provenance(model_name: str, entrypoint: str, f
     formatters = ["builtin"] if formatter == "builtin" else ["black", "isort"]
     base_class = f"{INPUT_UNION_INPUT_MODULE}.ArbitraryBase" if model_name == "MultipleUnsupported" else None
     extra_args = ["--base-class", base_class] if base_class else []
-    expected_name = f"{model_name}_builtin" if formatter == "builtin" and base_class else model_name
     if entrypoint == "cli":
         run_input_model_and_assert(
             input_model=source,
             output_path=output,
-            expected_file=INPUT_UNION_EXPECTED / f"{expected_name}.py",
             extra_args=["--disable-timestamp", "--formatters", *formatters, *extra_args],
         )
     else:
         run_generate_and_assert(
             input_=load_model_schema([source], InputFileType.JsonSchema),
-            expected_file=INPUT_UNION_EXPECTED / f"{expected_name}.py",
             config=GenerateConfig(
                 base_class=base_class or "",
                 input_file_type=InputFileType.JsonSchema,
@@ -1986,7 +3149,7 @@ def test_input_model_union_branch_provenance(model_name: str, entrypoint: str, f
             ),
         )
     schema = load_model_schema([source], InputFileType.JsonSchema)
-    assert_output(json.dumps(schema, indent=2), INPUT_UNION_EXPECTED / f"{model_name}_schema.txt")
+    assert_output(json.dumps(schema, indent=2), name="schema")
     records = {}
     with _generated_model(output, "_generated_union_annotations", model_name) as generated:
         for label in CASES[model_name]:
@@ -2001,7 +3164,7 @@ def test_input_model_union_branch_provenance(model_name: str, entrypoint: str, f
                     else:
                         observations[name] = describe(result.model_dump())
             records[label] = observations
-    assert_output(json.dumps(records, indent=2), INPUT_UNION_EXPECTED / f"{model_name}_runtime.txt")
+    assert_output(json.dumps(records, indent=2), name="runtime")
 
 
 @pytest.mark.parametrize("model_name", ["Serializable", "Mixed", "Container", "Nested"])
@@ -2018,13 +3181,11 @@ def test_input_model_union_caller_extensions(model_name: str, entrypoint: str, f
         run_input_model_and_assert(
             input_model=source,
             output_path=output,
-            expected_file=INPUT_UNION_EXPECTED / f"extension_{model_name}.py",
             extra_args=["--disable-timestamp", "--formatters", *formatters],
         )
     else:
         run_generate_and_assert(
             input_=load_model_schema([source], InputFileType.JsonSchema),
-            expected_file=INPUT_UNION_EXPECTED / f"extension_{model_name}.py",
             config=GenerateConfig(
                 input_file_type=InputFileType.JsonSchema,
                 input_filename="<stdin>",
@@ -2034,12 +3195,9 @@ def test_input_model_union_caller_extensions(model_name: str, entrypoint: str, f
             ),
         )
     schema = load_model_schema([source], InputFileType.JsonSchema)
-    assert_output(json.dumps(schema, indent=2), INPUT_UNION_EXPECTED / f"extension_{model_name}_schema.txt")
+    assert_output(json.dumps(schema, indent=2), name="schema")
     if model_name == "Serializable":
-        assert_output(
-            json.dumps(union_extensions.Serializable.model_json_schema(), indent=2),
-            INPUT_UNION_EXPECTED / f"extension_{model_name}_schema.txt",
-        )
+        assert_output(json.dumps(union_extensions.Serializable.model_json_schema(), indent=2), name="schema")
     with _generated_model(output, "_generated_union_extensions", model_name) as generated:
         for model in (getattr(union_extensions, model_name), generated):
             observations = []
@@ -2052,12 +3210,7 @@ def test_input_model_union_caller_extensions(model_name: str, entrypoint: str, f
                         observations.append("rejected")
                     else:
                         observations.append(describe(result.model_dump()))
-            assert_output(
-                json.dumps(observations, indent=2), INPUT_UNION_EXPECTED / f"extension_{model_name}_runtime.txt"
-            )
-
-
-INPUT_OVERRIDE_EXPECTED = Path(__file__).parent / "data" / "expected" / "main" / "input_model" / "inherited_overrides"
+            assert_output(json.dumps(observations, indent=2), name="runtime")
 
 
 INPUT_OVERRIDE_INPUT_MODULE = "tests.data.python.input_model.inherited_overrides"
@@ -2076,11 +3229,11 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
         if model_name == "RawSchemaIntersection"
         else None
     )
-    expected_file = INPUT_OVERRIDE_EXPECTED / f"{model_name}{'_builtin' if use_builtin else ''}.py"
     extra_args = [
         "--disable-timestamp",
         "--strict-nullable",
         "--generate-schema-validators",
+        *(["--intersect-allof-keywords"] if schema_path else []),
         "--formatters",
         *(formatter.value for formatter in formatters),
     ]
@@ -2090,14 +3243,12 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
                 input_path=schema_path,
                 input_file_type="jsonschema",
                 output_path=output,
-                expected_file=expected_file,
                 extra_args=extra_args,
             )
         else:
             run_input_model_and_assert(
                 input_model=source,
                 output_path=output,
-                expected_file=expected_file,
                 extra_args=extra_args,
             )
     else:
@@ -2109,7 +3260,6 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
         with assert_inputs_not_mutated(schema):
             run_generate_and_assert(
                 input_=schema,
-                expected_file=expected_file,
                 config=GenerateConfig(
                     input_file_type=InputFileType.JsonSchema,
                     input_filename=schema_path.name if schema_path else "<stdin>",
@@ -2117,6 +3267,7 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
                     disable_timestamp=True,
                     strict_nullable=True,
                     generate_schema_validators=True,
+                    intersect_allof_keywords=schema_path is not None,
                     formatters=formatters,
                     output=output,
                 ),
@@ -2124,7 +3275,7 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
     schema = (
         json.loads(schema_path.read_text()) if schema_path else load_model_schema([source], InputFileType.JsonSchema)
     )
-    assert_output(json.dumps(schema, indent=2), INPUT_OVERRIDE_EXPECTED / f"{model_name}_schema.txt")
+    assert_output(json.dumps(schema, indent=2), name="schema")
     records = []
     with _generated_model(output, "_generated_inherited_overrides", model_name) as generated:
         records.append({
@@ -2142,7 +3293,22 @@ def test_input_model_inherited_overrides(model_name: str, entrypoint: str, tmp_p
                     else:
                         observations[name] = result.model_dump(mode="json", by_alias=True)
             records.append(observations)
-    assert_output(json.dumps(records, indent=2), INPUT_OVERRIDE_EXPECTED / f"{model_name}_runtime.txt")
+    assert_output(json.dumps(records, indent=2), name="runtime")
+
+
+def test_input_model_caller_override_extension_without_option(tmp_path: Path) -> None:
+    """Keep the overriding bound of a raw schema without --intersect-allof-keywords, as 0.86.0 does."""
+    run_main_and_assert(
+        input_path=Path(__file__).parent / "data" / "jsonschema" / "input_model_caller_override_extension.json",
+        input_file_type="jsonschema",
+        output_path=tmp_path / "output.py",
+        extra_args=[
+            "--disable-timestamp",
+            "--strict-nullable",
+            "--generate-schema-validators",
+            *("--formatters", "builtin"),
+        ],
+    )
 
 
 @pytest.mark.parametrize("formatter", ["builtin", "external"])
@@ -2167,9 +3333,9 @@ def test_input_model_definition_collisions(
     from datamodel_code_generator.format import Formatter
     from datamodel_code_generator.input_model import load_model_schema
 
-    collision_case = json.loads(
-        (EXPECTED_INPUT_MODEL_PATH.parents[2] / "python/input_model/equal_identity.json").read_text()
-    )["definition_collisions"][case]
+    collision_case = json.loads((DATA_PATH / "python/input_model/equal_identity.json").read_text())[
+        "definition_collisions"
+    ][case]
     roots = collision_case["roots"]
     sides = "abc"[: len(roots)]
     paths = [f"tests.data.python.input_model.collision_{side}:{root}" for side, root in zip(sides, roots, strict=True)]
@@ -2179,8 +3345,6 @@ def test_input_model_definition_collisions(
     (tmp_path / "pyproject.toml").write_text((settings / "pyproject.toml").read_text())
     formatters = ["builtin"] if formatter == "builtin" else ["black", "isort"]
     output = tmp_path / "output.py"
-    expected_strategy = "regenerate-all" if strategy == "regenerate-all" else "reuse-all"
-    expected = EXPECTED_INPUT_MODEL_PATH / f"collisions_{case}_{'ba' if reverse else 'ab'}_{expected_strategy}.py"
     if entrypoint == "cli":
         run_main_with_args(
             _input_model_args(
@@ -2205,9 +3369,9 @@ def test_input_model_definition_collisions(
             formatters=[Formatter(value) for value in formatters],
         )
         schema = load_model_schema(paths, InputFileType.JsonSchema, InputModelRefStrategy(strategy))
-        run_generate_and_assert(input_=schema, config=config, expected_file=expected)
+        run_generate_and_assert(input_=schema, config=config)
     if entrypoint == "cli":
-        assert_output(output.read_text(), expected)
+        assert_output(output.read_text())
     payloads = collision_case["payloads"]
     with _generated_model(output, "collision_output", "Model") as generated:
         module = sys.modules[generated.__module__]
@@ -2249,7 +3413,6 @@ def test_input_model_equal_schema_identity(
     (tmp_path / "pyproject.toml").write_text((settings / "pyproject.toml").read_text())
     output = tmp_path / "model.py"
     formatters = ["builtin"] if formatter == "builtin" else ["black", "isort"]
-    suffix = f"{case.lower()}_{'multiple' if multiple else 'single'}_{strategy}"
     if entrypoint == "cli":
         run_main_with_args(
             _input_model_args(
@@ -2270,11 +3433,10 @@ def test_input_model_equal_schema_identity(
         run_generate_and_assert(
             input_=load_model_schema(paths, InputFileType.JsonSchema, InputModelRefStrategy(strategy)),
             config=config,
-            expected_file=EXPECTED_INPUT_MODEL_PATH / f"equal_identity_{suffix}.py",
         )
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"equal_identity_{suffix}.py")
-    settings = json.loads((EXPECTED_INPUT_MODEL_PATH.parents[2] / "python/input_model/equal_identity.json").read_text())
+        assert_output(output.read_text())
+    settings = json.loads((DATA_PATH / "python/input_model/equal_identity.json").read_text())
     options = settings[case]
     native = getattr(importlib.import_module(source), case)
     with _generated_model(output, f"generated_equal_identity_{case}", case) as model:
@@ -2286,9 +3448,7 @@ def test_input_model_equal_schema_identity(
                 name: type(getattr(generated, name)) is type(getattr(original, name)) for name in options["fields"]
             },
         }
-        assert_output(
-            json.dumps(observed, indent=2), EXPECTED_INPUT_MODEL_PATH / f"equal_identity_{case.lower()}_{strategy}.txt"
-        )
+        assert_output(json.dumps(observed, indent=2), name="runtime")
         if strategy == "reuse-all" and "invalid" in options:
             for candidate in (native, model):
                 with pytest.raises(ValidationError):
@@ -2302,8 +3462,7 @@ def test_input_model_equal_native_schemas() -> None:
     from tests.data.python.input_model.same_schema_roots import TYPE_PAIRS
 
     assert_output(
-        json.dumps([TypeAdapter(left).json_schema() == TypeAdapter(right).json_schema() for left, right in TYPE_PAIRS]),
-        EXPECTED_INPUT_MODEL_PATH / "equal_identity_native_schemas.txt",
+        json.dumps([TypeAdapter(left).json_schema() == TypeAdapter(right).json_schema() for left, right in TYPE_PAIRS])
     )
 
 
@@ -2342,11 +3501,9 @@ def test_input_model_wire_types(tmp_path: Path, entrypoint: str, formatter: str,
             formatters=[Formatter(value) for value in formatters],
         )
         schema = load_model_schema(paths, InputFileType.JsonSchema)
-        run_generate_and_assert(
-            input_=schema, config=config, expected_file=EXPECTED_INPUT_MODEL_PATH / f"wire_types_{case.lower()}.py"
-        )
+        run_generate_and_assert(input_=schema, config=config)
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"wire_types_{case.lower()}.py")
+        assert_output(output.read_text())
     with _generated_model(output, "wire_types_output", case) as model:
         values_name, callback_name = (
             ("wire_values", "wire_callback")
@@ -2382,9 +3539,7 @@ def test_input_model_wire_types(tmp_path: Path, entrypoint: str, formatter: str,
 INPUT_WIRE_SOURCE_MODULE = "tests.data.python.input_model.wire_winners"
 
 
-INPUT_WIRE_CASES = json.loads(
-    (EXPECTED_INPUT_MODEL_PATH.parents[2] / "python/input_model/wire_winners.json").read_text()
-)
+INPUT_WIRE_CASES = json.loads((DATA_PATH / "python/input_model/wire_winners.json").read_text())
 
 
 @pytest.mark.parametrize("case", INPUT_WIRE_CASES)
@@ -2406,13 +3561,10 @@ def test_input_model_validation_property_winners(tmp_path: Path, case: str, entr
     else:
         schema = load_model_schema(paths, InputFileType.JsonSchema)
         if case == "InlinedWins":
-            assert_output(json.dumps(schema["examples"]), EXPECTED_INPUT_MODEL_PATH / "wire_winner_examples.txt")
-        assert_output(
-            json.dumps(schema, indent=2), EXPECTED_INPUT_MODEL_PATH / f"wire_winner_{case.lower()}_schema.txt"
-        )
+            assert_output(json.dumps(schema["examples"]), name="examples")
+        assert_output(json.dumps(schema, indent=2), name="schema")
         run_generate_and_assert(
             input_=schema,
-            expected_file=EXPECTED_INPUT_MODEL_PATH / f"wire_winner_{case.lower()}.py",
             config=GenerateConfig(
                 input_file_type=InputFileType.JsonSchema,
                 output=output,
@@ -2422,7 +3574,7 @@ def test_input_model_validation_property_winners(tmp_path: Path, case: str, entr
             ),
         )
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"wire_winner_{case.lower()}.py")
+        assert_output(output.read_text())
     payload: dict[str, Any] = {"first": 1, "shared": int if options.get("callable") else [1, 1, 2], "last": "end"}
     if case == "PathWins":
         payload["values"] = payload.pop("shared")
@@ -2450,10 +3602,7 @@ def test_input_model_validation_property_winners(tmp_path: Path, case: str, entr
                     "type": type(value).__name__,
                     "value": value(7) if callable(value) else sorted(value) if isinstance(value, frozenset) else value,
                 }
-            assert_output(
-                json.dumps({"order": order, "values": values}, indent=2),
-                EXPECTED_INPUT_MODEL_PATH / f"wire_winner_{case.lower()}_runtime.txt",
-            )
+            assert_output(json.dumps({"order": order, "values": values}, indent=2), name="runtime")
         if options.get("reject_noncallable"):
             payload["shared"] = "not callable"
             with pytest.raises(ValidationError):
@@ -2477,16 +3626,14 @@ def test_validation_property_user_extensions(case: str) -> None:
             "property": {key: candidate["properties"]["shared"][key] for key in keys},
             "default": candidate["properties"]["metadata"]["default"],
         }
-        assert_output(
-            json.dumps(records, indent=2), EXPECTED_INPUT_MODEL_PATH / f"wire_winner_{case.lower()}_extensions.txt"
-        )
+        assert_output(json.dumps(records, indent=2), name="extensions")
 
 
 @pytest.mark.parametrize("roots", ["ordinary", "before", "after", "nested", "nested_duplicate", "inline_duplicate"])
 @pytest.mark.parametrize("entrypoint", ["cli", "api"])
 @pytest.mark.parametrize("formatter", ["external", "builtin"])
 def test_validation_property_owner_scope(tmp_path: Path, roots: str, entrypoint: str, formatter: str) -> None:
-    """Ordinary roots do not install owner hooks or inherit cleanup from prior roots."""
+    """Ordinary roots install no owner hook, and each root clears once the owners its own generation wrote."""
     import sys
 
     module_name = "tests.data.python.input_model.wire_owner_scope"
@@ -2516,7 +3663,6 @@ def test_validation_property_owner_scope(tmp_path: Path, roots: str, entrypoint:
         else:
             run_generate_and_assert(
                 input_=load_model_schema(paths, InputFileType.JsonSchema),
-                expected_file=EXPECTED_INPUT_MODEL_PATH / f"wire_owner_scope_{roots}.py",
                 config=GenerateConfig(
                     input_file_type=InputFileType.JsonSchema,
                     output=output,
@@ -2528,11 +3674,8 @@ def test_validation_property_owner_scope(tmp_path: Path, roots: str, entrypoint:
     finally:
         sys.setprofile(previous)
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"wire_owner_scope_{roots}.py")
-    assert_output(
-        json.dumps(dict(source_module.owner_calls), indent=2),
-        EXPECTED_INPUT_MODEL_PATH / f"wire_owner_scope_{roots}_counts.txt",
-    )
+        assert_output(output.read_text())
+    assert_output(json.dumps(dict(source_module.owner_calls), indent=2), name="counts")
     with _generated_model(output, f"owner_scope_{roots}", names[0]) as generated:
         module = sys.modules[generated.__module__]
         for name in names:
@@ -2543,7 +3686,7 @@ def test_validation_property_owner_scope(tmp_path: Path, roots: str, entrypoint:
                 instance = model.model_validate(payload)
                 assert_output(
                     json.dumps(instance.model_dump(mode="json", by_alias=True), separators=(",", ":")),
-                    EXPECTED_INPUT_MODEL_PATH / f"wire_owner_scope_{name.lower()}_runtime.txt",
+                    name=f"{name.lower()}_runtime",
                 )
 
 
@@ -2588,11 +3731,9 @@ def test_input_model_nested_reuse(tmp_path: Path, entrypoint: str, formatter: st
         schema = load_model_schema(
             paths, InputFileType.JsonSchema, InputModelRefStrategy(strategy), DataModelType.PydanticV2BaseModel
         )
-        run_generate_and_assert(
-            input_=schema, config=config, expected_file=EXPECTED_INPUT_MODEL_PATH / f"nested_reuse_{case}_{strategy}.py"
-        )
+        run_generate_and_assert(input_=schema, config=config)
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"nested_reuse_{case}_{strategy}.py")
+        assert_output(output.read_text())
     with _generated_model(output, "nested_reuse_output", paths[0].split(":")[1]):
         module = sys.modules["nested_reuse_output"]
         for path, payload in zip(paths, record["payloads"], strict=True):
@@ -2654,7 +3795,6 @@ def test_input_model_nested_reuse_type_binding(tmp_path: Path, entrypoint: str, 
     else:
         run_generate_and_assert(
             input_=fixture,
-            expected_file=EXPECTED_INPUT_MODEL_PATH / "nested_reuse_type.py",
             config=GenerateConfig(
                 input_file_type=InputFileType.JsonSchema,
                 output=output,
@@ -2664,7 +3804,7 @@ def test_input_model_nested_reuse_type_binding(tmp_path: Path, entrypoint: str, 
             ),
         )
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / "nested_reuse_type.py")
+        assert_output(output.read_text())
     with _generated_model(output, "nested_reuse_type_output", "ContainerRoot") as model:
         payload = {"items": [{"value": 1}]}
         native = ContainerRoot.model_validate(payload)
@@ -2738,14 +3878,10 @@ def test_input_model_dynamic_nested_exports(
         )
         if case == "Deleted":
             assert schema["x-caller-root"] == "kept"
-        run_generate_and_assert(
-            input_=schema,
-            config=config,
-            expected_file=EXPECTED_INPUT_MODEL_PATH / f"dynamic_nested_{case}_{strategy}.py",
-        )
+        run_generate_and_assert(input_=schema, config=config)
     assert nested_dynamic_exports.calls == []
     if entrypoint == "cli":
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"dynamic_nested_{case}_{strategy}.py")
+        assert_output(output.read_text())
     with _generated_model(output, "dynamic_nested_output", f"{case}Root") as model:
         native = getattr(nested_dynamic_exports, f"{case}Root")(child={"value": 1})
         generated = model(child={"value": 1})
@@ -2763,9 +3899,6 @@ def test_input_model_dynamic_nested_exports(
 
 
 INPUT_GENERIC_FIXTURES = DATA_PATH / "python/input_model"
-
-
-INPUT_GENERIC_EXPECTED = EXPECTED_MAIN_PATH / "input_model/generic_reuse"
 
 
 INPUT_GENERIC_CASES = json.loads((INPUT_GENERIC_FIXTURES / "generic_reuse_cases.json").read_text())
@@ -2792,30 +3925,8 @@ def test_python_generic_reuse(  # noqa: PLR0912, PLR0914
     paths = ["tests.data.python.input_model." + source for source in record["sources"]]
     (tmp_path / "pyproject.toml").write_text((INPUT_GENERIC_FIXTURES / "collision_settings/pyproject.toml").read_text())
     formatters = ["builtin"] if formatter == "builtin" else ["black", "isort"]
+    varies_with = () if formatter == "builtin" else ("black-before-24",)
     output = tmp_path / "output.py"
-    expected_strategy = (
-        "regenerate-all"
-        if strategy == "regenerate-all" or (strategy == "reuse-foreign" and output_model == "dataclasses.dataclass")
-        else "reuse-all"
-    )
-    expected_strategy = record.get("expected_strategies", {}).get(strategy, expected_strategy)
-    stem = record["name"] + "_" + expected_strategy
-    expected_directory = (
-        INPUT_GENERIC_EXPECTED / "dataclass" if output_model == "dataclasses.dataclass" else INPUT_GENERIC_EXPECTED
-    )
-    source_expected = expected_directory / formatter if record.get("formatter_goldens") else expected_directory
-    if record.get("pydantic20_goldens") and PYDANTIC_VERSION.split(".")[:2] == ["2", "0"]:
-        source_expected = expected_directory / "pydantic20" / formatter
-    code_name = (
-        "preserved.py"
-        if preserved
-        else record.get("legacy_code_names", {}).get(
-            f"{formatter}_{black.__version__.split('.')[0]}_{expected_strategy}", stem + ".py"
-        )
-    )
-    expected_files = record.get("expected_files", {})
-    code_file = (source_expected / code_name).relative_to(INPUT_GENERIC_EXPECTED).as_posix()
-    expected_file = INPUT_GENERIC_EXPECTED / expected_files.get(code_file, code_file)
     if entrypoint == "cli":
         extra_args = [
             "--disable-timestamp",
@@ -2830,15 +3941,15 @@ def test_python_generic_reuse(  # noqa: PLR0912, PLR0914
                 input_path=DATA_PATH / "jsonschema/generic_reuse_type.json",
                 input_file_type="jsonschema",
                 output_path=output,
-                expected_file=expected_file,
                 extra_args=extra_args,
+                varies_with=varies_with,
             )
         else:
             run_input_model_and_assert(
                 input_model=paths[0],
                 output_path=output,
-                expected_file=expected_file,
                 extra_args=[*_input_model_args(paths[1:]), *extra_args],
+                varies_with=varies_with,
             )
     else:
         schema = (
@@ -2857,7 +3968,6 @@ def test_python_generic_reuse(  # noqa: PLR0912, PLR0914
         )
         run_generate_and_assert(
             input_=schema,
-            expected_file=expected_file,
             config=GenerateConfig(
                 input_file_type=InputFileType.JsonSchema,
                 output_model_type=DataModelType(output_model),
@@ -2867,6 +3977,7 @@ def test_python_generic_reuse(  # noqa: PLR0912, PLR0914
                 settings_path=tmp_path,
                 formatters=[Formatter(value) for value in formatters],
             ),
+            varies_with=varies_with,
         )
     with _generated_model(output, "generic_output", record["sources"][0].split(":")[1]):  # noqa: PLR1702
         rows = []
@@ -2960,10 +4071,7 @@ def test_python_generic_reuse(  # noqa: PLR0912, PLR0914
                         "value_identity": generated_value.value is native_value.value,
                     }
             rows.append(row)
-    runtime_file = (expected_directory / (stem + ".txt")).relative_to(INPUT_GENERIC_EXPECTED).as_posix()
-    assert_output(
-        json.dumps(rows, indent=2) + "\n", INPUT_GENERIC_EXPECTED / expected_files.get(runtime_file, runtime_file)
-    )
+    assert_output(json.dumps(rows, indent=2) + "\n", name="runtime")
 
 
 @pytest.mark.parametrize("case", ["name", "family", "index_type", "index_negative"])
@@ -2973,7 +4081,6 @@ def test_python_native_field_invalid_path(case: str, tmp_path: Path) -> None:
     with pytest.raises((TypeError, ValueError), match=record["message"]):
         run_generate_and_assert(
             input_=record["schema"],
-            expected_file=tmp_path / "output.py",
             config=GenerateConfig(input_file_type=InputFileType.JsonSchema, output=tmp_path / "output.py"),
         )
 
@@ -3013,14 +4120,13 @@ def test_nested_family_python_types(tmp_path: Path, entrypoint: str, formatter: 
                 extra_args=["--disable-timestamp", "--input-model-ref-strategy", strategy, "--formatters", *formatters],
             )
         )
-        assert_output(output.read_text(), EXPECTED_INPUT_MODEL_PATH / f"nested_family_{case}_{strategy}.py")
+        assert_output(output.read_text())
     else:
         schema = load_model_schema(
             paths, InputFileType.JsonSchema, InputModelRefStrategy(strategy), DataModelType.PydanticV2BaseModel
         )
         run_generate_and_assert(
             input_=schema,
-            expected_file=EXPECTED_INPUT_MODEL_PATH / f"nested_family_{case}_{strategy}.py",
             config=GenerateConfig(
                 input_file_type=InputFileType.JsonSchema,
                 output=output,
@@ -3053,9 +4159,6 @@ def test_nested_family_python_types(tmp_path: Path, entrypoint: str, formatter: 
                 assert isinstance(result.values, frozenset)
 
 
-PYTHON_ROOT_EXPECTED = DATA_PATH / "expected/main/input_model/root_models"
-
-
 @pytest.mark.parametrize("entrypoint", ["cli", "api"])
 @pytest.mark.parametrize("input_format", ["module", "file"])
 @pytest.mark.parametrize(
@@ -3071,7 +4174,7 @@ def test_python_root_model_inputs(
     from datamodel_code_generator.format import Formatter
 
     (output_file.parent / "pyproject.toml").write_bytes(
-        (DATA_PATH / "python/input_model/root_models_format/pyproject.toml").read_bytes()
+        (DATA_PATH / "python/validator_formatters/pyproject.toml").read_bytes()
     )
     formatters = [Formatter.BLACK, Formatter.ISORT] if _uses_external_test_default_formatter() else [Formatter.BUILTIN]
     name = case["name"]
@@ -3081,7 +4184,6 @@ def test_python_root_model_inputs(
         if input_format == "module"
         else f"tests/data/python/input_model/root_models.py:{name}"
     )
-    expected = PYTHON_ROOT_EXPECTED / case["expected"][input_format]
     if entrypoint == "cli":
         run_main_with_args(
             [
@@ -3104,7 +4206,7 @@ def test_python_root_model_inputs(
                 *(formatter.value for formatter in formatters),
             ],
         )
-        assert_output(output_file.read_text(encoding="utf-8"), expected)
+        assert_output(output_file.read_text(encoding="utf-8"))
     else:
         schema = load_model_schema(
             [source],
@@ -3114,7 +4216,6 @@ def test_python_root_model_inputs(
         )
         run_generate_and_assert(
             input_=schema,
-            expected_file=expected,
             input_file_type=InputFileType.JsonSchema,
             output_model_type=DataModelType.PydanticV2BaseModel,
             target_python_version=PythonVersion.PY_310,
@@ -3143,10 +4244,9 @@ def test_python_root_model_inputs(
             with pytest.raises(ValidationError):
                 native.model_validate({})
             result["rejects_object"] = True
-        expected_result = PYTHON_ROOT_EXPECTED / case["expected"]["runtime"]
-        assert_output(json.dumps(result, indent=2) + "\n", expected_result)
+        assert_output(json.dumps(result, indent=2) + "\n", name="runtime")
         result["dump"] = native_value.model_dump(mode="json")
         result["root_model"] = native.__pydantic_root_model__
         if "default" in case:
             result["default"] = native().model_dump(mode="json")
-        assert_output(json.dumps(result, indent=2) + "\n", expected_result)
+        assert_output(json.dumps(result, indent=2) + "\n", name="runtime")

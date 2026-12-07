@@ -6,7 +6,6 @@ borrowed HTTP clients and providers retain their caller's lifetime.
 
 from __future__ import annotations
 
-import re
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -16,15 +15,17 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Generic, Literal, TypedDict, TypeVar, cast
-from urllib.parse import quote, unquote_plus
+from typing import TYPE_CHECKING, ClassVar, Final, Generic, TypeVar, cast
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx2
-from typing_extensions import Self
+from typing_extensions import Self, TypedDict, override
 
 from ..model_codecs.errors import ParameterEncodingError
-from ..model_codecs.parameters import pairs, path_text, query_pairs, querystring
+from ..model_codecs.media import ERROR_STATUSES, SWITCHING_PROTOCOLS, fields_without, is_token, normalized
+from ..model_codecs.parameters import pairs, parameter_key, path_text, query_pairs, querystring
+from ..model_codecs.shared import identity_cached
 from ..model_codecs.unset import UNSET
 from .content import EncodedAttempt
 from .errors import (
@@ -35,9 +36,9 @@ from .errors import (
     add_secondary,
     is_transport,
     kept_primary,
+    request_failure,
 )
-from .logical import Delivery, LogicalCallContext, run_sync
-from .media import normalized
+from .logical import LogicalCallContext, run_sync
 from .native import (
     async_decoded_bytes,
     async_response_bytes,
@@ -54,12 +55,14 @@ from .native import (
 )
 from .operations import ResponseDecoder, request_errors
 from .options import DEFAULT_SERVER, DEFAULT_TIMEOUT, RequestOptions, Settings, layered, phases
-from .paths import PLACEHOLDER, dot_segment, dotted_route, path_segments
-from .positions import positional, protected_positions, secret_names
-from .raw import MAX_ERROR_BODY_BYTES, AsyncRawResponse, RawResponse, buffered, is_raw, released, settled
+from .paths import dot_segment, dotted_route, filled, path_segments
+from .positions import carries, credentialed, positional, secret_names, unfilled
+from .raw import AsyncRawResponse, RawResponse, ReceivedBody, buffered, is_raw, released, settled
 from .responses import HeadersView, Response, ResponseInfo
 from .retry import (
     EMPTY_RETRY_HEADERS,
+    Delivery,
+    RetrySafety,
     RetryState,
     RetryTiming,
     bind_retry_headers,
@@ -70,7 +73,7 @@ from .retry import (
     status_retry_reason,
 )
 from .timing import SYSTEM_CLOCK
-from .urls import URLValidationError, absolute_target, request_origin, strip_query
+from .urls import URLValidationError, absolute_target, query_field, request_origin, strip_query
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -83,48 +86,20 @@ if TYPE_CHECKING:
         Iterable,
         Iterator,
         Mapping,
+        Sequence,
     )
-    from typing import Protocol, TypeAlias
 
     from typing_extensions import Unpack
 
     from ..model_codecs.parameters import ParameterPlan
     from .content import AsyncContent, BodyBinder, BodyEntry, BodySource, RequestCoding, SyncContent
     from .operations import OperationPlan, ServerPlan
-    from .options import NativeAuth, Pairs, RetryOptions, ServerSelection
-    from .positions import CredentialPosition, Placement
+    from .options import NativeAuth, NativeTimeout, Pairs, RetryOptions, ServerSelection
+    from .positions import AsyncSend, CredentialPosition, Credentials, Placement, Send
     from .raw import AnyRaw
     from .retry import RetryDelay
     from .timing import Clock
     from .urls import Origin
-
-    Send: TypeAlias = Callable[[httpx2.Request], httpx2.Response]
-    AsyncSend: TypeAlias = Callable[[httpx2.Request], Awaitable[httpx2.Response]]
-
-    class Credentials(Protocol):
-        """The credentials a generated client was given, by scheme name, which the package's auth module places."""
-
-        @property
-        def values(self) -> Mapping[str, object]:
-            """Return the credentials given, by scheme name."""
-            ...
-
-        def selected(self, binding: Any) -> tuple[Placement, ...] | None:
-            """Return the placements of an operation's first alternative the credentials satisfy, or None."""
-            ...
-
-        def auth(  # noqa: PLR0913
-            self,
-            placements: Any,
-            *,
-            origin: Origin | None,
-            replayable: Callable[[httpx2.Request], bool],
-            challenge_less: bool,
-            send: Send | None = None,
-            async_send: AsyncSend | None = None,
-        ) -> httpx2.Auth:
-            """Return the HTTPX2 Auth that places a call's credentials on its requests."""
-            ...
 
     class _HelperSettings:
         """The protocol settings of a client whose package declares helpers."""
@@ -132,22 +107,42 @@ if TYPE_CHECKING:
         def check_helpers(self, helpers: tuple[tuple[str, str], ...], *, asynchronous: bool) -> None:
             """Check the settings against the package's helpers before the native client is created."""
 
+    class _ViewKeywords(TypedDict, total=False, closed=True):
+        """The settings a view layers over its client's besides its default headers and query, as call options."""
+
+        base_url: str | None
+        server: ServerSelection | None
+        timeout: float | NativeTimeout | UNSET | None
+        total_timeout: float | UNSET | None
+        max_retries: int | None
+        retry: RetryOptions | None
+        follow_redirects: bool | None
+        auth: NativeAuth | UNSET | None
+
+    class _RootKeywords(TypedDict, total=False, closed=True):
+        """The settings a root client gives over the generated defaults."""
+
+        base_url: str | None
+        server: ServerSelection | None
+        timeout: float | httpx2.Timeout | UNSET | None
+        total_timeout: float | None
+        max_retries: int
+        retry: RetryOptions | None
+        default_headers: Mapping[str, str | None] | None
+        default_query: Mapping[str, str | None] | None
+        follow_redirects: bool | None
+        auth: httpx2.Auth | UNSET | None
+        compression: str | None
+        clock: Clock | None
+
 
 T = TypeVar("T")
 R = TypeVar("R")
 AdapterT = TypeVar("AdapterT", bound="httpx2.Client | httpx2.AsyncClient")
 HandleT = TypeVar("HandleT", bound="AnyRaw")
 
-CLEANUP_TIMEOUT: Final = 5.0
-_TOKEN: Final = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _DOT_CAUSE: Final = "A path value cannot make its segment '.' or '..', which URL normalization removes"
-_OWNERSHIPS: Final = frozenset({"borrowed", "owned"})
-_MIN_STATUS: Final = 200
-_NOT_MODIFIED: Final = 304
-_MAX_STATUS: Final = 599
-_ERROR_STATUS: Final = 400
 _BODY: Final = "datamodel_code_generator.body"
-_SWITCHING: Final = 101
 _BYTES: Final = "A raw body must be bytes, since this package declares no binary or multipart request body"
 
 
@@ -262,7 +257,7 @@ def _headers(
     for name, value in () if call is None else call.items():
         if name.lower() == "content-type":
             label = _relabel(value, media_type)
-    unlabelled = (pair for pair in generated if pair[0].lower() != "content-type")
+    unlabelled = fields_without(generated, ("content-type",))
     return HeadersView([*unlabelled, *(() if label is None else (("Content-Type", label),))])
 
 
@@ -278,10 +273,13 @@ def _query(lower: Pairs, explicit: list[str], call: Mapping[str, str | None] | N
     """Return a query with its layers applied: the client's and views' names, the explicit pairs, and the call's.
 
     A layer's names and values are percent-encoded once, and explicit pairs, a querystring parameter's split at each
-    `&`, compare by their names decoded as forms decode them, a plus sign being a space.
+    `&`, compare by their names decoded as forms decode them, a plus sign being a space. Without layers the explicit
+    pairs are the query as they are.
     """
+    if not lower and (call is None or not call):
+        return "&".join(explicit)
     named: list[tuple[str, str | None]] = [
-        (unquote_plus(pair.partition("=")[0]), pair) for item in explicit for pair in item.split("&") if pair
+        (query_field(pair)[0], pair) for item in explicit for pair in item.split("&") if pair
     ]
     pairs: list[tuple[str, str]] = []
     for layer in (_encoded_query(lower), named, _encoded_query(() if call is None else call.items())):
@@ -310,15 +308,7 @@ def _server_url(operation: OperationPlan[object], selection: ServerSelection) ->
             raise ConfigurationError(
                 field_path=("server", "variables", name), reason="not_allowed", operation_id=operation_id
             )
-    return PLACEHOLDER.sub(lambda match: values[match[1]], server.url).rstrip("/")
-
-
-def request_decode_error(
-    operation: OperationPlan[object], location: tuple[str | int, ...], error: BaseException | None = None
-) -> DecodeError:
-    return DecodeError(
-        reason="unencodable", direction="request", location=location, operation_id=operation.operation_id, cause=error
-    )
+    return filled(server.url, values).rstrip("/")
 
 
 def _dot_parameter(template: str, path: dict[str, str]) -> str | None:
@@ -336,19 +326,37 @@ def _dot_parameter(template: str, path: dict[str, str]) -> str | None:
     )
 
 
+def _given(operation: OperationPlan[object], request: httpx2.Request) -> frozenset[tuple[str, str]]:
+    """Return the positions, by `parameter_key`, of the operation's credential parameters that a request fills.
+
+    A credential parameter goes where an apiKey credential of its operation goes, and its value comes first: a request
+    that carries one there, as the parameter or the call's extra query, headers or cookies put it, takes no credential.
+    """
+    return frozenset(
+        key
+        for spec in operation.parameters
+        if spec.plan.credential and carries(request, *(key := parameter_key(spec.plan.location, spec.plan.name)))
+    )
+
+
 def _parameters(operation: OperationPlan[object], arguments: tuple[object, ...]) -> _Request:
-    """Return a call's request with its parameters encoded."""
+    """Return a call's request with its parameters encoded.
+
+    A style has no spelling of null, so an optional style parameter whose value dumps to null is left out, as UNSET is.
+    """
     request = _Request()
     for spec, value in zip(operation.parameters, arguments, strict=True):
         plan = spec.plan
         if value is UNSET:
             if plan.required:
-                raise request_decode_error(operation, (plan.location, plan.name))
+                raise request_failure((plan.location, plan.name), operation.operation_id)
             continue
         try:
-            request.add(plan, spec.dump(value))
+            if (wire := spec.dump(value)) is None and not plan.required and plan.content_media_type is None:
+                continue
+            request.add(plan, wire)
         except request_errors(spec.codec) as error:
-            raise request_decode_error(operation, (plan.location, plan.name), error) from None
+            raise request_failure((plan.location, plan.name), operation.operation_id, error) from None
     return request
 
 
@@ -356,6 +364,7 @@ class _Request:
     __slots__ = ("cookies", "headers", "path", "query")
 
     def __init__(self) -> None:
+        super().__init__()
         self.path: dict[str, str] = {}
         self.query: list[str] = []
         self.headers: list[tuple[str, str]] = []
@@ -373,31 +382,6 @@ class _Request:
                 self.headers.extend((key or "", text) for key, text in pairs(plan, value))
             case _:
                 self.cookies.extend(query_pairs(plan, value))
-
-
-class ReceivedBody:
-    __slots__ = ("chunks", "problem", "size", "success", "truncated")
-
-    def __init__(self, *, success: bool) -> None:
-        self.success = success
-        self.chunks: list[bytes] = []
-        self.size = 0
-        self.truncated = False
-        self.problem: DecodeError | None = None
-
-    def add(self, chunk: bytes) -> bool:
-        """Keep a chunk and return whether reading continues: an error body keeps only its bounded prefix."""
-        self.size += len(chunk)
-        if self.success or self.size <= MAX_ERROR_BODY_BYTES:
-            self.chunks.append(chunk)
-            return True
-        self.chunks.append(chunk[: len(chunk) - (self.size - MAX_ERROR_BODY_BYTES)])
-        self.truncated = True
-        return False
-
-    @property
-    def content(self) -> bytes:
-        return b"".join(self.chunks)
 
 
 def _info(status: int, headers: HeadersView, request_id_header: str | None, call: LogicalCallContext) -> ResponseInfo:
@@ -436,7 +420,7 @@ def request_body(request: httpx2.Request) -> EncodedAttempt | None:
 
 def _checked_raw(method: object, url: object) -> tuple[str, str]:
     """Normalize the raw method and validate its native URL before sending."""
-    if not isinstance(method, str) or not _TOKEN.fullmatch(method):
+    if not isinstance(method, str) or not is_token(method):
         raise ConfigurationError(field_path=("method",), reason="invalid_value")
     if not isinstance(url, str):
         raise ConfigurationError(field_path=("url",), reason="invalid_url")
@@ -445,10 +429,6 @@ def _checked_raw(method: object, url: object) -> tuple[str, str]:
     except URLValidationError as error:
         raise ConfigurationError(field_path=("url",), reason="invalid_url", cause=error) from None
     return method.upper(), target.url
-
-
-def delivery_state(call: Call) -> Delivery:
-    return call.furthest()
 
 
 def decode_response(
@@ -486,7 +466,7 @@ def _compressed(
     attempt = request_body(request)
     body = None if attempt is None else coding.attempt(attempt, call.check)
     headers = HeadersView((
-        *(pair for pair in request_fields(request) if pair[0].lower() != "content-length"),
+        *fields_without(request_fields(request), ("content-length",)),
         ("Content-Encoding", coding.token),
     ))
     return build_request(method=request.method, url=str(request.url), headers=headers, body=body), coding
@@ -495,13 +475,8 @@ def _compressed(
 def _bound(bodies: BodyBinder | None, content: object, entry: BodyEntry | None, *, asynchronous: bool) -> BodySource:
     """Bind a body that builds its own attempts, which only a package that declares binary or multipart bodies takes."""
     if bodies is None:
-        raise DecodeError(reason="unencodable", direction="request", location=("body",), cause=TypeError(_BYTES))
+        raise request_failure(("body",), cause=TypeError(_BYTES))
     return bodies.bind(content, entry, asynchronous=asynchronous)
-
-
-async def _aclose_body(owner: BodyEntry, call: Call, error: BaseException | None = None) -> None:
-    """Close the files an asyncio call opened from paths, in a thread, as the synchronous call reports them."""
-    _close_failed(await owner.aclose(), call, error)
 
 
 def _release_failure(call: Call, failure: BaseException, error: BaseException | None) -> BaseException | None:
@@ -541,7 +516,7 @@ def _framing(
     if not isinstance(attempt, EncodedAttempt | None):
         media_type, length = attempt.content_type, attempt.content_length
     framed = {"host", "content-length", "transfer-encoding", *(() if media_type is None else ("content-type",))}
-    headers = [(name, value) for name, value in request_fields(request) if name.lower() not in framed]
+    headers = fields_without(request_fields(request), framed)
     if media_type is not None:
         headers.append(("Content-Type", media_type))
     if length is not None:
@@ -558,6 +533,7 @@ class _Replayed:
     __slots__ = ("_attempt", "_source")
 
     def __init__(self, attempt: SyncContent, source: BodySource) -> None:
+        super().__init__()
         self._attempt: SyncContent | None = attempt
         self._source = source
 
@@ -576,6 +552,7 @@ class _AsyncReplayed:
     __slots__ = ("_attempt", "_source")
 
     def __init__(self, attempt: AsyncContent, source: BodySource) -> None:
+        super().__init__()
         self._attempt: AsyncContent | None = attempt
         self._source = source
 
@@ -594,18 +571,18 @@ class _AsyncReplayed:
 
 def _status_plan(info: ResponseInfo, source: BodySource | None, call: Call) -> RetryDelay | None:
     """Plan a status retry of a complete error response, or of a refused WebSocket handshake."""
-    if info.status_code < _ERROR_STATUS and not (call.handshake and info.status_code != _SWITCHING):
+    if info.status_code < ERROR_STATUSES.start and not (call.handshake and info.status_code != SWITCHING_PROTOCOLS):
         return None
     return call.retry(info, None, replayable=source is None or source.replayable)
 
 
-def _hook_code(hook: Callable[..., object]) -> object:
+def _hook_code(hook: object) -> object:
     """Return the code a hook runs, a partial's or a callable object's `__call__` included."""
     target = hook.func if isinstance(hook, partial) else hook
     return getattr(target, "__code__", None) or getattr(type(target).__call__, "__code__", None)
 
 
-def _in_hook(error: Exception, hooks: list[Callable[..., object]]) -> bool:
+def _in_hook(error: Exception, hooks: Iterable[object]) -> bool:
     """Return whether a failure was raised while one of the hooks ran."""
     codes = {_hook_code(hook) for hook in hooks}
     trace = error.__traceback__
@@ -616,7 +593,7 @@ def _in_hook(error: Exception, hooks: list[Callable[..., object]]) -> bool:
     return False
 
 
-def _answered(error: Exception, outgoing: httpx2.Request, hooks: list[Callable[..., object]]) -> bool:
+def _answered(error: Exception, outgoing: httpx2.Request, hooks: Sequence[object]) -> bool:
     """Return whether a native failure came from a later request, a redirect or an Auth flow's, so one was answered.
 
     A one-shot body asked for again can only follow a redirect, so its StreamConsumed also means one was answered, as
@@ -632,31 +609,18 @@ def _answered(error: Exception, outgoing: httpx2.Request, hooks: list[Callable[.
 
 
 def _failed_send(
-    error: Exception, outgoing: httpx2.Request, call: Call, hooks: dict[str, list[Callable[..., object]]]
+    error: Exception, outgoing: httpx2.Request, call: Call, hooks: Mapping[str, Sequence[object]]
 ) -> APIConnectionError:
     """Record how far a failed native send got and convert it; a failure a request hook raised is never sent again."""
     if (request_hooks := hooks["request"]) and _in_hook(error, request_hooks):
         call.retry_blocked = True
-    call.delivery_state = delivery(
-        error, send_started=True, response_started=_answered(error, outgoing, hooks["response"])
-    )
+    call.delivery_state = delivery(error, response_started=_answered(error, outgoing, hooks["response"]))
     return native_error(error)
 
 
 def _redirects(response: httpx2.Response) -> int:
     """Count the redirects HTTPX2 followed, leaving out the responses an Auth flow answered, such as a challenge."""
     return sum(hop.has_redirect_location for hop in response.history)
-
-
-def _credentialed(request: httpx2.Request, schemes: tuple[CredentialPosition, ...]) -> bool:
-    """Return whether a request carries a value at a declared scheme's header, query, or cookie, Authorization aside."""
-    headers, query, cookies = protected_positions(schemes)
-    sent = request.headers
-    if any(name in sent for name in headers) or (query and any(name in request.url.params for name in query)):
-        return True
-    return bool(cookies) and any(
-        pair.partition("=")[0].strip() in cookies for value in sent.get_list("cookie") for pair in value.split(";")
-    )
 
 
 def strip_credentials(
@@ -668,7 +632,7 @@ def strip_credentials(
     whether the auth placed them or a patch, a parameter, or the server's URL carried them.
     """
     names, query = secret_names(schemes)
-    kept = tuple((name, value) for name, value in headers if name.lower() not in names)
+    kept = tuple(fields_without(headers, names))
     return kept, strip_query(url, query)
 
 
@@ -678,14 +642,10 @@ class Call(LogicalCallContext):
     handshake: ClassVar[bool] = False
 
     __slots__ = (
-        "attempt_index",
-        "current_origin",
         "decoder",
         "idempotency",
         "initial_origin",
         "key",
-        "last_failure",
-        "last_info",
         "method",
         "operation",
         "placements",
@@ -706,24 +666,24 @@ class Call(LogicalCallContext):
         self.operation = operation
         self.decoder: ResponseDecoder[object] = RAW_DECODER
         self.request_id_header = None if operation is None else operation.request_id_header
-        self.retry_safety: Literal["method_default", "idempotent", "never"] = (
-            "method_default" if operation is None else operation.retry_safety
-        )
+        self.retry_safety: RetrySafety = "method_default" if operation is None else operation.retry_safety
         self.idempotency = None if operation is None else operation.idempotency
         key = settings.idempotency_key
         self.key = str(uuid4()) if self.idempotency is not None and key is UNSET else key
-        self.last_failure: BaseException | None = None
-        self.last_info: ResponseInfo | None = None
         self.raw_response = False
         self.retry_headers = EMPTY_RETRY_HEADERS
         self.initial_origin: Origin | None = None
-        self.current_origin: Origin | None = None
         self.server_origin: Origin | None = None
-        self.attempt_index = 0
         self.previous_cap: float | None = None
         self.method = ""
         self.received_at = self.started
         self.received_wall_time = 0.0
+        self.response_transferred = False
+
+    @override
+    def next_send(self) -> None:
+        """Begin another attempt, whose response no handle holds yet."""
+        super().next_send()
         self.response_transferred = False
 
     def bind(self) -> None:
@@ -753,7 +713,7 @@ class Call(LogicalCallContext):
         """
         self.method = request.method
         if self.placements:
-            self.initial_origin = self.current_origin = request_origin(str(request.url))
+            self.initial_origin = request_origin(str(request.url))
         if self.idempotency is None:
             return request
         name = self.idempotency.header_name
@@ -769,9 +729,8 @@ class Call(LogicalCallContext):
             body=request_body(request),
         )
 
-    def received(self, info: ResponseInfo) -> None:
+    def received(self) -> None:
         """Retain header receipt timing before callbacks and body decoding."""
-        self.last_info = info
         self.received_at = self.monotonic()
         self.received_wall_time = self.settings.clock.time()
 
@@ -839,20 +798,11 @@ class Call(LogicalCallContext):
         self.previous_cap = planned.backoff_cap
         return planned
 
-    def stopped(self, error: BaseException) -> BaseException:
-        """Return the call's final failure."""
-        return self.failure(error)
-
     def resending(self, error: BaseException) -> None:
         """Recheck termination before waiting or opening another body."""
         self.check()
         if self.retry_blocked:
-            raise self.stopped(error)
-
-    def restart(self) -> None:
-        """Begin the next resource candidate from the once-encoded original request."""
-        self.attempt_index += 1
-        self.current_origin = self.initial_origin
+            raise self.failure(error)
 
     def follow(self, outgoing: httpx2.Request, schemes: tuple[CredentialPosition, ...]) -> bool | None:
         """Return whether HTTPX2 follows a redirect of the outgoing request, or None for the HTTP client's own choice.
@@ -861,7 +811,7 @@ class Call(LogicalCallContext):
         which HTTPX2 drops across origins itself, is never redirected, whether the call's credentials put it there or
         a patch or a parameter did; any other takes the call's setting, or else the HTTP client's.
         """
-        if (self.placements and positional(self.placements)) or (schemes and _credentialed(outgoing, schemes)):
+        if (self.placements and positional(self.placements)) or (schemes and credentialed(outgoing, schemes)):
             return False
         return self.settings.follow_redirects
 
@@ -895,6 +845,7 @@ class _Shared(Generic[AdapterT]):
     """The native client and construction ownership shared by root and option views."""
 
     def __init__(self, defaults: ClientDefaults, http_client: AdapterT, *, created: bool) -> None:
+        super().__init__()
         self.http_client = http_client
         self.created = created
         self.closed = False
@@ -920,6 +871,7 @@ class Core(Generic[AdapterT, HandleT]):
     _CLOSE_ERRORS: ClassVar[type[BaseException]] = SDKError
 
     def __init__(self, shared: _Shared[AdapterT], settings: Settings) -> None:
+        super().__init__()
         self._shared = shared
         self._settings = settings
         self._urls: dict[int, tuple[tuple[ServerPlan, ...], str]] = {}
@@ -945,7 +897,7 @@ class Core(Generic[AdapterT, HandleT]):
         *,
         default_headers: Mapping[str, str | None] | None = None,
         default_query: Mapping[str, str | None] | None = None,
-        **keywords: Any,
+        **keywords: Unpack[_ViewKeywords],
     ) -> Self:
         """Layer a view's settings while sharing the native client with the root."""
         layer = RequestOptions(extra_headers=default_headers, extra_query=default_query, **keywords)
@@ -981,19 +933,16 @@ class Core(Generic[AdapterT, HandleT]):
         Bytes are the request's attempt; any other body is returned beside it, to build its own attempt.
         """
         verb, target = _checked_raw(method, url)
-        if self._settings.query or (options is not None and options.extra_query):
+        if self._settings.query or (
+            options is not None and options.extra_query is not None and bool(options.extra_query)
+        ):
             base, _, explicit = target.partition("?")
             query = _query(self._settings.query, [explicit], None if options is None else options.extra_query)
             target = f"{base}?{query}" if query else base
         media_type = None
         if (bodies := self._shared.bodies) is not None:
             body, media_type = bodies.raw(body)
-        fixed = self._shared.fixed
-        call = None if options is None else options.extra_headers
-        if self._settings.headers or call:
-            headers = _headers([*fixed], (self._settings.headers,), call, media_type)
-        else:
-            headers = HeadersView(fixed if media_type is None else (*fixed, ("Content-Type", media_type)))
+        headers = self._call_headers([*self._shared.fixed], [], options, media_type=media_type)
         attempt, deferred = _encoded(body, None)
         return build_request(method=verb, url=target, headers=headers, body=attempt), deferred
 
@@ -1003,12 +952,7 @@ class Core(Generic[AdapterT, HandleT]):
             return settings.base_url
         if settings.server is not self._settings.server:
             return _server_url(operation, settings.server)
-        servers = operation.servers
-        if (cached := self._urls.get(id(servers))) is not None and cached[0] is servers:
-            return cached[1]
-        url = _server_url(operation, settings.server)
-        self._urls[id(servers)] = (servers, url)
-        return url
+        return identity_cached(self._urls, operation.servers, lambda _: _server_url(operation, settings.server))
 
     @staticmethod
     def _decoder(operation: OperationPlan[T], response_media_type: str | None) -> ResponseDecoder[T]:
@@ -1023,10 +967,11 @@ class Core(Generic[AdapterT, HandleT]):
             return self._settings
         return layered(self._settings, options, view=False, operation_id=operation_id)
 
-    def _bind_auth(self, call: Call) -> None:
+    def _bind_auth(self, call: Call, request: httpx2.Request) -> None:
         """Select the generated credentials an operation's call places, refusing a required call none authenticates.
 
-        A call with its own Auth places none; one without a satisfied alternative takes the HTTP client's Auth.
+        A call with its own Auth places none; one without a satisfied alternative takes the HTTP client's Auth. A
+        scheme whose position the request fills where a credential parameter goes takes no credential (`_given`).
         """
         operation = call.operation
         assert operation is not None
@@ -1035,11 +980,13 @@ class Core(Generic[AdapterT, HandleT]):
         explicit = call.settings.auth
         if isinstance(explicit, httpx2.Auth):
             return
+        given = _given(operation, request)
         placements: tuple[Placement, ...] | None
         if explicit is None or (credentials := self._shared.credentials) is None:
-            placements = None if security.alternatives and all(security.alternatives) else ()
+            alternatives = security.alternatives
+            placements = None if alternatives and all(unfilled(item, given) for item in alternatives) else ()
         else:
-            placements = credentials.selected(security)
+            placements = credentials.selected(security, given)
         native = self._shared.http_client.auth
         if placements is None and (explicit is None or native is None):
             raise ConfigurationError(field_path=("auth",), reason="missing_credentials", operation_id=call.operation_id)
@@ -1070,14 +1017,14 @@ class Core(Generic[AdapterT, HandleT]):
         if url is None:
             base = self._base(operation, settings)
             path = request.path
-            route = PLACEHOLDER.sub(lambda match: path[match[1]], operation.path) if path else operation.path
+            route = filled(operation.path, path) if path else operation.path
             if (
                 path
                 and ("/." in route or "/%2" in route)
                 and dotted_route(route)
                 and (name := _dot_parameter(operation.path, path)) is not None
             ):
-                raise request_decode_error(operation, ("path", name), ParameterEncodingError(_DOT_CAUSE))
+                raise request_failure(("path", name), operation.operation_id, ParameterEncodingError(_DOT_CAUSE))
             query = self._call_query(request.query, options)
             url = f"{base}{route}{'?' if query else ''}{query}"
         headers = [*self._shared.fixed]
@@ -1101,11 +1048,8 @@ class Core(Generic[AdapterT, HandleT]):
         return build_request(method=operation.method, url=url, headers=prepared, body=attempt), deferred
 
     def _call_query(self, pairs: list[str], options: RequestOptions | None) -> str:
-        """Return a typed call's query: its parameters' pairs, with the layers' names over them when there are any."""
-        call = None if options is None else options.extra_query
-        if not self._settings.query and not call:
-            return "&".join(pairs)
-        return _query(self._settings.query, pairs, call)
+        """Return a typed call's query: its parameters' pairs, with the layers' names over them."""
+        return _query(self._settings.query, pairs, None if options is None else options.extra_query)
 
     def _call_headers(
         self,
@@ -1115,13 +1059,11 @@ class Core(Generic[AdapterT, HandleT]):
         *,
         media_type: str | None,
     ) -> HeadersView:
-        """Return a typed call's headers: the parameters' over the generated ones, then the layers' over those."""
+        """Return a typed call's headers: the generated ones with each layer applied over them in order.
+
+        The client's and views' layer comes first, then the parameters', then the call's extra headers.
+        """
         call = None if options is None else options.extra_headers
-        if not self._settings.headers and not call:
-            generated.extend(params)
-            if media_type is not None:
-                generated.append(("Content-Type", media_type))
-            return HeadersView(generated)
         return _headers(generated, (self._settings.headers, params), call, media_type)
 
     def call_settings(self, options: RequestOptions | None, operation: OperationPlan[object]) -> Settings:
@@ -1136,7 +1078,7 @@ class Core(Generic[AdapterT, HandleT]):
         http_client: object = None,
         credentials: Credentials | None = None,
         protocols: object = None,
-        **keywords: Any,
+        **keywords: Unpack[_RootKeywords],
     ) -> Self:
         """Borrow a mode-correct native client, or create and own one, with the root's settings.
 
@@ -1152,6 +1094,28 @@ class Core(Generic[AdapterT, HandleT]):
         shared.protocols, shared.credentials = protocols, checked
         return cls(shared, settings)
 
+    def _operation_request(  # noqa: PLR0913, PLR0917
+        self,
+        call: Call,
+        operation: OperationPlan[object],
+        arguments: tuple[object, ...],
+        body: object,
+        media_type: str | None,
+        options: RequestOptions | None,
+        response_media_type: str | None,
+    ) -> tuple[httpx2.Request, object]:
+        """Return an operation call's request, keeping on the call the decoder of the response media it accepts."""
+        call.decoder = decoder = self._decoder(operation, response_media_type)
+        return self._prepare(
+            operation,
+            arguments,
+            call.settings,
+            body=body,
+            media_type=media_type,
+            options=options,
+            accept=decoder.accept,
+        )
+
     async def _execute(  # noqa: PLR0913, PLR0917
         self,
         operation: OperationPlan[T],
@@ -1162,79 +1126,42 @@ class Core(Generic[AdapterT, HandleT]):
         options: RequestOptions | None,
         response_media_type: str | None,
     ) -> Response[T]:
-        """Execute one encoded logical call through its retry and redirect policy."""
         settings = self._call_settings(options, operation.operation_id)
         call = Call(settings, operation)
         self._admitted(call)
-        decoder = operation.responses
-
-        def prepare() -> tuple[httpx2.Request, object]:
-            nonlocal decoder
-            decoder = self._decoder(operation, response_media_type)
-            call.decoder = decoder
-            return self._prepare(
-                operation,
-                arguments,
-                call.settings,
-                body=body,
-                media_type=media_type,
-                options=options,
-                accept=decoder.accept,
-            )
 
         async def receive(response: httpx2.Response, info: ResponseInfo) -> Response[T]:
-            received = await self._read(response, info, decoder, call)
+            received = await self._read(response, info, call.decoder, call)
 
-            return decode_response(decoder, info, received, call.operation_id)
+            return cast("Response[T]", decode_response(call.decoder, info, received, call.operation_id))
 
         try:
             if fields:
                 body = operation.bound(body, fields, media_type)
+            prepare = partial(
+                self._operation_request, call, operation, arguments, body, media_type, options, response_media_type
+            )
             result = await self._run(call, body, prepare, receive)
 
         except BaseException as error:  # noqa: BLE001
-            failure = call.stopped(error)
+            failure = call.failure(error)
             raise failure from failure.__cause__
         else:
             return result
 
-    async def _execute_raw(  # noqa: PLR0913
-        self,
-        operation: OperationPlan[object],
-        arguments: tuple[object, ...],
-        *,
-        body: object = UNSET,
-        fields: tuple[object, ...] = (),
-        media_type: str | None = None,
-        options: RequestOptions | None = None,
-        response_media_type: str | None = None,
-        stream: bool = False,
-        _call: Call | None = None,
+    async def _execute_raw(
+        self, operation: OperationPlan[object], arguments: tuple[object, ...], keywords: RawCallKeywords
     ) -> HandleT:
-        """Execute one encoded logical call through its retry and redirect policy.
+        """Execute a raw call with the keywords it was given, reading each one it lacks as its default.
 
-        A helper supplies its prepared call. A response other than a declared success of the response media type
-        raises the call's typed failure before the stream is handed over.
+        The keywords stay a mapping: an extra item a wider mapping type allows is never passed on as a keyword.
         """
-        call = self._raw_call(operation, options, _call)
-        call.handing_off = stream
+        body, fields, media_type = keywords.get("body", UNSET), keywords.get("fields", ()), keywords.get("media_type")
+        options, response_media_type = keywords.get("options"), keywords.get("response_media_type")
+        stream, prepared = keywords.get("stream", False), keywords.get("_call")
+        call = self._raw_call(operation, options, prepared)
         self._admitted(call)
-        decoder = operation.responses
         result: HandleT | None = None
-
-        def prepare() -> tuple[httpx2.Request, object]:
-            nonlocal decoder
-            decoder = self._decoder(operation, response_media_type)
-            call.decoder = decoder
-            return self._prepare(
-                operation,
-                arguments,
-                call.settings,
-                body=body,
-                media_type=media_type,
-                options=options,
-                accept=decoder.accept,
-            )
 
         async def receive(response: httpx2.Response, info: ResponseInfo) -> HandleT:
             return await self._raw_response(response, info, call, stream=stream)
@@ -1242,16 +1169,19 @@ class Core(Generic[AdapterT, HandleT]):
         try:
             if fields:
                 body = operation.bound(body, fields, media_type)
+            prepare = partial(
+                self._operation_request, call, operation, arguments, body, media_type, options, response_media_type
+            )
             result = await self._run(call, body, prepare, receive)
 
-            if _call is not None:
+            if prepared is not None:
                 await settled(result)
-                decoder.streamed(result.info)
+                call.decoder.streamed(result.info)
 
             if stream:
                 call.handoff()
         except BaseException as error:  # noqa: BLE001
-            failure = call.stopped(error)
+            failure = call.failure(error)
             if result is not None:
                 await released(result, failure)
             raise failure from failure.__cause__
@@ -1261,21 +1191,16 @@ class Core(Generic[AdapterT, HandleT]):
     async def _request_raw(
         self, method: str, url: str, *, body: object, options: RequestOptions | None, stream: bool
     ) -> HandleT:
-        """Execute an unbound raw call with the same resource and retry ownership."""
         call = Call(self._call_settings(options, None))
-        call.handing_off = stream
         self._admitted(call)
 
         async def receive(response: httpx2.Response, info: ResponseInfo) -> HandleT:
             return await self._raw_response(response, info, call, stream=stream)
 
-        def prepare() -> tuple[httpx2.Request, object]:
-            return self._raw_prepared(method, url, body, options)
-
         try:
-            result = await self._run(call, body, prepare, receive)
+            result = await self._run(call, body, partial(self._raw_prepared, method, url, body, options), receive)
         except BaseException as error:  # noqa: BLE001
-            failure = call.stopped(error)
+            failure = call.failure(error)
             raise failure from failure.__cause__
         if stream:
             call.handoff()
@@ -1296,10 +1221,10 @@ class Core(Generic[AdapterT, HandleT]):
             entry = None if bodies is None else bodies.capture(body)
 
             call.bind()
-            if call.operation is not None and call.operation.security is not None:
-                self._bind_auth(call)
-
             request, deferred = prepare()
+            if call.operation is not None and call.operation.security is not None:
+                self._bind_auth(call, request)
+
             request = call.prepared(request)
             request, coding = _compressed(call, request, deferred, self._shared.request_coding)
 
@@ -1323,7 +1248,7 @@ class Core(Generic[AdapterT, HandleT]):
             raise
         return result
 
-    async def _exchange(  # noqa: PLR0915
+    async def _exchange(
         self,
         original: httpx2.Request,
         source: BodySource | None,
@@ -1341,7 +1266,6 @@ class Core(Generic[AdapterT, HandleT]):
             info: ResponseInfo | None = None
             failure: BaseException | None = None
             sends_before = call.sends
-            call.response_transferred = False
             try:
                 encoded = request_body(original)
                 attempt: SyncContent | AsyncContent | EncodedAttempt | None = encoded
@@ -1367,7 +1291,7 @@ class Core(Generic[AdapterT, HandleT]):
                     raise _failed_send(error, outgoing, call, self._shared.http_client.event_hooks) from None
                 call.redirects_followed = _redirects(response)
                 info = self._response_info(response, call.request_id_header, call)
-                call.received(info)
+                call.received()
                 planned = _status_plan(info, source, call)
                 if planned is None:
                     result = await receive(response, info)
@@ -1381,21 +1305,19 @@ class Core(Generic[AdapterT, HandleT]):
             except BaseException as error:  # noqa: BLE001
                 failure = self._failure(error, call)
                 if isinstance(failure, SDKError) and info is not None:
-                    failure.info = info
+                    _ = failure.with_info(info)
                 if response is not None and not call.response_transferred:
                     await self._close_response(response, call, failure)
                 if not is_transport(failure) or call.sends == sends_before:
-                    failure = call.stopped(failure)
+                    failure = call.failure(failure)
                     raise failure from failure.__cause__
                 planned = call.retry(None, failure, replayable=source is None or source.replayable)
                 if planned is None:
-                    failure = call.stopped(failure)
+                    failure = call.failure(failure)
                     raise failure from failure.__cause__
-            call.last_failure = failure
             call.resending(failure)
             await self._sleep_until(call, planned.not_before)
             call.resending(failure)
-            call.restart()
 
     async def _raw_response(
         self, response: httpx2.Response, info: ResponseInfo, call: Call, *, stream: bool
@@ -1461,11 +1383,21 @@ def _credentials(credentials: Credentials | None, settings: Settings, http_clien
     return credentials
 
 
-def _bound_fields(operation: OperationPlan[object], call: CallKeywords) -> CallKeywords:
-    """Bind a call's body fields into its body now, before a block sends it."""
-    if fields := call.pop("fields", ()):
-        call["body"] = operation.bound(call.get("body", UNSET), fields, call.get("media_type"))
-    return call
+def _streaming(operation: OperationPlan[object], call: CallKeywords) -> RawCallKeywords:
+    """Return the keywords of a streaming raw call, binding the call's body fields into its body now.
+
+    The block a call makes sends it later; its arguments bind before that, so a binding error raises at once.
+    """
+    body, media_type = call.get("body", UNSET), call.get("media_type")
+    if fields := call.get("fields", ()):
+        body = operation.bound(body, fields, media_type)
+    return {
+        "body": body,
+        "media_type": media_type,
+        "options": call.get("options"),
+        "response_media_type": call.get("response_media_type"),
+        "stream": True,
+    }
 
 
 @contextmanager
@@ -1522,7 +1454,7 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
         A helper supplies its prepared call. A response other than a declared success of the response media type
         raises the call's typed failure before the stream is handed over.
         """
-        return run_sync(self._execute_raw(operation, arguments, **call))
+        return run_sync(self._execute_raw(operation, arguments, call))
 
     def stream(
         self, operation: OperationPlan[object], arguments: tuple[object, ...], **call: Unpack[CallKeywords]
@@ -1531,7 +1463,8 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
 
         The call's arguments bind when the block is made, before it sends anything.
         """
-        return _streamed(partial(self.execute_raw, operation, arguments, **_bound_fields(operation, call), stream=True))
+        keywords = _streaming(operation, call)
+        return _streamed(lambda: run_sync(self._execute_raw(operation, arguments, keywords)))
 
     def request_raw(
         self,
@@ -1569,23 +1502,26 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
         if shared.created:
             try:
                 with ExitStack() as closing:
-                    closing.callback(shared.http_client.close)
+                    _ = closing.callback(shared.http_client.close)
                     for close in tuple(shared.sockets):
-                        closing.callback(close)
+                        _ = closing.callback(close)
             except Exception as error:  # noqa: BLE001
                 raise SDKError(reason="close_failed", cause=error) from None
 
     @classmethod
+    @override
     def _native(cls, http_client: object) -> httpx2.Client | None:
         if http_client is None:
             return native_client()
         return http_client if isinstance(http_client, httpx2.Client) else None
 
     @staticmethod
+    @override
     async def _opened(source: BodySource) -> tuple[SyncContent, _Replayed]:
         attempt = source.open()
         return attempt, _Replayed(attempt, source)
 
+    @override
     async def _sent(
         self, outgoing: httpx2.Request, call: Call, source: BodySource | None, *, follow: bool | None
     ) -> httpx2.Response:
@@ -1603,6 +1539,7 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
         )
 
     @staticmethod
+    @override
     async def _read(
         response: httpx2.Response, info: ResponseInfo, decoder: ResponseDecoder[object], call: LogicalCallContext
     ) -> ReceivedBody:
@@ -1617,6 +1554,7 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
         return received
 
     @staticmethod
+    @override
     async def _close_response(response: httpx2.Response, call: Call, error: BaseException | None = None) -> None:
         raised = None
         try:
@@ -1627,13 +1565,16 @@ class ClientCore(Core["httpx2.Client", "RawResponse"]):
             raise raised
 
     @staticmethod
+    @override
     async def _close_body(owner: BodyEntry, call: Call, error: BaseException | None = None) -> None:
         _close_failed(owner.close(), call, error)
 
     @staticmethod
+    @override
     async def _sleep_until(call: Call, not_before: float) -> None:
         call.sleep_until(not_before)
 
+    @override
     def _handle(self, response: httpx2.Response, info: ResponseInfo, call: Call) -> RawResponse:
         return RawResponse(
             info,
@@ -1677,7 +1618,7 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
         A helper supplies its prepared call. A response other than a declared success of the response media type
         raises the call's typed failure before the stream is handed over.
         """
-        return await self._execute_raw(operation, arguments, **call)
+        return await self._execute_raw(operation, arguments, call)
 
     def stream(
         self, operation: OperationPlan[object], arguments: tuple[object, ...], **call: Unpack[CallKeywords]
@@ -1686,9 +1627,8 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
 
         The call's arguments bind when the block is made, before it sends anything.
         """
-        return _astreamed(
-            partial(self.execute_raw, operation, arguments, **_bound_fields(operation, call), stream=True)
-        )
+        keywords = _streaming(operation, call)
+        return _astreamed(lambda: self._execute_raw(operation, arguments, keywords))
 
     async def request_raw(
         self,
@@ -1726,16 +1666,19 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
                 raise SDKError(reason="close_failed", cause=error) from None
 
     @classmethod
+    @override
     def _native(cls, http_client: object) -> httpx2.AsyncClient | None:
         if http_client is None:
             return native_async_client()
         return http_client if isinstance(http_client, httpx2.AsyncClient) else None
 
     @staticmethod
+    @override
     async def _opened(source: BodySource) -> tuple[AsyncContent, _AsyncReplayed]:
         attempt = await source.aopen()
         return attempt, _AsyncReplayed(attempt, source)
 
+    @override
     async def _sent(
         self, outgoing: httpx2.Request, call: Call, source: BodySource | None, *, follow: bool | None
     ) -> httpx2.Response:
@@ -1753,6 +1696,7 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
         )
 
     @staticmethod
+    @override
     async def _read(
         response: httpx2.Response, info: ResponseInfo, decoder: ResponseDecoder[object], call: LogicalCallContext
     ) -> ReceivedBody:
@@ -1767,6 +1711,7 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
         return received
 
     @staticmethod
+    @override
     async def _close_response(response: httpx2.Response, call: Call, error: BaseException | None = None) -> None:
         raised = None
         try:
@@ -1777,13 +1722,19 @@ class AsyncClientCore(Core["httpx2.AsyncClient", "AsyncRawResponse"]):
             raise raised
 
     @staticmethod
+    @override
     async def _close_body(owner: BodyEntry, call: Call, error: BaseException | None = None) -> None:
-        await call.cleanup(partial(_aclose_body, owner, call, error), error=error)
+        async def close() -> None:
+            _close_failed(await owner.aclose(), call, error)
+
+        await call.cleanup(close, error=error)
 
     @staticmethod
+    @override
     async def _sleep_until(call: Call, not_before: float) -> None:
         await call.asleep_until(not_before)
 
+    @override
     def _handle(self, response: httpx2.Response, info: ResponseInfo, call: Call) -> AsyncRawResponse:
         return AsyncRawResponse(
             info,

@@ -1,0 +1,21 @@
+tests/test_new.py
+tests/main/test_payload_validation.py
+tests/main/test_shape_families.py::TestNew::test_async_method
+tests/main/test_shape_families.py::TestNew::test_method
+tests/main/test_shape_families.py::test_async
+tests/main/test_shape_families.py::test_default_output_differences_are_frozen
+tests/main/test_shape_families.py::test_new
+{
+  "fast": {
+    "tests/test_new.py": 500
+  },
+  "files": {
+    "tests/test_new.py": 500
+  },
+  "nodes": {},
+  "provenance": {
+    "run_id": "42",
+    "sha": "abc123"
+  },
+  "slow": {}
+}

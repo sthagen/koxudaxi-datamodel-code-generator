@@ -20,7 +20,6 @@ from tests.conftest import (
     assert_output,
     assert_warnings_contain,
     assert_warnings_do_not_contain,
-    create_assert_file_content,
 )
 from tests.main.conftest import (
     BACKEND_GOLDEN_CASES,
@@ -30,13 +29,9 @@ from tests.main.conftest import (
     run_generate_file_and_assert,
     run_main_and_assert,
 )
-from tests.main.jsonschema.conftest import EXPECTED_JSON_SCHEMA_PATH
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-assert_file_content = create_assert_file_content(EXPECTED_JSON_SCHEMA_PATH)
 
 
 def test_serialized_decimal_defaults_warn_without_changing_output(output_file: Path) -> None:
@@ -47,8 +42,6 @@ def test_serialized_decimal_defaults_warn_without_changing_output(output_file: P
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/serialized.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -60,19 +53,15 @@ def test_serialized_decimal_defaults_warn_without_changing_output(output_file: P
 
     assert_output(
         "".join(f"{warning.message}\n" for warning in recorded_warnings if warning.category is DefaultValueTypeWarning),
-        EXPECTED_JSON_SCHEMA_PATH / "serialized_decimal_defaults" / "compatibility_warning.txt",
+        name="serialized_decimal_defaults",
     )
 
 
 @pytest.mark.parametrize(
-    ("output_model_type", "expected_name"),
+    "output_model_type",
     [
-        *BACKEND_GOLDEN_CASES,
-        pytest.param(
-            DataModelType.PydanticV2Dataclass.value,
-            "pydantic_v2_dataclass",
-            id="pydantic-v2-dataclass",
-        ),
+        *(pytest.param(param.values[0], id=param.id, marks=param.marks) for param in BACKEND_GOLDEN_CASES),
+        pytest.param(DataModelType.PydanticV2Dataclass.value, id="pydantic-v2-dataclass"),
     ],
 )
 @pytest.mark.cli_doc(
@@ -82,20 +71,31 @@ def test_serialized_decimal_defaults_warn_without_changing_output(output_file: P
 The `--deserialize-default-values` option accepts an explicit list of generated value types. For example,
 `--deserialize-default-values decimal` emits a direct Decimal field's valid string default as a `Decimal` value,
 while `--deserialize-default-values enum` emits matching scalar and list defaults as enum members. Defaults that
-cannot be deserialized remain serialized so the generated module stays importable.""",
+cannot be deserialized remain serialized so the generated module stays importable.
+
+`--deserialize-default-values model` is for `dataclasses.dataclass` output. A dataclass does not validate its
+defaults, so a default holding objects for generated models is written as those models at every depth, in lists,
+tuples and maps and in the fields of a model:
+`stops: list[Address] = field(default_factory=lambda: [Address(city='Tokyo')])`. Selected beside it, `decimal` and
+`enum` deserialize the values of every list, tuple, set and map default at every depth too, also one that holds no
+model (a `dict[str, Level]` default `{'a': 2}` gives `{'a': Level.integer_2}`). Without `model` only a default that is
+one object for the field's model is built, and the fields of that object keep their JSON values, enum and decimal values
+included. A default holding an object that builds no model or more than one, or a model the field's module does not
+name, is written as without `model`. Pydantic, msgspec and TypedDict output are not changed.""",
     input_schema="jsonschema/serialized_decimal_defaults.json",
     cli_args=["--deserialize-default-values", "decimal", "--target-python-version", "3.10"],
     model_outputs={
-        "pydantic_v2": "main/jsonschema/serialized_decimal_defaults/pydantic_v2_BaseModel.py",
-        "pydantic_v2.dataclass": "main/jsonschema/serialized_decimal_defaults/pydantic_v2_dataclass.py",
-        "dataclass": "main/jsonschema/serialized_decimal_defaults/dataclasses_dataclass.py",
-        "typeddict": "main/jsonschema/serialized_decimal_defaults/typing_TypedDict.py",
-        "msgspec": "main/jsonschema/serialized_decimal_defaults/msgspec_Struct.py",
+        "pydantic_v2": "main/jsonschema/serialized_decimal_defaults/deserialize_decimal_defaults[pydantic-v2].py",
+        "pydantic_v2.dataclass": (
+            "main/jsonschema/serialized_decimal_defaults/deserialize_decimal_defaults[pydantic-v2-dataclass].py"
+        ),
+        "dataclass": "main/jsonschema/serialized_decimal_defaults/deserialize_decimal_defaults[dataclass].py",
+        "typeddict": "main/jsonschema/serialized_decimal_defaults/deserialize_decimal_defaults[typed-dict].py",
+        "msgspec": "main/jsonschema/serialized_decimal_defaults/deserialize_decimal_defaults[msgspec].py",
     },
 )
 def test_deserialize_decimal_defaults(
     output_model_type: str,
-    expected_name: str,
     output_file: Path,
 ) -> None:
     """Deserialize valid Decimal defaults without making invalid defaults break imports."""
@@ -105,8 +105,6 @@ def test_deserialize_decimal_defaults(
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file=f"serialized_decimal_defaults/{expected_name}.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -139,8 +137,6 @@ def test_serialized_decimal_defaults_disable_warnings(output_file: Path) -> None
         input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="serialized_decimal_defaults/serialized.py",
         extra_args=[
             *BACKEND_GOLDEN_TARGET_ARGS,
             "--disable-timestamp",
@@ -160,8 +156,6 @@ def test_deserialize_decimal_defaults_respects_type_mapping(output_file: Path) -
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/type_mapping_string.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -190,8 +184,6 @@ def test_deserialize_decimal_defaults_respects_type_override(output_file: Path) 
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/type_override.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -224,8 +216,6 @@ def test_deserialize_decimal_defaults_scalar_scope(output_file: Path) -> None:
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_default_scope.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/scalar_scope.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -266,8 +256,6 @@ def test_deserialize_decimal_defaults_ignores_collapsed_root_models(
             input_path=JSON_SCHEMA_DATA_PATH / "collapse_root_models_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/collapse_root_models.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -298,8 +286,6 @@ def test_deserialize_decimal_defaults_type_alias(output_file: Path) -> None:
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_default_alias.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/type_alias.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -327,8 +313,6 @@ def test_deserialize_decimal_defaults_condecimal_collision(output_file: Path) ->
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_default_condecimal_collision.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/condecimal_collision.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -357,8 +341,6 @@ def test_condecimal_constraints_alias_decimal_without_defaults(output_file: Path
         input_path=JSON_SCHEMA_DATA_PATH / "condecimal_decimal_collision_no_default.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="serialized_decimal_defaults/condecimal_collision_no_default.py",
         extra_args=[
             *BACKEND_GOLDEN_TARGET_ARGS,
             "--disable-timestamp",
@@ -378,8 +360,6 @@ def test_deserialize_decimal_defaults_with_decimal_multiple_of(output_file: Path
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_default_multiple_of.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/multiple_of.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -408,8 +388,6 @@ def test_deserialize_decimal_defaults_reuses_existing_alias(alias_source: str, o
             input_path=JSON_SCHEMA_DATA_PATH / f"serialized_decimal_default_alias_from_{alias_source}.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file=f"serialized_decimal_defaults/alias_from_{alias_source}.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -440,8 +418,6 @@ def test_deserialize_decimal_defaults_preserves_python_decimal_override(output_f
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type=InputFileType.JsonSchema,
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/python_decimal_override.py",
             target_python_version=PythonVersion.PY_310,
             disable_timestamp=True,
             formatters=[Formatter.BUILTIN],
@@ -476,8 +452,6 @@ def test_native_decimal_default_override_resolves_field_collision(
             input_path=JSON_SCHEMA_DATA_PATH / "native_decimal_default_constrained.json",
             output_path=output_file,
             input_file_type=InputFileType.JsonSchema,
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/native_override_constrained.py",
             target_python_version=PythonVersion.PY_310,
             disable_timestamp=True,
             formatters=[Formatter.BUILTIN],
@@ -502,8 +476,6 @@ def test_deserialize_decimal_defaults_respects_import_override(output_file: Path
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/import_override.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -532,8 +504,6 @@ def test_deserialize_decimal_defaults_bounded_warning(output_file: Path) -> None
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_default_collision.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="serialized_decimal_defaults/bounded_warning.py",
             extra_args=[
                 *BACKEND_GOLDEN_TARGET_ARGS,
                 "--disable-timestamp",
@@ -556,17 +526,15 @@ def test_deserialize_decimal_defaults_bounded_warning(output_file: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("deserialize_args", "expected_name", "warning_fragment"),
+    ("deserialize_args", "warning_fragment"),
     [
         pytest.param(
             (),
-            "preset_standard",
             "1 Decimal default value could not be deserialized",
             id="preset",
         ),
         pytest.param(
             ("--no-deserialize-default-values",),
-            "preset_no_deserialize",
             "2 Decimal default values were emitted as serialized data instead of Decimal",
             id="explicit-no",
             marks=pytest.mark.cli_doc(
@@ -585,7 +553,7 @@ match the generated Python type.""",
                     "--formatters",
                     "builtin",
                 ],
-                golden_output="jsonschema/serialized_decimal_defaults/preset_no_deserialize.py",
+                golden_output="jsonschema/serialized_decimal_defaults/preset[explicit-no].py",
                 related_options=["--deserialize-default-values", "--preset"],
             ),
         ),
@@ -593,7 +561,6 @@ match the generated Python type.""",
 )
 def test_serialized_decimal_defaults_preset(
     deserialize_args: tuple[str, ...],
-    expected_name: str,
     warning_fragment: str,
     output_file: Path,
 ) -> None:
@@ -604,8 +571,6 @@ def test_serialized_decimal_defaults_preset(
             input_path=JSON_SCHEMA_DATA_PATH / "serialized_decimal_defaults.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file=f"serialized_decimal_defaults/{expected_name}.py",
             extra_args=[
                 "--preset",
                 "standard-py310-20260826",

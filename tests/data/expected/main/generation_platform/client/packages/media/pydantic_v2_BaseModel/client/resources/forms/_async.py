@@ -12,12 +12,31 @@ from typing import Any, Literal, overload
 import models
 from typing_extensions import Never
 
-from ... import _operations
+from ..._operations import (
+    OPERATION_0,
+    OPERATION_1,
+    OPERATION_2,
+    OPERATION_3,
+    OPERATION_4,
+    OPERATION_5,
+    OPERATION_6,
+    OPERATION_7,
+    OPERATION_8,
+    OPERATION_9,
+    OPERATION_10,
+    OPERATION_11,
+    OPERATION_12,
+    OPERATION_15,
+    OPERATION_16,
+    OPERATION_17,
+    OPERATION_18,
+    OPERATION_19,
+)
 from ..._runtime.client.client import AsyncClientCore
 from ...bodies import AsyncMultipartBody, FormData, MultipartData
-from ...model_codecs import JSONValue
 from ...options import UNSET, RequestOptions
 from ...responses import AsyncRawResponse, Response
+from ...types import JSONValue
 from ...types.forms import (
     ReadPartsResponse,
     ReadProfileResponse,
@@ -45,6 +64,7 @@ class AsyncFormsResource:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -65,7 +85,7 @@ class AsyncFormsResource:
     async def submit_form(
         self,
         *,
-        body: models.FieldFormsPostRequest,
+        body: models.FormsPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         response_media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
@@ -73,32 +93,36 @@ class AsyncFormsResource:
         """
         Call POST /forms.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_0,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_0,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def submit_profile(
         self,
         *,
-        body: models.FieldProfilesPostRequest,
+        body: models.ProfilesPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> SubmitProfileResponse:
         """
         Call POST /profiles.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_1,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_1,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def read_profile(
         self,
@@ -109,30 +133,34 @@ class AsyncFormsResource:
         """
         Call GET /profiles.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_2,
-            (),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_2,
+                (),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def submit_anything(
         self,
         *,
-        body: models.FieldAnythingPostRequest,
+        body: models.AnythingPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> SubmitAnythingResponse:
         """
         Call POST /anything.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_3,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_3,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_parts(
         self,
@@ -144,13 +172,15 @@ class AsyncFormsResource:
         """
         Call POST /attachments.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_4,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_4,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     @overload
     async def read_parts(
@@ -172,22 +202,26 @@ class AsyncFormsResource:
         *,
         response_media_type: Literal['multipart/form-data'],
         options: RequestOptions | None = None,
-    ) -> models.FieldAttachmentsGetResponse: ...
+    ) -> models.AttachmentsGetResponse: ...
     async def read_parts(
         self,
         *,
-        response_media_type: Literal['multipart/mixed', 'multipart/form-data'] | None = None,
+        response_media_type: (
+            Literal['multipart/mixed', 'multipart/form-data'] | None
+        ) = None,
         options: RequestOptions | None = None,
     ) -> ReadPartsResponse:
         """
         Call GET /attachments.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_5,
-            (),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_5,
+                (),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def submit_pairs(
         self,
@@ -200,14 +234,16 @@ class AsyncFormsResource:
         """
         Call POST /pairs.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_6,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_6,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def submit_upload(
         self,
@@ -219,13 +255,15 @@ class AsyncFormsResource:
         """
         Call POST /uploads.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_7,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_7,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def read_upload(
         self,
@@ -236,12 +274,14 @@ class AsyncFormsResource:
         """
         Call GET /uploads.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_8,
-            (),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_8,
+                (),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     @overload
     async def submit_avatar(
@@ -277,13 +317,15 @@ class AsyncFormsResource:
         """
         Call POST /avatars.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_9,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_9,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_scans(
         self,
@@ -295,13 +337,15 @@ class AsyncFormsResource:
         """
         Call POST /scans.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_10,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_10,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_photos(
         self,
@@ -313,13 +357,15 @@ class AsyncFormsResource:
         """
         Call POST /photos.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_11,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_11,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_labels(
         self,
@@ -331,31 +377,35 @@ class AsyncFormsResource:
         """
         Call POST /labels.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_12,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_12,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_search(
         self,
         *,
-        body: models.FieldSearchesPostRequest,
+        body: models.SearchesPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
     ) -> SubmitSearchResponse:
         """
         Call POST /searches.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_15,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_15,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_cover(
         self,
@@ -367,49 +417,55 @@ class AsyncFormsResource:
         """
         Call POST /covers.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_16,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_16,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_card(
         self,
         *,
-        body: models.FieldCardsPostRequest,
+        body: models.CardsPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> SubmitCardResponse:
         """
         Call POST /cards.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_17,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_17,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_stickers(
         self,
         *,
-        body: models.FieldStickersPostRequest,
+        body: models.StickersPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> SubmitStickersResponse:
         """
         Call POST /stickers.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_18,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_18,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     async def submit_album(
         self,
@@ -421,13 +477,15 @@ class AsyncFormsResource:
         """
         Call POST /albums.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_19,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_19,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
 
 class AsyncFormsWithResponse:
@@ -435,12 +493,13 @@ class AsyncFormsWithResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def submit_form(
         self,
         *,
-        body: models.FieldFormsPostRequest,
+        body: models.FormsPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         response_media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
@@ -449,7 +508,7 @@ class AsyncFormsWithResponse:
         Call POST /forms.
         """
         return await self._core.execute(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (),
             body=body,
             media_type=media_type,
@@ -460,7 +519,7 @@ class AsyncFormsWithResponse:
     async def submit_profile(
         self,
         *,
-        body: models.FieldProfilesPostRequest,
+        body: models.ProfilesPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[SubmitProfileResponse]:
@@ -468,7 +527,7 @@ class AsyncFormsWithResponse:
         Call POST /profiles.
         """
         return await self._core.execute(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (),
             body=body,
             media_type=media_type,
@@ -485,7 +544,7 @@ class AsyncFormsWithResponse:
         Call GET /profiles.
         """
         return await self._core.execute(
-            _operations.OPERATION_2,
+            OPERATION_2,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -494,7 +553,7 @@ class AsyncFormsWithResponse:
     async def submit_anything(
         self,
         *,
-        body: models.FieldAnythingPostRequest,
+        body: models.AnythingPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[SubmitAnythingResponse]:
@@ -502,7 +561,7 @@ class AsyncFormsWithResponse:
         Call POST /anything.
         """
         return await self._core.execute(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (),
             body=body,
             media_type=media_type,
@@ -520,7 +579,7 @@ class AsyncFormsWithResponse:
         Call POST /attachments.
         """
         return await self._core.execute(
-            _operations.OPERATION_4,
+            OPERATION_4,
             (),
             body=body,
             media_type=media_type,
@@ -547,18 +606,20 @@ class AsyncFormsWithResponse:
         *,
         response_media_type: Literal['multipart/form-data'],
         options: RequestOptions | None = None,
-    ) -> Response[models.FieldAttachmentsGetResponse]: ...
+    ) -> Response[models.AttachmentsGetResponse]: ...
     async def read_parts(
         self,
         *,
-        response_media_type: Literal['multipart/mixed', 'multipart/form-data'] | None = None,
+        response_media_type: (
+            Literal['multipart/mixed', 'multipart/form-data'] | None
+        ) = None,
         options: RequestOptions | None = None,
     ) -> Response[ReadPartsResponse]:
         """
         Call GET /attachments.
         """
         return await self._core.execute(
-            _operations.OPERATION_5,
+            OPERATION_5,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -576,7 +637,7 @@ class AsyncFormsWithResponse:
         Call POST /pairs.
         """
         return await self._core.execute(
-            _operations.OPERATION_6,
+            OPERATION_6,
             (),
             body=body,
             media_type=media_type,
@@ -595,7 +656,7 @@ class AsyncFormsWithResponse:
         Call POST /uploads.
         """
         return await self._core.execute(
-            _operations.OPERATION_7,
+            OPERATION_7,
             (),
             body=body,
             media_type=media_type,
@@ -612,7 +673,7 @@ class AsyncFormsWithResponse:
         Call GET /uploads.
         """
         return await self._core.execute(
-            _operations.OPERATION_8,
+            OPERATION_8,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -653,7 +714,7 @@ class AsyncFormsWithResponse:
         Call POST /avatars.
         """
         return await self._core.execute(
-            _operations.OPERATION_9,
+            OPERATION_9,
             (),
             body=body,
             media_type=media_type,
@@ -671,7 +732,7 @@ class AsyncFormsWithResponse:
         Call POST /scans.
         """
         return await self._core.execute(
-            _operations.OPERATION_10,
+            OPERATION_10,
             (),
             body=body,
             media_type=media_type,
@@ -689,7 +750,7 @@ class AsyncFormsWithResponse:
         Call POST /photos.
         """
         return await self._core.execute(
-            _operations.OPERATION_11,
+            OPERATION_11,
             (),
             body=body,
             media_type=media_type,
@@ -707,7 +768,7 @@ class AsyncFormsWithResponse:
         Call POST /labels.
         """
         return await self._core.execute(
-            _operations.OPERATION_12,
+            OPERATION_12,
             (),
             body=body,
             media_type=media_type,
@@ -717,7 +778,7 @@ class AsyncFormsWithResponse:
     async def submit_search(
         self,
         *,
-        body: models.FieldSearchesPostRequest,
+        body: models.SearchesPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[SubmitSearchResponse]:
@@ -725,7 +786,7 @@ class AsyncFormsWithResponse:
         Call POST /searches.
         """
         return await self._core.execute(
-            _operations.OPERATION_15,
+            OPERATION_15,
             (),
             body=body,
             media_type=media_type,
@@ -743,7 +804,7 @@ class AsyncFormsWithResponse:
         Call POST /covers.
         """
         return await self._core.execute(
-            _operations.OPERATION_16,
+            OPERATION_16,
             (),
             body=body,
             media_type=media_type,
@@ -753,7 +814,7 @@ class AsyncFormsWithResponse:
     async def submit_card(
         self,
         *,
-        body: models.FieldCardsPostRequest,
+        body: models.CardsPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[SubmitCardResponse]:
@@ -761,7 +822,7 @@ class AsyncFormsWithResponse:
         Call POST /cards.
         """
         return await self._core.execute(
-            _operations.OPERATION_17,
+            OPERATION_17,
             (),
             body=body,
             media_type=media_type,
@@ -771,7 +832,7 @@ class AsyncFormsWithResponse:
     async def submit_stickers(
         self,
         *,
-        body: models.FieldStickersPostRequest,
+        body: models.StickersPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[SubmitStickersResponse]:
@@ -779,7 +840,7 @@ class AsyncFormsWithResponse:
         Call POST /stickers.
         """
         return await self._core.execute(
-            _operations.OPERATION_18,
+            OPERATION_18,
             (),
             body=body,
             media_type=media_type,
@@ -797,7 +858,7 @@ class AsyncFormsWithResponse:
         Call POST /albums.
         """
         return await self._core.execute(
-            _operations.OPERATION_19,
+            OPERATION_19,
             (),
             body=body,
             media_type=media_type,
@@ -810,12 +871,13 @@ class AsyncFormsWithRawResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def submit_form(
         self,
         *,
-        body: models.FieldFormsPostRequest,
+        body: models.FormsPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         response_media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
@@ -824,7 +886,7 @@ class AsyncFormsWithRawResponse:
         Call POST /forms.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (),
             body=body,
             media_type=media_type,
@@ -835,7 +897,7 @@ class AsyncFormsWithRawResponse:
     async def submit_profile(
         self,
         *,
-        body: models.FieldProfilesPostRequest,
+        body: models.ProfilesPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -843,7 +905,7 @@ class AsyncFormsWithRawResponse:
         Call POST /profiles.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (),
             body=body,
             media_type=media_type,
@@ -860,7 +922,7 @@ class AsyncFormsWithRawResponse:
         Call GET /profiles.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_2,
+            OPERATION_2,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -869,7 +931,7 @@ class AsyncFormsWithRawResponse:
     async def submit_anything(
         self,
         *,
-        body: models.FieldAnythingPostRequest,
+        body: models.AnythingPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -877,7 +939,7 @@ class AsyncFormsWithRawResponse:
         Call POST /anything.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (),
             body=body,
             media_type=media_type,
@@ -895,7 +957,7 @@ class AsyncFormsWithRawResponse:
         Call POST /attachments.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_4,
+            OPERATION_4,
             (),
             body=body,
             media_type=media_type,
@@ -905,14 +967,16 @@ class AsyncFormsWithRawResponse:
     async def read_parts(
         self,
         *,
-        response_media_type: Literal['multipart/mixed', 'multipart/form-data'] | None = None,
+        response_media_type: (
+            Literal['multipart/mixed', 'multipart/form-data'] | None
+        ) = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
         """
         Call GET /attachments.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_5,
+            OPERATION_5,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -930,7 +994,7 @@ class AsyncFormsWithRawResponse:
         Call POST /pairs.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_6,
+            OPERATION_6,
             (),
             body=body,
             media_type=media_type,
@@ -949,7 +1013,7 @@ class AsyncFormsWithRawResponse:
         Call POST /uploads.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_7,
+            OPERATION_7,
             (),
             body=body,
             media_type=media_type,
@@ -966,7 +1030,7 @@ class AsyncFormsWithRawResponse:
         Call GET /uploads.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_8,
+            OPERATION_8,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -1007,7 +1071,7 @@ class AsyncFormsWithRawResponse:
         Call POST /avatars.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_9,
+            OPERATION_9,
             (),
             body=body,
             media_type=media_type,
@@ -1025,7 +1089,7 @@ class AsyncFormsWithRawResponse:
         Call POST /scans.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_10,
+            OPERATION_10,
             (),
             body=body,
             media_type=media_type,
@@ -1043,7 +1107,7 @@ class AsyncFormsWithRawResponse:
         Call POST /photos.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_11,
+            OPERATION_11,
             (),
             body=body,
             media_type=media_type,
@@ -1061,7 +1125,7 @@ class AsyncFormsWithRawResponse:
         Call POST /labels.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_12,
+            OPERATION_12,
             (),
             body=body,
             media_type=media_type,
@@ -1071,7 +1135,7 @@ class AsyncFormsWithRawResponse:
     async def submit_search(
         self,
         *,
-        body: models.FieldSearchesPostRequest,
+        body: models.SearchesPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -1079,7 +1143,7 @@ class AsyncFormsWithRawResponse:
         Call POST /searches.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_15,
+            OPERATION_15,
             (),
             body=body,
             media_type=media_type,
@@ -1097,7 +1161,7 @@ class AsyncFormsWithRawResponse:
         Call POST /covers.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_16,
+            OPERATION_16,
             (),
             body=body,
             media_type=media_type,
@@ -1107,7 +1171,7 @@ class AsyncFormsWithRawResponse:
     async def submit_card(
         self,
         *,
-        body: models.FieldCardsPostRequest,
+        body: models.CardsPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -1115,7 +1179,7 @@ class AsyncFormsWithRawResponse:
         Call POST /cards.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_17,
+            OPERATION_17,
             (),
             body=body,
             media_type=media_type,
@@ -1125,7 +1189,7 @@ class AsyncFormsWithRawResponse:
     async def submit_stickers(
         self,
         *,
-        body: models.FieldStickersPostRequest,
+        body: models.StickersPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -1133,7 +1197,7 @@ class AsyncFormsWithRawResponse:
         Call POST /stickers.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_18,
+            OPERATION_18,
             (),
             body=body,
             media_type=media_type,
@@ -1151,7 +1215,7 @@ class AsyncFormsWithRawResponse:
         Call POST /albums.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_19,
+            OPERATION_19,
             (),
             body=body,
             media_type=media_type,
@@ -1164,12 +1228,13 @@ class AsyncFormsWithStreamingResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     def submit_form(
         self,
         *,
-        body: models.FieldFormsPostRequest,
+        body: models.FormsPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         response_media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
@@ -1178,7 +1243,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /forms.
         """
         return self._core.stream(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (),
             body=body,
             media_type=media_type,
@@ -1189,7 +1254,7 @@ class AsyncFormsWithStreamingResponse:
     def submit_profile(
         self,
         *,
-        body: models.FieldProfilesPostRequest,
+        body: models.ProfilesPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -1197,7 +1262,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /profiles.
         """
         return self._core.stream(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (),
             body=body,
             media_type=media_type,
@@ -1214,7 +1279,7 @@ class AsyncFormsWithStreamingResponse:
         Call GET /profiles.
         """
         return self._core.stream(
-            _operations.OPERATION_2,
+            OPERATION_2,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -1223,7 +1288,7 @@ class AsyncFormsWithStreamingResponse:
     def submit_anything(
         self,
         *,
-        body: models.FieldAnythingPostRequest,
+        body: models.AnythingPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -1231,7 +1296,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /anything.
         """
         return self._core.stream(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (),
             body=body,
             media_type=media_type,
@@ -1249,7 +1314,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /attachments.
         """
         return self._core.stream(
-            _operations.OPERATION_4,
+            OPERATION_4,
             (),
             body=body,
             media_type=media_type,
@@ -1259,14 +1324,16 @@ class AsyncFormsWithStreamingResponse:
     def read_parts(
         self,
         *,
-        response_media_type: Literal['multipart/mixed', 'multipart/form-data'] | None = None,
+        response_media_type: (
+            Literal['multipart/mixed', 'multipart/form-data'] | None
+        ) = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
         """
         Call GET /attachments.
         """
         return self._core.stream(
-            _operations.OPERATION_5,
+            OPERATION_5,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -1284,7 +1351,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /pairs.
         """
         return self._core.stream(
-            _operations.OPERATION_6,
+            OPERATION_6,
             (),
             body=body,
             media_type=media_type,
@@ -1303,7 +1370,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /uploads.
         """
         return self._core.stream(
-            _operations.OPERATION_7,
+            OPERATION_7,
             (),
             body=body,
             media_type=media_type,
@@ -1320,7 +1387,7 @@ class AsyncFormsWithStreamingResponse:
         Call GET /uploads.
         """
         return self._core.stream(
-            _operations.OPERATION_8,
+            OPERATION_8,
             (),
             options=options,
             response_media_type=response_media_type,
@@ -1361,7 +1428,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /avatars.
         """
         return self._core.stream(
-            _operations.OPERATION_9,
+            OPERATION_9,
             (),
             body=body,
             media_type=media_type,
@@ -1379,7 +1446,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /scans.
         """
         return self._core.stream(
-            _operations.OPERATION_10,
+            OPERATION_10,
             (),
             body=body,
             media_type=media_type,
@@ -1397,7 +1464,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /photos.
         """
         return self._core.stream(
-            _operations.OPERATION_11,
+            OPERATION_11,
             (),
             body=body,
             media_type=media_type,
@@ -1415,7 +1482,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /labels.
         """
         return self._core.stream(
-            _operations.OPERATION_12,
+            OPERATION_12,
             (),
             body=body,
             media_type=media_type,
@@ -1425,7 +1492,7 @@ class AsyncFormsWithStreamingResponse:
     def submit_search(
         self,
         *,
-        body: models.FieldSearchesPostRequest,
+        body: models.SearchesPostRequest,
         media_type: Literal['application/x-www-form-urlencoded'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -1433,7 +1500,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /searches.
         """
         return self._core.stream(
-            _operations.OPERATION_15,
+            OPERATION_15,
             (),
             body=body,
             media_type=media_type,
@@ -1451,7 +1518,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /covers.
         """
         return self._core.stream(
-            _operations.OPERATION_16,
+            OPERATION_16,
             (),
             body=body,
             media_type=media_type,
@@ -1461,7 +1528,7 @@ class AsyncFormsWithStreamingResponse:
     def submit_card(
         self,
         *,
-        body: models.FieldCardsPostRequest,
+        body: models.CardsPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -1469,7 +1536,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /cards.
         """
         return self._core.stream(
-            _operations.OPERATION_17,
+            OPERATION_17,
             (),
             body=body,
             media_type=media_type,
@@ -1479,7 +1546,7 @@ class AsyncFormsWithStreamingResponse:
     def submit_stickers(
         self,
         *,
-        body: models.FieldStickersPostRequest,
+        body: models.StickersPostRequest,
         media_type: Literal['multipart/form-data'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -1487,7 +1554,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /stickers.
         """
         return self._core.stream(
-            _operations.OPERATION_18,
+            OPERATION_18,
             (),
             body=body,
             media_type=media_type,
@@ -1505,7 +1572,7 @@ class AsyncFormsWithStreamingResponse:
         Call POST /albums.
         """
         return self._core.stream(
-            _operations.OPERATION_19,
+            OPERATION_19,
             (),
             body=body,
             media_type=media_type,

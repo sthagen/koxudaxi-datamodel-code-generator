@@ -2,44 +2,101 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from functools import cached_property
 from itertools import starmap
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 from urllib.parse import urljoin, urlsplit
 
 from typing_extensions import TypeIs
 
-from datamodel_code_generator._api_types import Diagnostic, OperationRef
+from datamodel_code_generator._all_or_none import all_or_none
 from datamodel_code_generator._client.config import absolute
-from datamodel_code_generator._client.model_facts import ALIASES
 from datamodel_code_generator._client.naming import HELPER_ARGUMENTS, RESERVED_ARGUMENTS, RESERVED_MEMBERS
 from datamodel_code_generator._client.security import CredentialSpec, SecurityPlanner
-from datamodel_code_generator._openapi_wire_plan import parameter_plans, property_members
-from datamodel_code_generator._runtime.client.media import most_specific
-from datamodel_code_generator._runtime.client.multipart import PartPlan
-from datamodel_code_generator._runtime.model_codecs.media import media_kind, normalize_media_type
+from datamodel_code_generator._openapi_wire_plan import (
+    EVENT_STREAM,
+    body_kind,
+    content_types,
+    form_extras,
+    form_styled,
+    media_encodings,
+    parameter_plans,
+    part_json,
+    single_media,
+)
+from datamodel_code_generator._runtime.client.options import HTTP_SCHEMES
+from datamodel_code_generator._runtime.client.parts import PartPlan
+from datamodel_code_generator._runtime.model_codecs.media import (
+    ERROR_STATUSES,
+    SUCCESS_STATUSES,
+    declaring,
+    essence,
+    media_kind,
+    media_range,
+    most_specific,
+    normalize_media_type,
+    normalized,
+    range_key,
+    status_key,
+)
+from datamodel_code_generator._runtime.model_codecs.parameters import parameter_key
 from datamodel_code_generator._target_contract import (
     BuiltinType,
     ConstructorType,
     LiteralScalar,
     LiteralSequence,
-    NoneType,
     PartFacts,
     PartSchema,
-    SchemaSite,
     SourceLocation,
     TypeUseBinding,
-    UnionType,
+    children_of,
+    encoding_headers,
+    exact_status,
+    fact,
+    is_required,
+    label,
+    operation_literal,
+    parameter_place,
+    property_members,
+    request_media,
+    type_uses,
 )
-from datamodel_code_generator._target_naming import WINDOWS_DEVICES, NameScope, explicit_name, operation_basis
+from datamodel_code_generator._target_naming import (
+    PATH_PLACEHOLDER,
+    NameScope,
+    fold_key,
+    path_placeholders,
+    windows_device,
+)
+from datamodel_code_generator._target_operations import (
+    CLIENT,
+    alias,
+    argument_names,
+    claim,
+    coded_use,
+    declared_by,
+    declared_media_type,
+    derived_name,
+    first_use,
+    group_tag,
+    json_null,
+    local,
+    placeholder_problems,
+    raise_planned,
+    resolve_settings,
+    response_bodyless,
+    type_names,
+)
+from datamodel_code_generator._target_types import is_alias, present
+from datamodel_code_generator.python_literal import stable_repr
+from datamodel_code_generator.reference import _rw_variant_flag
 
 if TYPE_CHECKING:
     from collections.abc import Container, Iterable, Iterator, Mapping
 
     from datamodel_code_generator._api_generation import TargetRequest
+    from datamodel_code_generator._api_types import Diagnostic
     from datamodel_code_generator._client.config import (
         BodyArguments,
         BodyFieldName,
@@ -49,7 +106,7 @@ if TYPE_CHECKING:
     )
     from datamodel_code_generator._client.model_facts import ModelFacts
     from datamodel_code_generator._openapi_wire_plan import WirePlan
-    from datamodel_code_generator._runtime.client.multipart import PartKind
+    from datamodel_code_generator._runtime.client.retry import RetrySafety
     from datamodel_code_generator._runtime.client.security import SecurityBinding, SecuritySchemeEntry
     from datamodel_code_generator._runtime.model_codecs.media import FieldPlan, MediaKind
     from datamodel_code_generator._runtime.model_codecs.parameters import ParameterLocation, ParameterPlan
@@ -65,27 +122,24 @@ if TYPE_CHECKING:
         WireDeclaration,
     )
 
+_problem: Final = CLIENT.problem
 Role: TypeAlias = Literal["success", "error"]
 
-BODYLESS_STATUSES: Final = frozenset({204, 205, 304})
-_LOCATIONS: Final[dict[object, ParameterLocation]] = {
-    "path": "path",
-    "query": "query",
-    "querystring": "querystring",
-    "header": "header",
-    "cookie": "cookie",
-}
-_PLACEHOLDER: Final = re.compile(r"\{([^{}]*)\}")
-_SCHEMES: Final = frozenset({"http", "https"})
 _FORM_DATA: Final = "multipart/form-data"
-_NULL: Final = frozenset({"null"})
+STREAM_MEDIA: Final = {
+    "sse": (EVENT_STREAM,),
+    "ndjson": (
+        "application/jsonl",
+        "application/jsonlines",
+        "application/ndjson",
+        "application/x-jsonl",
+        "application/x-jsonlines",
+        "application/x-ndjson",
+    ),
+}
+"""The media types a stream helper reads, by its kind: an event stream for SSE, JSON lines for NDJSON."""
+STREAMED: Final = frozenset(media for kinds in STREAM_MEDIA.values() for media in kinds)
 _UNDECLARED: Final = PartFacts(object=True, members=(), extra=None)
-_MIN_SUCCESS: Final = 200
-_MAX_SUCCESS: Final = 299
-_MIN_ERROR: Final = 400
-_MAX_ERROR: Final = 599
-_CONFIG_CODES: Final = frozenset({"E_CONFIG_VALUE", "E_CONFIG_CONFLICT", "E_OPERATION_REF"})
-_STYLED: Final = ("style", "explode", "allowReserved")
 _DEFAULTS: Final = {"bool": ("bool",), "int": ("int",), "float": ("int", "float"), "str": ("str",)}
 
 
@@ -109,11 +163,18 @@ class MediaSpec:
 
     A form-data body or response whose schema has file parts is sent or read as parts: `members` plans each
     declared member, and `extra` any other part, which no plan allows when the schema allows no other properties.
+    One sent or read whole has `parts`: of a response, how each member is read, and of a body, the members it
+    writes as JSON. Its `additional_part` plans any other part: of a response, how it is read, and of a body, that
+    it is written as JSON. A sent JSON body is `null` when its schema admits JSON null, as its model types it.
+    A response of a media a stream helper reads whose `itemSchema` the models type has that use as `item`, and is
+    read whole without a use, as its raw text or bytes: the schema types each item, not the body.
     """
 
     media_type: str
     kind: MediaKind
     use: TypeUseBinding | None
+    item: TypeUseBinding | None = None
+    null: bool = False
     fields: tuple[FieldPlan, ...] = ()
     additional: FieldPlan | None = None
     encoded: tuple[ParameterPlan, ...] = ()
@@ -174,6 +235,12 @@ class ResponseSpec:
     error: bool
     bodyless: bool
 
+    @property
+    def json_use(self) -> TypeUseBinding | None:
+        """Return the use of the response's one media when it is JSON, or None."""
+        media = self.media
+        return media[0].use if len(media) == 1 and media[0].kind == "json" else None
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServerSpec:
@@ -181,6 +248,11 @@ class ServerSpec:
 
     url: str
     variables: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+
+    @property
+    def default_url(self) -> str:
+        """Return the URL a call sends to without a server selection: each variable at its default."""
+        return _defaulted(self.url, self.variables).rstrip("/")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -228,11 +300,12 @@ class OperationSpec:
     request_id_header: str | None
     response_media_type: str | None
     description: str | None
+    tool: bool = True
     body_arguments: BodyArguments = "body"
     body_field_names: tuple[BodyFieldName, ...] = ()
     fields: tuple[FieldBranch, ...] = ()
     body_only: tuple[tuple[str, str], ...] = ()
-    retry_safety: Literal["method_default", "idempotent", "never"] = "method_default"
+    retry_safety: RetrySafety = "method_default"
     idempotency: IdempotencyMetadata | None = None
     retry_after_ms_header: str | None = None
     should_retry_header: str | None = None
@@ -264,7 +337,7 @@ class ResourceSpec:
     @property
     def parts(self) -> tuple[str, ...]:
         """Return the namespace's dotted parts."""
-        return tuple(self.namespace.split("."))
+        return _namespace_parts(self.namespace)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -280,43 +353,6 @@ class ClientPlan:
     def roots(self) -> tuple[ResourceSpec, ...]:
         """Return the top-level resources, which the clients expose as attributes."""
         return tuple(resource for resource in self.resources if "." not in resource.namespace)
-
-
-class PlanError(Exception):
-    """Report every failure of one planning phase."""
-
-    def __init__(self, diagnostics: list[Diagnostic]) -> None:
-        """Keep the ordered diagnostics."""
-        super().__init__(diagnostics[0].message)
-        self.diagnostics = tuple(diagnostics)
-
-
-def fact(declaration: WireDeclaration, name: str) -> object:
-    """Return one scalar wire fact of a declaration."""
-    return next(
-        (value.value for key, value in declaration.facts if key == name and isinstance(value, LiteralScalar)), None
-    )
-
-
-def _problem(
-    code: str, message: str, source: SourceLocation | None = None, option_path: str | None = None
-) -> Diagnostic:
-    return Diagnostic(
-        code=code,
-        severity="error",
-        stage="config" if code in _CONFIG_CODES else "target",
-        message=message,
-        source_pointer=None if source is None else source.pointer,
-        option_path=option_path,
-    )
-
-
-def _label(operation: OperationContract) -> str:
-    return f"{operation.method.upper()} {operation.path}"
-
-
-def _uses(declaration: WireDeclaration) -> tuple[TypeUseId, ...]:
-    return (*declaration.schemas, *(use for child in declaration.children for use in child.schemas))
 
 
 def _plain(value: FrozenLiteral) -> object:
@@ -342,11 +378,6 @@ def _strings(value: object) -> TypeIs[tuple[str, ...]]:
     return _is_tuple(value) and all(isinstance(item, str) for item in value)
 
 
-def _tags(operation: OperationContract) -> tuple[str, ...]:
-    tags = next((_plain(value) for key, value in operation.facts if key == "tags"), ())
-    return tuple(tag for tag in tags if isinstance(tag, str)) if _is_tuple(tags) else ()
-
-
 class Planner:
     """Plan every selected operation of one client target from the accepted batch and its wire plan."""
 
@@ -357,10 +388,13 @@ class Planner:
         wire: WirePlan,
         facts: ModelFacts,
         helpers: Container[OperationId] = (),
+        *,
+        selected: Iterable[OperationContract],
     ) -> None:
         """Index the batch and the wire plan, and resolve the per-operation settings to operation keys.
 
         `helpers` are the operations a sending helper calls, whose methods also take the helper's own arguments.
+        `selected` are the operations selected before any was skipped, which the resource names must tag.
         """
         assert request.batch.names is not None
         self.names = request.batch.names
@@ -369,7 +403,7 @@ class Planner:
         self.config = config
         self.wire = wire
         self.facts = facts
-        self.uses = {use.id: use for use in request.batch.type_uses}
+        self.uses = wire.tables.uses
         self.parameter_plans = parameter_plans(wire)
         self.header_plans = dict(wire.headers)
         self.forms = {use: (fields, additional, encoded) for use, fields, additional, encoded in wire.forms}
@@ -377,38 +411,32 @@ class Planner:
         self.documents = {document.id: document.uri for document in request.batch.documents}
         self.resource_names = {item.tag: item.namespace for item in config.resource_names}
         self.problems: list[Diagnostic] = []
-        self.security = SecurityPlanner(request.batch, self.problems)
+        self.security = SecurityPlanner(request.batch, wire.tables.schemes, self.problems)
         self.settings = self.resolved()
+        tags = {group_tag(operation) for operation in selected}
+        self.problems.extend(
+            _problem(
+                "E_CONFIG_VALUE",
+                f"The tag {stable_repr(item.tag)} is the first tag of no operation",
+                option_path=f"resource_names[{index}]",
+            )
+            for index, item in enumerate(config.resource_names)
+            if item.tag not in tags
+        )
         self.raise_problems()
         self.namespaces = self.tag_namespaces()
 
-    @cached_property
-    def _schemas(self) -> dict[tuple[SourceDocumentId, str, Direction], TypeUseBinding]:
-        """Return the value use of each schema occurrence by location and direction, which a body's part is bound as."""
-        return schema_uses(self.request.batch.type_uses)
-
     def raise_problems(self) -> None:
         """Stop the phase when it reported any failure."""
-        if self.problems:
-            raise PlanError(self.problems)
+        raise_planned(self.problems)
 
     def resolved(self) -> dict[str, ClientOperationConfig]:
         """Resolve each operation setting's reference to its operation key."""
-        resolved: dict[str, ClientOperationConfig] = {}
-        for index, item in enumerate(self.config.operations):
-            reference = OperationRef(pointer=item.ref) if isinstance(item.ref, str) else item.ref
-            option = f"operations[{index}].ref"
-            if (operation := self.request.resolve(reference)) is None:
-                from datamodel_code_generator._target_documents import named_document  # noqa: PLC0415
-
-                named = named_document(reference.document, reference.document)
-                message = f"The operation setting {reference.pointer!r}{named} {self.request.unresolved}"
-                self.problems.append(_problem("E_OPERATION_REF", message, option_path=option))
-            elif (key := operation.id.use_site.pointer) in resolved:
-                self.problems.append(_problem("E_CONFIG_CONFLICT", f"Two settings name {key!r}", option_path=option))
-            else:
-                resolved[key] = item
-        return resolved
+        entries = (
+            ("operation setting", f"operations[{index}].ref", item.ref, item)
+            for index, item in enumerate(self.config.operations)
+        )
+        return resolve_settings(CLIENT, self.request, entries, self.problems)
 
     def plan(self) -> ClientPlan:
         """Plan each selected operation, then its resource namespaces and the names they must keep apart."""
@@ -426,7 +454,7 @@ class Planner:
         setting = self.settings.get(operation.id.use_site.pointer)
         name = self.method(operation, setting)
         resource = self.resource(operation, setting)
-        scopes = (*resource.split("."), name)
+        scopes = (*_namespace_parts(resource), name)
         parameters = self.parameters(operation, setting, scopes)
         body = None if operation.request_body is None else self.body(operation, operation.request_body, setting)
         runtime = None if setting is None else setting.runtime
@@ -438,21 +466,13 @@ class Planner:
             self.response(operation, declaration, success_statuses) for declaration in operation.responses
         )
         self.check_statuses(operation, responses, success_statuses)
-        operation_id = next(
-            (
-                value.value
-                for key, value in operation.facts
-                if key == "operationId" and isinstance(value, LiteralScalar)
-            ),
-            None,
-        )
         return OperationSpec(
             contract=operation,
             index=index,
             resource=resource,
             name=name,
             pascal="",
-            operation_id=operation_id if isinstance(operation_id, str) and operation_id else None,
+            operation_id=operation.operation_id,
             parameters=parameters,
             body=body,
             responses=responses,
@@ -461,6 +481,7 @@ class Planner:
             request_id_header=None if runtime is None else runtime.request_id_header,
             response_media_type=self.response_media(operation, responses, setting),
             description=None if setting is None else setting.description,
+            tool=True if setting is None else setting.tool,
             body_arguments=(None if setting is None else setting.body_arguments) or self.config.body_arguments,
             body_field_names=() if setting is None else setting.body_field_names,
             retry_safety="method_default" if runtime is None else runtime.retry_safety,
@@ -483,18 +504,18 @@ class Planner:
         """Reject ownership shared by the key contract and an effective request header or security scheme."""
         metadata = setting.runtime.idempotency
         assert metadata is not None
-        owners = {item.wire_name.lower() for item in parameters if item.location == "header"}
+        owners = {parameter_key(item.location, item.wire_name) for item in parameters}
         if security is not None:
             owners.update(
-                requirement.scheme.wire_name.lower()
+                parameter_key(requirement.scheme.location, requirement.scheme.wire_name)
                 for alternative in security.alternatives
                 for requirement in alternative
-                if requirement.scheme.location == "header"
             )
-        if metadata.header_name.lower() in owners:
+        if parameter_key("header", metadata.header_name) in owners:
             index = self.config.operations.index(setting)
             message = (
-                f"The idempotency header {metadata.header_name!r} of {_label(operation)} already has a request owner"
+                f"The idempotency header {stable_repr(metadata.header_name)} of {label(operation)} already has a "
+                "request owner"
             )
             self.problems.append(
                 _problem(
@@ -506,40 +527,41 @@ class Planner:
             )
 
     def resource(self, operation: OperationContract, setting: ClientOperationConfig | None) -> str:
-        """Return the operation's resource namespace: explicit, its first tag's mapped or derived name, or default.
+        """Return the operation's resource namespace: explicit, or its first tag's mapped or derived name.
 
-        Each other tag derives a new name beside the clients' members; a Windows device name needs an explicit one.
+        Operations without a tag share the name `default` derives. Each other tag derives a new name beside the
+        clients' members; a Windows device name needs an explicit one.
         """
         if setting is not None and setting.resource is not None:
             return setting.resource
-        if not (tags := _tags(operation)):
-            return "default"
-        if (mapped := self.resource_names.get(tags[0])) is not None:
+        if (tag := group_tag(operation)) is not None and (mapped := self.resource_names.get(tag)) is not None:
             return mapped
-        return self.namespaces[tags[0]]
+        return self.namespaces[tag]
 
-    def tag_namespaces(self) -> dict[str, str]:
+    def tag_namespaces(self) -> dict[str | None, str]:
         """Name the resource of each first tag that no setting names, apart from the clients' members and each other.
 
-        A Windows device name needs an explicit one.
+        The operations without a tag form one more resource, under the key None, whose name derives from `default`
+        among the tags' names. A resource's place is its first operation, whether or not the operation's own
+        setting moves it to another resource, as the server orders its groups. A Windows device name needs an
+        explicit one where an operation stays in its resource.
         """
-        first: dict[str, OperationContract] = {}
+        first: dict[str | None, OperationContract] = {}
+        staying: dict[str | None, OperationContract] = {}
         for operation in self.request.operations:
-            setting = self.settings.get(operation.id.use_site.pointer)
-            if (
-                (setting is None or setting.resource is None)
-                and (tags := _tags(operation))
-                and tags[0] not in self.resource_names
-            ):
-                first.setdefault(tags[0], operation)
-        bases = [self.names.function(tag) for tag in first]
+            if (tag := group_tag(operation)) not in self.resource_names:
+                first.setdefault(tag, operation)
+                setting = self.settings.get(operation.id.use_site.pointer)
+                if setting is None or setting.resource is None:
+                    staying.setdefault(tag, operation)
+        bases = [self.names.function("default" if tag is None else tag) for tag in first]
         names = self.names.claim(
-            NameScope(RESERVED_MEMBERS, folded=True),
-            [(base, _local(operation), ()) for operation, base in zip(first.values(), bases, strict=True)],
+            NameScope(RESERVED_MEMBERS, folded=True, target_python_version=self.names.python_version),
+            [(base, local(operation), ()) for operation, base in zip(first.values(), bases, strict=True)],
         )
-        for (tag, operation), namespace in zip(first.items(), names, strict=True):
-            if namespace.casefold() in WINDOWS_DEVICES:
-                message = f"The tag {tag!r} of {_label(operation)} needs an explicit resource name"
+        for tag, namespace in zip(first, names, strict=True):
+            if windows_device(namespace, self.names.python_version) and (operation := staying.get(tag)) is not None:
+                message = f"The tag {stable_repr(tag)} of {label(operation)} needs an explicit resource name"
                 self.problems.append(_problem("E_RESERVED_NAME", message, operation.id.use_site))
         return dict(zip(first, names, strict=True))
 
@@ -549,9 +571,9 @@ class Planner:
         The resource names derived names apart; an explicit name must not be a member the resource defines.
         """
         if setting is None or (name := setting.name) is None:
-            return self.names.function(operation_basis(operation.method, operation.path, operation.operation_id))
+            return derived_name(self.names, operation)
         if name in RESERVED_MEMBERS:
-            message = f"The method name {name!r} of {_label(operation)} is reserved"
+            message = f"The method name {stable_repr(name)} of {label(operation)} is reserved"
             self.problems.append(_problem("E_RESERVED_NAME", message, operation.id.use_site))
         return name
 
@@ -568,35 +590,25 @@ class Planner:
         members: dict[str, list[OperationSpec]] = {}
         for spec in specs:
             members.setdefault(spec.resource, []).append(spec)
-        namespaces = {".".join(parts[:size]) for parts in map(_parts_of, members) for size in range(1, len(parts) + 1)}
+        namespaces = {namespace for resource in members for namespace in _opened(resource)}
         named = list(specs)
         for namespace, operations in members.items():
-            scope = NameScope(child.rpartition(".")[2] for child in namespaces if child.rpartition(".")[0] == namespace)
-            explicit = {spec.index for spec in operations if self._explicit_method(spec.contract)}
-            for spec in operations:
-                if spec.index in explicit and not scope.take(spec.name):
-                    message = f"The resource {namespace!r} takes the name {spec.name!r} twice"
-                    self.problems.append(_problem("E_NAME_COLLISION", message))
-            for name in RESERVED_MEMBERS:
-                scope.take(name)
-            parts = tuple(namespace.split("."))
-            derived = [spec for spec in operations if spec.index not in explicit]
-            claimed = dict(
-                zip(
-                    (spec.index for spec in derived),
-                    self.names.claim(scope, [(spec.name, _local(spec.contract), parts) for spec in derived]),
-                    strict=True,
-                )
-            )
-            methods = [claimed.get(spec.index, spec.name) for spec in operations]
-            prefix = ("".join(map(self.names.pascal, parts)),)
-            pascals = self.names.claim(
-                NameScope(),
+            parts = _namespace_parts(namespace)
+            methods, taken = claim(
+                self.names,
+                NameScope(child.rpartition(".")[2] for child in namespaces if child.rpartition(".")[0] == namespace),
                 [
-                    (self.names.pascal(name), _local(spec.contract), prefix)
-                    for spec, name in zip(operations, methods, strict=True)
+                    spec.name if self._explicit_method(spec.contract) else (spec.name, local(spec.contract), parts)
+                    for spec in operations
                 ],
-                camel=True,
+                RESERVED_MEMBERS,
+                refused=RESERVED_MEMBERS,
+            )
+            head = f"The resource {stable_repr(namespace)} takes the name"
+            self.problems.extend(_problem("E_NAME_COLLISION", f"{head} {stable_repr(name)} twice") for name in taken)
+            prefix = (self._resource_pascal(namespace),)
+            pascals = type_names(
+                self.names, ((name, spec.contract, prefix) for spec, name in zip(operations, methods, strict=True))
             )
             for spec, name, pascal in zip(operations, methods, pascals, strict=True):
                 named[spec.index] = replace(spec, name=name, pascal=pascal)
@@ -615,43 +627,37 @@ class Planner:
         explicit = {(item.in_, item.name): item.python_name for item in names}
         plans = self.parameter_plans.get(operation.id, {})
         declared: list[tuple[WireDeclaration, ParameterLocation, str, ParameterPlan, str | None]] = []
-        scope = NameScope()
         for declaration in operation.parameters:
-            location = _LOCATIONS[fact(declaration, "in")]
-            wire_name = declaration.name or ""
+            location, wire_name = parameter_place(declaration)
             if (plan := plans.get((location, wire_name))) is None:
                 continue
-            given = explicit.pop((location, wire_name), None) or self._alias(
-                operation, declaration, location, wire_name
+            given = explicit.pop((location, wire_name), None) or alias(
+                CLIENT, self.names, operation, location, wire_name, source=declaration.use_site, problems=self.problems
             )
             declared.append((declaration, location, wire_name, plan, given))
-            if given is None:
-                continue
             if given in RESERVED_ARGUMENTS:
                 message = (
-                    f"The {location} parameter {wire_name!r} of {_label(operation)} cannot take the name {given!r}"
+                    f"The {location} parameter {stable_repr(wire_name)} of {label(operation)} cannot take the name "
+                    f"{stable_repr(given)}"
                 )
                 self.problems.append(_problem("E_RESERVED_NAME", message, declaration.use_site))
-            elif not scope.take(given):
-                message = f"The arguments of {_label(operation)} take {given!r} twice"
-                self.problems.append(_problem("E_NAME_COLLISION", message, operation.id.use_site))
-        for name in (*RESERVED_ARGUMENTS, *(HELPER_ARGUMENTS if operation.id in self.helpers else ())):
-            scope.take(name)
-        bases = {index: self.names.argument(item[2]) for index, item in enumerate(declared) if item[4] is None}
-        claimed = dict(
-            zip(
-                bases,
-                self.names.claim(
-                    scope, [(base, _declared_by(declared[index][0], operation), path) for index, base in bases.items()]
-                ),
-                strict=True,
-            )
+        python_names = argument_names(
+            CLIENT,
+            self.names,
+            operation,
+            [
+                (wire_name, given, declared_by(declaration, operation))
+                for declaration, _, wire_name, _, given in declared
+            ],
+            path,
+            reserved=(*RESERVED_ARGUMENTS, *(HELPER_ARGUMENTS if operation.id in self.helpers else ())),
+            refused=RESERVED_ARGUMENTS,
+            problems=self.problems,
         )
         specs: list[ParameterSpec] = []
-        for index, (declaration, location, wire_name, plan, given) in enumerate(declared):
-            python_name = given or claimed[index]
-            required = fact(declaration, "required") is True
-            use = self.use(_uses(declaration))
+        for (declaration, location, wire_name, plan, _), python_name in zip(declared, python_names, strict=True):
+            required = plan.required
+            use = self.use(type_uses(declaration))
             argument = None if use is None or use.type is None else self.facts.argument(use.type)
             specs.append(
                 ParameterSpec(
@@ -662,90 +668,91 @@ class Planner:
                     use=use,
                     plan=plan,
                     argument=argument,
-                    default=None if required else _default(use, argument),
+                    default=None if required or plan.credential else _default(use, argument),
                     converts=use is not None
                     and use.type is not None
-                    and argument != self.facts.argument(use.type, ALIASES),
+                    and argument != self.facts.argument(use.type, is_alias),
                 )
             )
         self.problems.extend(
             _problem(
                 "E_CONFIG_VALUE",
-                f"The parameter name of the {location} parameter {name!r} of {_label(operation)} names no parameter",
+                f"The parameter name of the {location} parameter {stable_repr(name)} of {label(operation)} names no "
+                "parameter",
                 option_path="operations",
             )
             for location, name in explicit
         )
         paths = {spec.wire_name for spec in specs if spec.location == "path"}
-        self.problems.extend(
-            _problem(
-                "E_METADATA_REQUIRED",
-                f"The path placeholder {placeholder!r} of {_label(operation)} has no path parameter",
-                operation.id.use_site,
-            )
-            for placeholder in dict.fromkeys(_PLACEHOLDER.findall(operation.path))
-            if placeholder not in paths
-        )
+        self.problems.extend(placeholder_problems(CLIENT, operation, path_placeholders(operation.path), paths))
         return tuple(specs)
-
-    def _alias(
-        self, operation: OperationContract, declaration: WireDeclaration, location: str, wire_name: str
-    ) -> str | None:
-        """Return the `--aliases` entry naming a parameter's argument, which must be an identifier."""
-        if (alias := self.names.alias(wire_name)) is not None and not explicit_name(alias):
-            message = (
-                f"The --aliases entry {alias!r} of the {location} parameter {wire_name!r} of {_label(operation)} "
-                "is not an identifier"
-            )
-            self.problems.append(_problem("E_CONFIG_VALUE", message, declaration.use_site))
-        return alias
 
     def use(self, uses: tuple[TypeUseId, ...]) -> TypeUseBinding | None:
         """Return the first type use of a declaration."""
-        return next((self.uses[use] for use in uses if use in self.uses), None)
+        return first_use(self.uses, uses)
 
-    def media(self, operation: OperationContract, declaration: WireDeclaration, *, request: bool) -> MediaSpec:
+    def media(  # ruff: ignore[too-many-locals]
+        self, operation: OperationContract, declaration: WireDeclaration, *, request: bool
+    ) -> MediaSpec:
         """Return one media declaration with its normalized type, kind, type use, and form member plans."""
-        try:
-            media_type = normalize_media_type(declaration.name or "")
-        except ValueError:
-            message = f"The media type {declaration.name!r} of {_label(operation)} is not a media type"
-            self.problems.append(_problem("E_METADATA_REQUIRED", message, declaration.use_site))
-            media_type = declaration.name or ""
-        kind = media_kind(media_type)
-        use = self.use(declaration.schemas)
-        essence = media_type.partition(";")[0]
-        if (reason := _unsupported(kind, essence, use, request=request)) is not None:
-            message = f"The {media_type} media of {_label(operation)} {reason}"
-            self.problems.append(_problem("E_CLIENT_UNSUPPORTED", message, declaration.use_site))
+        media_type = declared_media_type(CLIENT, operation, declaration, self.problems)
+        use = item = self.use(declaration.schemas)
+        if (
+            request
+            or essence(media_type) not in STREAMED
+            or all(schema.projection != "item_stream_array" for schema in declaration.schemas)
+        ):
+            item = None
+        else:
+            use = None
+        kind = body_kind(media_type, use)
+        bare = essence(media_type)
+        if (reason := _unsupported(kind, bare, use, request=request)) is not None:
+            message = f"The {media_type} media of {label(operation)} {reason}"
+            self.problems.append(
+                _problem(
+                    "E_CLIENT_UNSUPPORTED",
+                    message,
+                    declaration.use_site,
+                    operation=operation,
+                    feature="multipart_media",
+                )
+            )
         if kind == "multipart" and not request and (encoding := _encoded(declaration)) is not None:
             message = (
-                f"The {encoding.name} encoding of the {media_type} media of {_label(operation)} is not supported yet"
+                f"The {encoding.name} encoding of the {media_type} media of {label(operation)} is not supported yet"
             )
-            self.problems.append(_problem("E_CLIENT_UNSUPPORTED", message, encoding.use_site))
+            self.problems.append(_problem("E_CLIENT_UNSUPPORTED", message, encoding.use_site, operation=operation))
         fields, additional, encoded = (
             self.forms.get(use.id, ((), None, ())) if kind == "form" and use is not None else ((), None, ())
         )
+        encodings = tuple(media_encodings(use, declaration)) if request else ()
         media_of, headers_of = (
-            self.part_media(operation, declaration, media_type, use) if kind == "multipart" and request else ({}, {})
+            self.part_media(operation, encodings, media_type, use)
+            if kind == "multipart" and request and reason is None
+            else ({}, {})
         )
         styles_of = self.styles.get(use.id, {}) if request and use is not None else {}
         members: tuple[PartSpec, ...] | None = None
         extra: PartSpec | None = None
-        if reason is None and essence == _FORM_DATA and use is not None and use.schema is not None:
-            members, extra = (
-                self._sent(use, use.schema, media_of=media_of, styles_of=styles_of)
-                if request
-                else self._received(use, use.schema)
-            )
+        parts: tuple[PartPlan, ...] = ()
+        additional_part: PartPlan | None = None
+        if reason is None and bare == _FORM_DATA and use is not None and use.schema is not None:
+            if request:
+                members, extra, parts, additional_part = self._sent(
+                    use, encodings, media_of=media_of, styles_of=styles_of
+                )
+            else:
+                members, extra = self._received(use, use.schema)
             if members is None:
                 encoded = tuple(styles_of.values())
                 self.problems.extend(
                     _problem(
                         "E_CLIENT_UNSUPPORTED",
-                        f"The {encoding.name} encoding of the {media_type} media of {_label(operation)} requires a "
+                        f"The {encoding.name} encoding of the {media_type} media of {label(operation)} requires a "
                         "header only a body sent as parts carries",
                         encoding.use_site,
+                        operation=operation,
                     )
                     for encoding in declaration.children
                     if any(
@@ -753,13 +760,14 @@ class Planner:
                         for header in headers_of.get(encoding.name or "", ())
                     )
                 )
-        parts, additional_part = (
-            self._part_plans(use) if kind == "multipart" and not request and members is None else ((), None)
-        )
+        if kind == "multipart" and not request and members is None:
+            parts, additional_part = self._part_plans(use)
         return MediaSpec(
             media_type=media_type,
             kind=kind,
             use=use,
+            item=item,
+            null=request and json_null(kind, use, self.facts.tables),
             fields=fields,
             additional=additional,
             encoded=encoded,
@@ -773,104 +781,126 @@ class Planner:
         )
 
     def part_media(
-        self, operation: OperationContract, declaration: WireDeclaration, media_type: str, use: TypeUseBinding | None
+        self,
+        operation: OperationContract,
+        encodings: tuple[WireDeclaration, ...],
+        media_type: str,
+        use: TypeUseBinding | None,
     ) -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[HeaderSpec, ...]]]:
         """Return the media types and headers each form-data member's encoding names, reporting those not sent yet.
 
-        A member holding no files takes one JSON or text media type; a file member takes any media types and ranges.
+        A member holding no files takes one JSON media type, or one other than a form or multipart media type when its
+        values are scalars, which are written as text in it; a file member takes any media types and ranges.
         A style, explode, or allowReserved leaves the contentType ignored, and only a member holding no files takes it.
-        Only a declared header with a schema is returned; a body sent whole cannot carry a required one.
+        Only a declared header with a schema is returned; a body sent whole cannot carry a required one. The encoding
+        of a property the request leaves out applies to no part: `encodings` are those of the media that apply
+        (`media_encodings`).
         """
-        declared = dict(_parts(use).members)
-        members = {} if use is None else {name: declared[name] for name, _, _ in _members(use)}
+        members = dict(_parts(use).members)
         media_of: dict[str, tuple[str, ...]] = {}
         headers_of: dict[str, tuple[HeaderSpec, ...]] = {}
-        for encoding in (child for child in declaration.children if child.kind == "encoding"):
+        for encoding in encodings:
             name = encoding.name or ""
-            label = f"The {name} encoding of the {media_type} media of {_label(operation)}"
-            if name in members and (headers := self._part_headers(encoding)):
+            subject = f"The {name} encoding of the {media_type} media of {label(operation)}"
+            if headers := self._headers(encoding):
                 headers_of[name] = headers
-            styled = any(fact(encoding, key) is not None for key in _STYLED)
-            match _content_types(encoding):
-                case _ if name not in members:
-                    self.problems.append(_problem("E_METADATA_REQUIRED", f"{label} names no member", encoding.use_site))
+            styled = form_styled(encoding, self.wire.versions, multipart=True)
+            match content_types(encoding):
                 case _ if styled and members[name].file:
-                    message = f"{label} gives a style to a member holding files"
-                    self.problems.append(_problem("E_CLIENT_UNSUPPORTED", message, encoding.use_site))
+                    message = f"{subject} gives a style to a member holding files"
+                    self.problems.append(
+                        _problem("E_CLIENT_UNSUPPORTED", message, encoding.use_site, operation=operation)
+                    )
                 case _ if styled:
                     pass
                 case None:
                     self.problems.append(
-                        _problem("E_METADATA_REQUIRED", f"{label} names no media type", encoding.use_site)
+                        _problem(
+                            "E_METADATA_REQUIRED",
+                            f"{subject} names no media type",
+                            encoding.use_site,
+                            operation=operation,
+                        )
                     )
                 case ():
                     pass
-                case (single,) if not media_range(single) and (
-                    media_kind(single) == "json" or (media_kind(single) == "text" and not members[name].structured)
+                case _ if (single := single_media(encoding)) is not None and (
+                    (written := media_kind(single)) == "json"
+                    or (written in {"text", "binary"} and not members[name].structured)
                 ):
                     media_of[name] = (single,)
                 case types if members[name].file:
                     media_of[name] = types
                 case _:
-                    message = f"{label} has no builtin encoding for a member holding no files"
-                    self.problems.append(_problem("E_CLIENT_UNSUPPORTED", message, encoding.use_site))
+                    message = f"{subject} has no builtin encoding for a member holding no files"
+                    self.problems.append(
+                        _problem(
+                            "E_CLIENT_UNSUPPORTED",
+                            message,
+                            encoding.use_site,
+                            operation=operation,
+                            feature="part_content_type",
+                        )
+                    )
         return media_of, headers_of
 
-    def _part_headers(self, encoding: WireDeclaration) -> tuple[HeaderSpec, ...]:
-        """Return the headers with a schema an encoding declares, with the plans that read their values."""
+    def _headers(self, declaration: WireDeclaration) -> tuple[HeaderSpec, ...]:
+        """Return the headers with a schema a response or encoding declares, with the plans that read their values."""
         return tuple(
-            HeaderSpec(name=child.name or "", required=fact(child, "required") is True, use=use, plan=plan)
-            for child in encoding.children
-            if child.kind == "header"
-            and (use := self.use(_uses(child))) is not None
-            and (plan := self.header_plans.get(use.id)) is not None
+            HeaderSpec(name=child.name or "", required=is_required(child), use=use, plan=plan)
+            for child in children_of(declaration, "header")
+            if (use := self.use(type_uses(child))) is not None and (plan := self.header_plans.get(use.id)) is not None
         )
-
-    def _extra_use(self, body: TypeUseBinding, extra: SchemaSite) -> TypeUseBinding | None:
-        """Return the use the other properties of a body are read or sent by, when their schema is bound."""
-        return schema_use(self._schemas, extra.location, body.id.direction, extra.target)
 
     def _sent(
         self,
         use: TypeUseBinding,
-        site: SourceLocation,
+        encodings: tuple[WireDeclaration, ...],
         *,
         media_of: Mapping[str, tuple[str, ...]],
         styles_of: Mapping[str, ParameterPlan],
-    ) -> tuple[tuple[PartSpec, ...] | None, PartSpec | None]:
+    ) -> tuple[tuple[PartSpec, ...] | None, PartSpec | None, tuple[PartPlan, ...], PartPlan | None]:
         """Return the member plans of a form-data body with file parts, or None when its object is sent whole.
 
-        A member holding no files takes values of its field's type, which the part's own type use validates, and a
-        styled member writes the parts its style gives rather than one for each item.
+        A member holding no files takes values of its field's type, which the part's own type use validates. It
+        repeats as that type says, and is written as JSON or text as its type and encoding give (`part_json`); a
+        styled member writes the parts its style gives rather than one for each item. The
+        other properties a schema types are written by the same rule, by the type of their values, and those it allows
+        without a type as JSON too. A body sent whole
+        comes with the plans of the members it writes as JSON, then that of its other properties when they are JSON,
+        which every declared member's plan then tells apart from them.
         """
         parts = _parts(use)
-        declared_extra = parts.extra
-        additional: PartSpec | None = PartSpec(plan=PartPlan(""))
+        declared_extra = parts.loose
+        additional: PartSpec | None = PartSpec(plan=PartPlan("", "json" if declared_extra is None else "string"))
         if declared_extra == "closed":
             additional = None
         elif isinstance(declared_extra, PartSchema) and declared_extra.file:
-            additional = PartSpec(plan=PartPlan("", repeated=declared_extra.repeated), file=True)
-        elif (
-            isinstance(declared_extra, PartSchema)
-            and (typed := self._extra_use(use, extra := _site(declared_extra, site))) is not None
-        ):
             additional = PartSpec(
-                plan=PartPlan("", repeated=declared_extra.repeated), use=_part_use(use, extra.location, None, typed)
+                plan=PartPlan("", repeated=declared_extra.repeated, text=declared_extra.text), file=True
+            )
+        elif (extras := form_extras(self.wire.kinds, use, loose=True)) is not None:
+            text = not part_json(self.wire.kinds, extras.type, None, self.wire.versions)
+            additional = PartSpec(
+                plan=PartPlan("", "string" if text else "json", repeated=extras.repeated),
+                use=_part_use(use, extras.source, None, TypeUseBinding(use.id, "bound", extras.type, None)),
             )
         declared = dict(parts.members)
-        members = _members(use)
-        if not any(declared[name].file for name, _, _ in members) and (additional is None or not additional.file):
-            return None, None
+        named = {encoding.name or "": encoding for encoding in encodings}
         specs: list[PartSpec] = []
-        for name, member, facts in members:
+        for name, member, facts in _members(use):
             part = declared[name]
+            repeated = self.wire.kinds.tables.member_kind(facts.type)[2]
+            text = not part_json(self.wire.kinds, facts.type, named.get(name), self.wire.versions)
             specs.append(
                 PartSpec(
                     plan=PartPlan(
                         name,
-                        repeated=name not in styles_of and part.repeated,
+                        "string" if part.file or text else "json",
+                        repeated=name not in styles_of and (part.repeated if part.file else repeated),
                         content_types=media_of.get(name, ()),
                         style=styles_of.get(name),
+                        text=part.text,
                     ),
                     use=None
                     if part.file
@@ -878,63 +908,92 @@ class Planner:
                     file=part.file,
                 )
             )
-        return tuple(specs), additional
+        if any(spec.file for spec in specs) or (additional is not None and additional.file):
+            return tuple(specs), additional, (), None
+        if parts.extra == "closed":
+            additional = None
+        others = None if additional is None or additional.plan.kind != "json" else additional.plan
+        written = tuple(
+            PartPlan(spec.plan.name, spec.plan.kind, repeated=spec.plan.repeated)
+            for spec in specs
+            if spec.plan.style is None and (others is not None or spec.plan.kind == "json")
+        )
+        return None, None, written, others
 
     def _received(
         self, use: TypeUseBinding, site: SourceLocation
     ) -> tuple[tuple[PartSpec, ...] | None, PartSpec | None]:
         """Return the member plans of a form-data response with file parts, or None when its object is read whole.
 
-        A part holding no file is read by the type use of its schema, or of its items' schema when its member repeats;
-        a part of an untyped extra keeps its bytes, as a file part does.
+        A part holding no file is read by the type the response gives its member's values, or their items when it
+        repeats. Any other part is read by the type of the other properties' values, as a request writes it, and a part
+        of an untyped extra keeps its bytes, as a file part does.
         """
         parts = _parts(use)
         declared = dict(parts.members)
         members = _members(use)
-        declared_extra = parts.extra
+        declared_extra = parts.loose
         if not any(declared[name].file for name, _, _ in members) and not (
             isinstance(declared_extra, PartSchema) and declared_extra.file
         ):
             return None, None
         additional: PartSpec | None = PartSpec(plan=PartPlan("", repeated=True), file=True)
+        extras = form_extras(self.wire.kinds, use, loose=True)
         if declared_extra == "closed":
             additional = None
+        elif extras is not None and not (isinstance(declared_extra, PartSchema) and declared_extra.file):
+            leaf = (
+                self.wire.kinds.tables.member_kind(declared_extra.value)[1]
+                if isinstance(declared_extra, PartSchema) and declared_extra.value is not None
+                else extras.leaf
+            )
+            additional = PartSpec(
+                plan=PartPlan("", extras.kind or "json", repeated=extras.repeated),
+                use=_part_use(use, extras.source, None, TypeUseBinding(use.id, "bound", leaf, None)),
+            )
         elif isinstance(declared_extra, PartSchema):
-            additional = self._read(use, "", _site(declared_extra, site).location, declared_extra, required=False)
+            additional = self._read(use, "", site, declared_extra, None, required=False)
         return tuple(
             self._read(
                 use,
                 name,
                 member,
                 declared[name],
-                required=facts.required and not facts.write_only,
-                excluded=facts.write_only,
+                declared[name].value,
+                required=facts.required,
+                excluded=_rw_variant_flag("response", facts.read_only, facts.write_only),
             )
             for name, member, facts in members
         ), additional
 
-    def _read(  # noqa: PLR0913
+    def _read(
         self,
         body: TypeUseBinding,
         name: str,
         location: SourceLocation,
         part: PartSchema,
+        value: TypeView | None,
         *,
         required: bool,
         excluded: bool = False,
     ) -> PartSpec:
-        """Return how a member's parts are read: a file's as bytes, any other in its kind by its or its items' use."""
+        """Return how a member's parts are read: a file's as bytes, any other in its kind by its or its items' type.
+
+        A member the response leaves out (``excluded``) is not required.
+        """
+        required = required and not excluded
         if part.file:
             return PartSpec(
                 plan=PartPlan(name, repeated=part.repeated), file=True, required=required, excluded=excluded
             )
-        plan = self._part_plan(name, location, part)
-        read = _site(part, location, items=plan.repeated)
-        bound = schema_use(self._schemas, read.location, body.id.direction, read.target) or TypeUseBinding(
-            body.id, "not_generated", None, None
+        plan = self._part_plan(name, value, part)
+        bound = (
+            TypeUseBinding(body.id, "not_generated", None, None)
+            if value is None
+            else TypeUseBinding(body.id, "bound", self.wire.kinds.tables.member_kind(value)[1], None)
         )
         return PartSpec(
-            plan=plan, use=_part_use(body, read.location, name or None, bound), required=required, excluded=excluded
+            plan=plan, use=_part_use(body, location, name or None, bound), required=required, excluded=excluded
         )
 
     def _part_plans(self, use: TypeUseBinding | None) -> tuple[tuple[PartPlan, ...], PartPlan | None]:
@@ -944,21 +1003,23 @@ class Planner:
         parts = _parts(use)
         declared = dict(parts.members)
         plans = tuple(
-            self._part_plan(member.wire_name, member.schema, declared[member.wire_name])
-            for member in use.members
-            if member.member_kind == "property" and member.wire_name is not None and member.schema is not None
+            self._part_plan(name, None if (facts := member.model_facts) is None else facts.type, declared[name])
+            for name, _, member in property_members(use.members)
         )
         if (declared_extra := parts.extra) == "closed":
             return plans, None
-        if isinstance(declared_extra, PartSchema):
-            return plans, self._part_plan("", _site(declared_extra, use.schema).location, declared_extra)
-        return plans, PartPlan("")
+        if (extras := form_extras(self.wire.kinds, use)) is not None:
+            return plans, PartPlan("", extras.kind or "json", repeated=extras.repeated)
+        untyped = PartPlan("")
+        return plans, self._part_plan("", None, declared_extra) if isinstance(declared_extra, PartSchema) else untyped
 
-    def _part_plan(self, name: str, location: SourceLocation, part: PartSchema) -> PartPlan:
-        """Return how one member's parts are read: a scalar's lexical kind, or JSON, repeated for an array."""
-        steps = ("items",) if part.repeated else ()
-        kind: PartKind = (self.wire.kinds.at((location, steps)) if part.text else None) or "json"
-        return PartPlan(name, kind, repeated=part.repeated)
+    def _part_plan(self, name: str, value: TypeView | None, part: PartSchema) -> PartPlan:
+        """Return how one member's parts are read: text of its type's kind, or JSON, repeated as its type says.
+
+        A member no type is bound for is read as JSON, one part for each item when its schema is an array.
+        """
+        kind, _, repeated = (None, None, part.repeated) if value is None else self.wire.kinds.tables.member_kind(value)
+        return PartPlan(name, kind or "json", repeated=repeated)
 
     def body(
         self, operation: OperationContract, declaration: WireDeclaration, setting: ClientOperationConfig | None
@@ -970,22 +1031,24 @@ class Planner:
         if setting is not None and setting.request_media_type is not None:
             default = normalize_media_type(setting.request_media_type)
             if default not in declared or media_range(default):
-                message = f"The request media type {default!r} of {_label(operation)} is not a declared concrete type"
+                message = (
+                    f"The request media type {stable_repr(default)} of {label(operation)} is not a declared concrete "
+                    "type"
+                )
                 self.problems.append(_problem("E_CONFIG_VALUE", message, operation.id.use_site, "operations"))
-        return BodySpec(required=fact(declaration, "required") is True, media=media, default=default)
+        return BodySpec(required=is_required(declaration), media=media, default=default)
 
     def media_list(
         self, operation: OperationContract, declaration: WireDeclaration, *, request: bool
     ) -> tuple[MediaSpec, ...]:
         """Return the declared media of a body or response, rejecting media types that normalize alike."""
-        media = tuple(
-            self.media(operation, child, request=request) for child in declaration.children if child.kind == "media"
-        )
+        media = tuple(self.media(operation, child, request=request) for child in children_of(declaration, "media"))
         self.problems.extend(
             _problem(
                 "E_NAME_COLLISION",
-                f"Several media types of {_label(operation)} normalize to {media_type!r}",
+                f"Several media types of {label(operation)} normalize to {stable_repr(media_type)}",
                 declaration.use_site,
+                operation=operation,
             )
             for media_type, count in Counter(item.media_type for item in media).items()
             if count > 1
@@ -996,31 +1059,25 @@ class Planner:
         self, operation: OperationContract, declaration: WireDeclaration, success_statuses: tuple[int, ...]
     ) -> ResponseSpec:
         """Plan one declared response and classify it as a possible success or error."""
-        status = (declaration.name or "default").upper() if declaration.name != "default" else "default"
-        headers = [
-            HeaderSpec(name=child.name or "", required=fact(child, "required") is True, use=use, plan=plan)
-            for child in declaration.children
-            if child.kind == "header"
-            and (use := self.use(_uses(child))) is not None
-            and (plan := self.header_plans.get(use.id)) is not None
-        ]
+        status = declaration.name or ""
+        headers = self._headers(declaration)
         self.problems.extend(
             _problem(
                 "E_NAME_COLLISION",
-                f"Several headers of the {status} response of {_label(operation)} are named {name!r}",
+                f"Several headers of the {status} response of {label(operation)} are named {stable_repr(name)}",
                 declaration.use_site,
+                operation=operation,
             )
             for name, count in Counter(header.name.lower() for header in headers).items()
             if count > 1
         )
-        exact = int(status) if status.isdigit() else None
         return ResponseSpec(
             status=status,
             media=self.media_list(operation, declaration, request=False),
-            headers=tuple(headers),
+            headers=headers,
             success=_success(status, success_statuses),
             error=_error(status),
-            bodyless=operation.method == "head" or exact in BODYLESS_STATUSES,
+            bodyless=response_bodyless(operation, status),
         )
 
     def check_statuses(
@@ -1031,12 +1088,12 @@ class Planner:
         self.problems.extend(
             _problem(
                 "E_CONFIG_VALUE",
-                f"The success status {status} of {_label(operation)} selects no declared response",
+                f"The success status {status} of {label(operation)} selects no declared response",
                 operation.id.use_site,
                 "operations",
             )
             for status in success_statuses
-            if not keys & {str(status), f"{status // 100}XX", "default"}
+            if status_key(status, keys) is None
         )
 
     def response_media(
@@ -1050,46 +1107,53 @@ class Planner:
             return None
         media_type = normalize_media_type(setting.response_media_type)
         if media_type not in success_media(responses):
-            message = f"The response media type {media_type!r} of {_label(operation)} is not a declared success media"
+            message = (
+                f"The response media type {stable_repr(media_type)} of {label(operation)} is not a declared success "
+                "media"
+            )
             self.problems.append(_problem("E_CONFIG_VALUE", message, operation.id.use_site, "operations"))
         return media_type
 
     def servers(self, operation: OperationContract) -> tuple[ServerSpec, ...]:
-        """Resolve the operation's effective servers to absolute URL templates."""
-        entries = _servers(next((value for key, value in operation.facts if key == "servers"), None))
+        """Resolve the operation's effective servers to absolute URL templates.
+
+        An operation without servers has the default base URL, or else `/`, as its one server without variables.
+        """
+        entries = _servers(operation_literal(operation, "servers"))
         if entries is None:
-            message = f"The servers of {_label(operation)} are not server objects"
+            message = f"The servers of {label(operation)} are not server objects"
             self.problems.append(_problem("E_BASE_URL", message, operation.id.use_site))
             return ()
         if not entries:
-            if (default := self.config.default_base_url) is not None:
-                return (ServerSpec(url=default),)
-            entries = (("/", ()),)
+            entries = ((self.config.default_base_url or "/", ()),)
         document = (
             operation.declaration.location.document
             if operation.servers_declared
             else self.request.batch.documents[0].id
         )
         source = self.documents[document]
-        base = self.config.server_base_url or (source if urlsplit(source).scheme in _SCHEMES else "")
+        base = self.config.server_base_url or (source if urlsplit(source).scheme in HTTP_SCHEMES else "")
         resolved: list[ServerSpec] = []
         for url, variables in entries:
             spec = ServerSpec(
                 url=url if absolute(_defaulted(url, variables)) else urljoin(base, url), variables=variables
             )
             if not absolute(_defaulted(spec.url, variables)) or not _declared(spec.url, variables):
-                message = f"A server of {_label(operation)} does not resolve to an absolute http or https URL"
+                message = f"A server of {label(operation)} does not resolve to an absolute http or https URL"
                 self.problems.append(_problem("E_BASE_URL", message, operation.id.use_site))
             resolved.append(spec)
         return tuple(resolved)
+
+    def _resource_pascal(self, namespace: str) -> str:
+        """Return the PascalCase name of a resource namespace: the class name of each of its parts, joined."""
+        return "".join(map(self.names.pascal, _namespace_parts(namespace)))
 
     def resources(self, specs: tuple[OperationSpec, ...]) -> tuple[ResourceSpec, ...]:
         """Group operations by namespace, with every parent namespace, and check the names each resource holds."""
         members: dict[str, list[OperationSpec]] = {}
         for spec in specs:
-            parts = spec.resource.split(".")
-            for size in range(1, len(parts) + 1):
-                members.setdefault(".".join(parts[:size]), [])
+            for namespace in _opened(spec.resource):
+                members.setdefault(namespace, [])
             members[spec.resource].append(spec)
         children: dict[str, list[str]] = {namespace: [] for namespace in members}
         for namespace in members:
@@ -1097,11 +1161,11 @@ class Planner:
                 children[namespace.rpartition(".")[0]].append(namespace)
         folded: dict[str, list[str]] = {}
         for namespace in members:
-            folded.setdefault(namespace.casefold(), []).append(namespace)
+            folded.setdefault(fold_key(namespace, self.names.python_version), []).append(namespace)
         self.problems.extend(
             _problem(
                 "E_NAME_COLLISION",
-                f"The resource namespaces {', '.join(map(repr, spellings))} differ only by case, which their "
+                f"The resource namespaces {', '.join(map(stable_repr, spellings))} differ only by case, which their "
                 "directories cannot; name them explicitly",
             )
             for spellings in folded.values()
@@ -1112,38 +1176,31 @@ class Planner:
                 namespace=namespace,
                 operations=tuple(operations),
                 children=tuple(children[namespace]),
-                pascal="".join(self.names.pascal(part) for part in namespace.split(".")),
+                pascal=self._resource_pascal(namespace),
             )
             for namespace, operations in members.items()
         )
 
 
-def _declared_by(declaration: WireDeclaration, operation: OperationContract) -> bool:
-    """Return whether the document that names an operation's path item declares one of its declarations."""
-    return declaration.declaration.location.document == operation.id.use_site.document
+def _namespace_parts(namespace: str) -> tuple[str, ...]:
+    """Return the names of a dotted resource namespace."""
+    return tuple(namespace.split("."))
 
 
-def _local(operation: OperationContract) -> bool:
-    """Return whether the document that names the operation's path item declares the operation itself."""
-    return operation.declaration.location.document == operation.id.use_site.document
-
-
-def _parts_of(namespace: str) -> list[str]:
-    return namespace.split(".")
+def _opened(namespace: str) -> Iterator[str]:
+    """Yield each namespace a resource namespace opens, its outermost first and itself last."""
+    parts = _namespace_parts(namespace)
+    for size in range(1, len(parts) + 1):
+        yield ".".join(parts[:size])
 
 
 def _default(use: TypeUseBinding | None, argument: TypeView | None) -> LiteralScalar | None:
     """Return the default the schema of a builtin scalar argument, or one or None, declares when it is of its type."""
     if argument is None or use is None:
         return None
-    present = (
-        tuple(member for member in argument.members if not isinstance(member, NoneType))
-        if isinstance(argument, UnionType)
-        else (argument,)
-    )
-    if len(present) != 1:
+    if len(members := present(argument)) != 1:
         return None
-    scalar = present[0].base if isinstance(present[0], ConstructorType) else present[0]
+    scalar = members[0].base if isinstance(members[0], ConstructorType) else members[0]
     if not isinstance(scalar, BuiltinType):
         return None
     literal = use.default
@@ -1151,13 +1208,25 @@ def _default(use: TypeUseBinding | None, argument: TypeView | None) -> LiteralSc
 
 
 def _success(status: str, success_statuses: tuple[int, ...]) -> bool:
-    if status in {"default", "2XX"} or (status.isdigit() and _MIN_SUCCESS <= int(status) <= _MAX_SUCCESS):
+    if status in {"default", "2XX"} or ((exact := exact_status(status)) is not None and exact in SUCCESS_STATUSES):
         return True
-    return any(status in {str(item), f"{item // 100}XX"} for item in success_statuses)
+    return any(status in {str(item), range_key(item)} for item in success_statuses)
 
 
 def _error(status: str) -> bool:
-    return status in {"default", "4XX", "5XX"} or (status.isdigit() and _MIN_ERROR <= int(status) <= _MAX_ERROR)
+    return status in {"default", "4XX", "5XX"} or (
+        (exact := exact_status(status)) is not None and exact in ERROR_STATUSES
+    )
+
+
+def success_response(operation: OperationSpec, status: int) -> ResponseSpec | None:
+    """Return the success response a success status selects, by its exact key, its hundreds range, or default, or None.
+
+    A success status is a 2XX one or one the operation configures as a success.
+    """
+    if not (status in SUCCESS_STATUSES or status in operation.success_statuses):
+        return None
+    return declaring(status, {response.status: response for response in operation.responses if response.success})
 
 
 def success_media(responses: tuple[ResponseSpec, ...]) -> tuple[str, ...]:
@@ -1181,16 +1250,12 @@ def reachable(concrete: str, media: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(found for found in (most_specific(concrete, media),) if found is not None)
 
 
-def media_range(media_type: str) -> bool:
-    """Return whether a media type is a range such as image/* or */*."""
-    return "*" in media_type.partition(";")[0]
-
-
 def _unsupported(kind: MediaKind, essence: str, use: TypeUseBinding | None, *, request: bool) -> str | None:
     """Return why a media type cannot be sent or read yet, or None when it can.
 
     Multipart without a schema is sent as form-data parts and read as bytes of any multipart media; with a
-    schema, only form-data maps its parts to the schema's members, which must be an object's.
+    schema, only form-data maps its parts to the schema's members, which must be an object's, or those of a union of
+    objects that agree on the parts of each property (`PartFacts.object`).
     """
     if kind != "multipart":
         return None
@@ -1198,7 +1263,11 @@ def _unsupported(kind: MediaKind, essence: str, use: TypeUseBinding | None, *, r
         return None if essence == _FORM_DATA or not request else "is not supported yet"
     if essence != _FORM_DATA:
         return "is not supported yet"
-    return None if _parts(use).object else "needs an object schema to be sent as parts"
+    return (
+        None
+        if _parts(use).object
+        else "needs an object schema, or objects that agree on the parts of each property, to be sent as parts"
+    )
 
 
 def _parts(use: TypeUseBinding | None) -> PartFacts:
@@ -1210,18 +1279,9 @@ def _members(use: TypeUseBinding) -> list[tuple[str, SourceLocation, ModelFieldF
     """Return the members of a form-data use as its model declares them, allOf branches included."""
     return [
         (name, schema, facts)
-        for name, schema, member in property_members(use)
+        for name, schema, member in property_members(use.members)
         if member.exclusion is None and (facts := member.model_facts) is not None
     ]
-
-
-def schema_uses(uses: Iterable[TypeUseBinding]) -> dict[tuple[SourceDocumentId, str, Direction], TypeUseBinding]:
-    """Index the value use of each schema occurrence by its location and the direction whose model it projects."""
-    return {
-        (use.id.use_site.document, use.id.use_site.pointer, use.id.direction): use
-        for use in uses
-        if use.id.role == "schema" and use.id.projection == "value"
-    }
 
 
 def schema_use(
@@ -1243,12 +1303,6 @@ def schema_use(
     )
 
 
-def _site(part: PartSchema, location: SourceLocation, *, items: bool = False) -> SchemaSite:
-    """Return where a part's values are read: its schema's site, or its items' when it repeats, as recorded."""
-    found = part.items if items else part.own
-    return SchemaSite(location, location) if found is None else found
-
-
 def _part_use(
     body: TypeUseBinding, location: SourceLocation, name: str | None, bound: TypeUseBinding
 ) -> TypeUseBinding:
@@ -1262,24 +1316,13 @@ def _part_use(
     )
 
 
-def _content_types(encoding: WireDeclaration) -> tuple[str, ...] | None:
-    """Return the media types an encoding's contentType lists, none without one, or None when one is no media type."""
-    if (declared := fact(encoding, "contentType")) is None:
-        return ()
-    try:
-        return tuple(normalize_media_type(item.strip()) for item in str(declared).split(","))
-    except ValueError:
-        return None
-
-
 def _encoded(media: WireDeclaration) -> WireDeclaration | None:
     """Return the first encoding of a multipart response, which no builtin reader applies."""
     return next(
         (
             child
-            for child in media.children
-            if child.kind == "encoding"
-            and (
+            for child in children_of(media, "encoding")
+            if (
                 bool(child.children)
                 or fact(child, "contentType") is not None
                 or fact(child, "style") not in {None, "form"}
@@ -1297,42 +1340,32 @@ def _servers(
     if value is None:
         return ()
     entries = _plain(value)
-    if not _is_tuple(entries):
+    return all_or_none(map(_server, entries)) if _is_tuple(entries) else None
+
+
+def _server(entry: object) -> tuple[str, tuple[tuple[str, str, tuple[str, ...]], ...]] | None:
+    if not _is_dict(entry) or not isinstance(url := entry.get("url"), str):
         return None
-    servers: list[tuple[str, tuple[tuple[str, str, tuple[str, ...]], ...]]] = []
-    for entry in entries:
-        if not _is_dict(entry) or not isinstance(url := entry.get("url"), str):
-            return None
-        if (variables := _variables(entry.get("variables", {}))) is None:
-            return None
-        servers.append((url, variables))
-    return tuple(servers)
+    return None if (variables := _variables(entry.get("variables", {}))) is None else (url, variables)
 
 
 def _variables(value: object) -> tuple[tuple[str, str, tuple[str, ...]], ...] | None:
-    if not _is_dict(value):
+    return all_or_none(starmap(_variable, value.items())) if _is_dict(value) else None
+
+
+def _variable(name: object, variable: object) -> tuple[str, str, tuple[str, ...]] | None:
+    if not isinstance(name, str) or not _is_dict(variable) or not isinstance(default := variable.get("default"), str):
         return None
-    variables: list[tuple[str, str, tuple[str, ...]]] = []
-    for name, variable in value.items():
-        if (
-            not isinstance(name, str)
-            or not _is_dict(variable)
-            or not isinstance(default := variable.get("default"), str)
-        ):
-            return None
-        if not _strings(enum := variable.get("enum", ())):
-            return None
-        variables.append((name, default, enum))
-    return tuple(variables)
+    return (name, default, enum) if _strings(enum := variable.get("enum", ())) else None
 
 
 def _defaulted(url: str, variables: tuple[tuple[str, str, tuple[str, ...]], ...]) -> str:
     defaults = {name: default for name, default, _ in variables}
-    return _PLACEHOLDER.sub(lambda match: defaults.get(match[1], match[0]), url)
+    return PATH_PLACEHOLDER.sub(lambda match: defaults.get(match[1], match[0]), url)
 
 
 def _declared(url: str, variables: tuple[tuple[str, str, tuple[str, ...]], ...]) -> bool:
-    return set(_PLACEHOLDER.findall(url)) <= {name for name, _, _ in variables}
+    return set(PATH_PLACEHOLDER.findall(url)) <= {name for name, _, _ in variables}
 
 
 def member_parts(media: MediaSpec) -> tuple[PartSpec, ...]:
@@ -1350,23 +1383,20 @@ def part_uses(plan: ClientPlan) -> Iterator[TypeUseBinding]:
         yield from (part.use for item in media for part in member_parts(item) if part.use is not None)
 
 
+def _coded(media: MediaSpec) -> TypeUseBinding | None:
+    """Return the type use whose codec reads or writes a body, unless the body is sent or read as parts."""
+    return None if media.members is not None else coded_use(media.kind, media.use)
+
+
 def plan_uses(plan: ClientPlan) -> Iterator[TypeUseId]:
     """Yield every type use whose codec the client binds: parameters, bodies or their parts, responses, and headers."""
     for spec in plan.operations:
         yield from (parameter.use.id for parameter in spec.parameters if parameter.use is not None)
         if spec.body is not None:
-            yield from (
-                media.use.id
-                for media in spec.body.media
-                if media.use is not None and media.kind != "binary" and media.members is None
-            )
+            yield from (use.id for media in spec.body.media if (use := _coded(media)) is not None)
         for response in spec.responses:
             if not response.bodyless:
-                yield from (
-                    media.use.id
-                    for media in response.media
-                    if media.use is not None and media.kind != "binary" and media.members is None
-                )
+                yield from (use.id for media in response.media if (use := _coded(media)) is not None)
             yield from (header.use.id for header in response.headers if header.use is not None)
     yield from (use.id for use in part_uses(plan))
 
@@ -1374,20 +1404,20 @@ def plan_uses(plan: ClientPlan) -> Iterator[TypeUseId]:
 def encoding_header_uses(request: TargetRequest) -> Iterator[TypeUseId]:
     """Yield the uses of the headers the encodings of the selected operations' request bodies declare."""
     for operation in request.operations:
-        for media in () if operation.request_body is None else operation.request_body.children:
-            for encoding in (child for child in media.children if child.kind == "encoding"):
-                yield from (use for header in encoding.children if header.kind == "header" for use in _uses(header))
+        yield from (use for header in encoding_headers(operation) for use in type_uses(header))
 
 
 def style_uses(request: TargetRequest) -> Iterator[tuple[TypeUseId, tuple[WireDeclaration, ...]]]:
-    """Yield the uses of the selected operations' form-data request bodies with the encodings that give a style."""
+    """Yield the uses of the selected operations' form-data request bodies with the encodings that give a style.
+
+    OpenAPI 3.0 gives none: it ignores a style for multipart/form-data.
+    """
+    versions = request.batch.versions
     for operation in request.operations:
-        for media in () if operation.request_body is None else operation.request_body.children:
+        for media in request_media(operation):
             if _essence(media.name or "") == _FORM_DATA and (
                 encodings := tuple(
-                    child
-                    for child in media.children
-                    if child.kind == "encoding" and any(fact(child, key) is not None for key in _STYLED)
+                    child for child in children_of(media, "encoding") if form_styled(child, versions, multipart=True)
                 )
             ):
                 yield from ((use, encodings) for use in media.schemas)
@@ -1401,12 +1431,10 @@ def form_uses(request: TargetRequest) -> Iterator[tuple[TypeUseId, tuple[WireDec
     for operation in request.operations:
         declarations = (*(() if operation.request_body is None else (operation.request_body,)), *operation.responses)
         for declaration in declarations:
-            for child in declaration.children:
-                if child.kind == "media" and _form(child.name or ""):
+            for child in children_of(declaration, "media"):
+                if _form(child.name or ""):
                     encodings = tuple(
-                        item
-                        for item in child.children
-                        if item.kind == "encoding" and declaration.kind == "request_body"
+                        item for item in children_of(child, "encoding") if declaration.kind == "request_body"
                     )
                     yield from ((use, encodings) for use in child.schemas)
 
@@ -1416,7 +1444,4 @@ def _form(media_type: str) -> bool:
 
 
 def _essence(media_type: str) -> str:
-    try:
-        return normalize_media_type(media_type).partition(";")[0]
-    except ValueError:
-        return ""
+    return essence(normalized(media_type) or "")

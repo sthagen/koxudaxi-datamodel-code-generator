@@ -4,16 +4,28 @@
 
 | Option | Description |
 |--------|-------------|
-| [`--emit-model-metadata`](#emit-model-metadata) | Write a separate JSON map from source schema references to t... |
+| [`--emit-model-metadata`](#emit-model-metadata) | Write a separate JSON map from the final generated models, m... |
 | [`--encoding`](#encoding) | Specify character encoding for input and output files. |
 | [`--external-ref-mapping`](#external-ref-mapping) | Map external `$ref` files to Python packages. |
 | [`--http-backend`](#http-backend) | Select the HTTP client backend for remote schemas. |
+| [`--ignore-ref-siblings-by-schema-version`](#ignore-ref-siblings-by-schema-version) | Read a `$ref` as its target alone where the schema version i... |
 | [`--input`](#input) | Specify the input schema file path. |
 | [`--input-file-type`](#input-file-type) | Specify the input file type for code generation. |
 | [`--input-model`](#input-model) | Import a Python type or dict schema from a module or Python ... |
 | [`--input-model-ref-strategy`](#input-model-ref-strategy) | Strategy for referenced types when using --input-model. |
+| [`--keep-typed-input-model-root-python-types`](#keep-typed-input-model-root-python-types) | Write a dataclass or TypedDict root with the Python types of... |
 | [`--output`](#output) | Specify the destination path for generated Python code. |
 | [`--preset`](#preset) | Apply an immutable built-in option preset. |
+| [`--read-dynamic-anchors-in-document-order`](#read-dynamic-anchors-in-document-order) | Resolve a `$dynamicRef` to the first `$dynamicAnchor` of its... |
+| [`--read-escaped-ref-pointers`](#read-escaped-ref-pointers) | Read the escapes of a `$ref` JSON pointer as the characters ... |
+| [`--read-ids-with-empty-fragment`](#read-ids-with-empty-fragment) | Read an `$id` that ends with an empty fragment as the docume... |
+| [`--read-input-model-dataclass-fields-by-alias`](#read-input-model-dataclass-fields-by-alias) | Read the fields of a Pydantic dataclass by their aliases wit... |
+| [`--read-ref-siblings-in-closed-allof-members`](#read-ref-siblings-in-closed-allof-members) | Read every keyword beside a `$ref` that a closed allOf membe... |
+| [`--read-refs-in-their-resources`](#read-refs-in-their-resources) | Read each `$ref` in the schema resource that encloses it, an... |
+| [`--read-schema-version-per-document`](#read-schema-version-per-document) | Read each document by the schema version it declares. |
+| [`--read-single-allof-refs-in-their-documents`](#read-single-allof-refs-in-their-documents) | Read the target of an allOf of one `$ref` in the document th... |
+| [`--read-yaml-1-1-numbers-as-text`](#read-yaml-1-1-numbers-as-text) | Read the unquoted YAML values that only YAML 1.1 reads as nu... |
+| [`--reuse-every-reached-input-model-type`](#reuse-every-reached-input-model-type) | Reach the types to reuse through every model kind and write ... |
 | [`--schema-version`](#schema-version) | Schema version to use for parsing. |
 | [`--schema-version-mode`](#schema-version-mode) | Schema version validation mode. |
 | [`--url`](#url) | Fetch a schema from a URL with custom HTTP headers. |
@@ -38,12 +50,12 @@ Use URL input together with HTTP request controls for schemas served behind head
 
 ## `--emit-model-metadata` {#emit-model-metadata}
 
-Write a separate JSON map from source schema references to the final generated models, modules, fields, and type hints.
+Write a separate JSON map from the final generated models, modules, fields, and type hints to the JSON Pointer locations of their source schemas. Several models can share one location, such as read and write variants of one schema, so the module and class name identify a model.
 
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --emit-model-metadata model-map.json --module-split-mode single --disable-timestamp # (1)!
+    datamodel-codegen --input model_metadata.json --emit-model-metadata model-map.json --module-split-mode single --disable-timestamp # (1)!
     ```
 
     1. :material-arrow-left: `--emit-model-metadata` - the option documented here
@@ -177,7 +189,7 @@ Default is UTF-8, which is the standard encoding for JSON and most modern text f
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --encoding utf-8 # (1)!
+    datamodel-codegen --input encoding_test.json --encoding utf-8 # (1)!
     ```
 
     1. :material-arrow-left: `--encoding` - the option documented here
@@ -232,12 +244,14 @@ Default is UTF-8, which is the standard encoding for JSON and most modern text f
 Map external `$ref` files to Python packages.
 
 Use `--external-ref-mapping FILE_PATH=PYTHON_PACKAGE` to import referenced models from an existing package,
-instead of generating duplicate classes from external schema files.
+instead of generating duplicate classes from external schema files. An `allOf` of a mapped `$ref` and keywords that
+add no field, such as `maxLength` or `description`, is typed by the import too; its other keywords are not kept, as
+with a local `$ref`.
 
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --input-file-type openapi --external-ref-mapping common.yaml=mypackage.shared.models # (1)!
+    datamodel-codegen --input api.yaml --input-file-type openapi --external-ref-mapping common.yaml=mypackage.shared.models # (1)!
     ```
 
     1. :material-arrow-left: `--external-ref-mapping` - the option documented here
@@ -318,7 +332,7 @@ and paired dependency errors do not fall back.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --http-backend auto # (1)!
+    datamodel-codegen --input pet_simple.json --http-backend auto # (1)!
     ```
 
     1. :material-arrow-left: `--http-backend` - the option documented here
@@ -366,6 +380,106 @@ and paired dependency errors do not fall back.
     ```
 
     <!-- fmt: on -->
+
+---
+
+## `--ignore-ref-siblings-by-schema-version` {#ignore-ref-siblings-by-schema-version}
+
+Read a `$ref` as its target alone where the schema version ignores the keywords beside it.
+
+JSON Schema draft 4, 6 and 7, OpenAPI 3.0 and AsyncAPI 2 ignore every keyword beside a `$ref`. Without the option
+those keywords overlay the referenced schema: a sibling `format: binary` types the field `bytes`, a sibling
+`maxLength` constrains it, and a sibling `uniqueItems` makes it a set under `--use-unique-items-as-set`. With
+`--ignore-ref-siblings-by-schema-version` the field is typed by the referenced schema alone, and annotations beside
+the `$ref`, such as `description` or `default`, are left out too. Versions that apply the keywords beside a `$ref`
+(2019-09 and later, OpenAPI 3.1 and later, AsyncAPI 3) read them as before. The version is the one
+`--read-schema-version-per-document` reads, else that of the document being parsed. A schema converted from Avro,
+XML Schema or Protocol Buffers, also as an AsyncAPI payload, keeps the keywords its converter writes beside a `$ref`,
+such as the default of a field typed by a named type.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input ref_siblings_ignored_oas30.yaml --ignore-ref-siblings-by-schema-version # (1)!
+    ```
+
+    1. :material-arrow-left: `--ignore-ref-siblings-by-schema-version` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.0.3
+    info:
+      title: Keywords beside a Reference Object
+      version: '1'
+    paths: {}
+    components:
+      schemas:
+        Text:
+          type: string
+        Holder:
+          type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Text'
+              format: binary
+            note:
+              $ref: '#/components/schemas/Text'
+              description: A note
+              maxLength: 3
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ref_siblings_ignored_oas30.yaml
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Text(RootModel[str]):
+            root: str
+
+
+        class Holder(BaseModel):
+            data: Text | None = None
+            note: Text | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ref_siblings_ignored_oas30.yaml
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field, RootModel, constr
+
+
+        class Text(RootModel[str]):
+            root: str
+
+
+        class Holder(BaseModel):
+            data: bytes | None = None
+            note: constr(max_length=3) | None = Field(None, description='A note')
+        ```
+
+        <!-- fmt: on -->
 
 ---
 
@@ -450,7 +564,7 @@ not `--input-file-type yaml`. The `yaml` type treats the file as raw data and in
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --input-file-type json # (1)!
+    datamodel-codegen --input pet.json --input-file-type json # (1)!
     ```
 
     1. :material-arrow-left: `--input-file-type` - the option documented here
@@ -621,6 +735,75 @@ referenced types directly.
 
 ---
 
+## `--keep-typed-input-model-root-python-types` {#keep-typed-input-model-root-python-types}
+
+Write a dataclass or TypedDict root with the Python types of a Pydantic model root.
+
+`--input-model` writes a Pydantic model with the Python types JSON Schema cannot spell: a `Callable` branch of a union
+and a `type[X]` field keep their types. Outside the reuse path, a dataclass or TypedDict root takes the JSON Schema
+Pydantic's standard generator writes for it instead, which drops the `Callable` branch (`retries: int`) and writes
+`type[int]` as `Any`.
+With this option such a root is written as a Pydantic model root is, so the output keeps both.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input schema.json --input-model mymodule:Settings --keep-typed-input-model-root-python-types # (1)!
+    ```
+
+    1. :material-arrow-left: `--keep-typed-input-model-root-python-types` - the option documented here
+
+??? example "Examples"
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+
+        from __future__ import annotations
+
+        from collections.abc import Callable
+        from typing import Type
+
+        from pydantic import BaseModel, Field
+
+
+        class Settings(BaseModel):
+            retries: int | Callable = Field(..., title='Retries')
+            kind: Type[int] = Field(..., title='Kind')
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+
+        from __future__ import annotations
+
+        from typing import Any
+
+        from pydantic import BaseModel, Field
+
+
+        class Settings(BaseModel):
+            retries: int = Field(..., title='Retries')
+            kind: Any = Field(..., title='Kind')
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--output` {#output}
 
 Specify the destination path for generated Python code.
@@ -699,7 +882,7 @@ new projects. The preset name pins generated Python syntax and backports.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --preset standard-py312-20260619 # (1)!
+    datamodel-codegen --input person.json --preset standard-py312-20260619 # (1)!
     ```
 
     1. :material-arrow-left: `--preset` - the option documented here
@@ -777,6 +960,1060 @@ new projects. The preset name pins generated Python syntax and backports.
 
 ---
 
+## `--read-dynamic-anchors-in-document-order` {#read-dynamic-anchors-in-document-order}
+
+Resolve a `$dynamicRef` to the first `$dynamicAnchor` of its name in document order.
+
+A plain-name `$dynamicRef` that its dynamic scope does not bind names a `$dynamicAnchor` of its name in its document.
+Without this option that is the first one the parse has met, so the answer depends on the order of the schemas: with
+`Holder` written before the components `First` and `Second` that both declare `$dynamicAnchor: T`, `#T` resolves to
+`Second`, written after them to `First`. With it the document as loaded decides: the first declaration in document
+order. A `$ref` or `$dynamicRef` to a plain name several schemas of a document declare, which JSON Schema leaves
+undefined and which warns either way, names the first declaration too, where it names the last without the option.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input dynamic_ref_anchor_parse_order.yaml --read-dynamic-anchors-in-document-order # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-dynamic-anchors-in-document-order` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.1.0
+    info:
+      title: dynamic anchor parse order
+      version: "1"
+    paths: {}
+    components:
+      schemas:
+        Holder:
+          type: object
+          properties:
+            item:
+              $dynamicRef: "#T"
+        First:
+          $dynamicAnchor: T
+          type: object
+          properties:
+            first:
+              type: integer
+        Second:
+          $dynamicAnchor: T
+          type: object
+          properties:
+            second:
+              type: string
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  dynamic_ref_anchor_parse_order.yaml
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+
+        class First(BaseModel):
+            first: int | None = None
+
+
+        class Second(BaseModel):
+            second: str | None = None
+
+
+        class Holder(BaseModel):
+            item: First | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  dynamic_ref_anchor_parse_order.yaml
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+
+        class First(BaseModel):
+            first: int | None = None
+
+
+        class Second(BaseModel):
+            second: str | None = None
+
+
+        class Holder(BaseModel):
+            item: Second | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-escaped-ref-pointers` {#read-escaped-ref-pointers}
+
+Read the escapes of a `$ref` JSON pointer as the characters they encode.
+
+A pointer writes `/` in a name as `~1`, `~` as `~0`, and, in a URI fragment, any other character percent-encoded
+(`%20` for a space). Without this option a reference keeps the escaped text as the key of its target, so the definition
+it names, keyed by its name, gets a copy named after the escaped text (`Line20Item` beside `LineItem`, `Tax1rate`
+beside `TaxRate`), which the field takes. With it every spelling of a pointer names the one model of its target, keyed
+as the `api` scope keys it; a model a reference adds is named after the decoded name, and a `--model-name-map` key that
+names a path matches it in any spelling, in the `api` scope too, where the first of the keys that spell one path renames
+it. A `/` written unescaped inside a name is a separator then, as JSON Pointer reads it, also after a `~1`, so such a
+pointer warns as a dangling reference, unless the name holds `://`, which is still read whole.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input escaped_ref_pointers.json --read-escaped-ref-pointers # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-escaped-ref-pointers` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Order",
+      "type": "object",
+      "properties": {
+        "spaced": {"$ref": "#/$defs/Line%20Item"},
+        "slashed": {"$ref": "#/$defs/tax~1rate"},
+        "tilded": {"$ref": "#/$defs/note~0text"},
+        "percent": {"$ref": "#/$defs/50%25"},
+        "raw": {"$ref": "#/$defs/Line Item"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/Line%20Item"}}
+      },
+      "$defs": {
+        "Line Item": {"type": "object", "properties": {"sku": {"type": "string"}}, "required": ["sku"]},
+        "tax/rate": {"type": "object", "properties": {"rate": {"type": "number"}}},
+        "note~text": {"type": "object", "properties": {"body": {"type": "string"}}},
+        "50%": {"type": "object", "properties": {"share": {"type": "integer"}}}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  escaped_ref_pointers.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+
+        class LineItem(BaseModel):
+            sku: str
+
+
+        class TaxRate(BaseModel):
+            rate: float | None = None
+
+
+        class NoteText(BaseModel):
+            body: str | None = None
+
+
+        class Field50(BaseModel):
+            share: int | None = None
+
+
+        class Order(BaseModel):
+            spaced: LineItem | None = None
+            slashed: TaxRate | None = None
+            tilded: NoteText | None = None
+            percent: Field50 | None = None
+            raw: LineItem | None = None
+            items: list[LineItem] | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  escaped_ref_pointers.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+
+        class LineItem(BaseModel):
+            sku: str
+
+
+        class TaxRate(BaseModel):
+            rate: float | None = None
+
+
+        class NoteText(BaseModel):
+            body: str | None = None
+
+
+        class Field50(BaseModel):
+            share: int | None = None
+
+
+        class Field5025(BaseModel):
+            share: int | None = None
+
+
+        class Line20Item(BaseModel):
+            sku: str
+
+
+        class Note0text(BaseModel):
+            body: str | None = None
+
+
+        class Tax1rate(BaseModel):
+            rate: float | None = None
+
+
+        class Order(BaseModel):
+            spaced: Line20Item | None = None
+            slashed: Tax1rate | None = None
+            tilded: Note0text | None = None
+            percent: Field5025 | None = None
+            raw: LineItem | None = None
+            items: list[Line20Item] | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-ids-with-empty-fragment` {#read-ids-with-empty-fragment}
+
+Read an `$id` that ends with an empty fragment as the document that declares it.
+
+JSON Schema draft 7 allows the root `$id` to be written with or without an empty fragment
+(`https://example.com/item.json#` or `https://example.com/item.json`); both name the same resource. Without this
+option the generator records the `$id` as written, so a `$ref` to it in the same document
+(`https://example.com/item.json#`, or a pointer after it) loads the document at that URL from the network: the run
+fails where the server returns a copy the generator refuses, where nothing can be fetched, and where the output is
+one file and the fetched copy is a second module; with an output directory the fetched copy is written as a second
+module, as in 0.96.0. Such a run warns before it loads the document and names this option. With
+`--read-ids-with-empty-fragment` the `$id` is read as the URI without the empty fragment, so the reference resolves
+inside the document and nothing is fetched.
+
+**Related:** [`--allow-remote-refs`](general-options.md#allow-remote-refs)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input ninjs_1_0.json --read-ids-with-empty-fragment # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-ids-with-empty-fragment` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "$id": "http://www.iptc.org/std/ninjs/ninjs-schema_1.0.json#",
+      "title": "NewsItem",
+      "type": "object",
+      "properties": {
+        "uri": {"type": "string"},
+        "associations": {
+          "type": "object",
+          "additionalProperties": {"$ref": "http://www.iptc.org/std/ninjs/ninjs-schema_1.0.json#"}
+        }
+      },
+      "required": ["uri"]
+    }
+    ```
+
+    **Output:**
+
+    <!-- fmt: off -->
+
+    ```python
+    # generated by datamodel-codegen:
+    #   filename:  ninjs_1_0.json
+
+    from __future__ import annotations
+
+    from pydantic import BaseModel
+
+
+    class NewsItem(BaseModel):
+        uri: str
+        associations: dict[str, NewsItem] | None = None
+
+
+    NewsItem.model_rebuild()
+    ```
+
+    <!-- fmt: on -->
+
+---
+
+## `--read-input-model-dataclass-fields-by-alias` {#read-input-model-dataclass-fields-by-alias}
+
+Read the fields of a Pydantic dataclass by their aliases with --input-model.
+
+`--input-model` gives each field the Python type of its model, such as `deque[int]`, where JSON Schema cannot spell
+it. A Pydantic dataclass is read by its annotations, keyed by field name, so a field with an alias takes the type its
+JSON Schema spells (`list[int]`) instead. With this option the fields of a Pydantic dataclass are read with their
+aliases, as those of a model, so an aliased field keeps its Python type like one without.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input schema.json --input-model mymodule:Outer --read-input-model-dataclass-fields-by-alias # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-input-model-dataclass-fields-by-alias` - the option documented here
+
+??? example "Examples"
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+        #   timestamp: 1985-10-26T08:21:00+00:00
+
+        from __future__ import annotations
+
+        from collections import deque
+
+        from pydantic import BaseModel, Field
+
+
+        class Inner(BaseModel):
+            myItems: deque[int] | None = Field(None, title='Myitems')
+            other_items: deque[int] | None = Field(None, title='Other Items')
+
+
+        class Outer(BaseModel):
+            inner: Inner
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+        #   timestamp: 1985-10-26T08:21:00+00:00
+
+        from __future__ import annotations
+
+        from collections import deque
+
+        from pydantic import BaseModel, Field
+
+
+        class Inner(BaseModel):
+            myItems: list[int] | None = Field(None, title='Myitems')
+            other_items: deque[int] | None = Field(None, title='Other Items')
+
+
+        class Outer(BaseModel):
+            inner: Inner
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-ref-siblings-in-closed-allof-members` {#read-ref-siblings-in-closed-allof-members}
+
+Read every keyword beside a `$ref` that a closed allOf member evaluates.
+
+An allOf member with `unevaluatedProperties: false` closes the model where the schemas it evaluates name every
+property they evaluate. Without this option the keywords beside an allOf `$ref` of those schemas are read only where
+that `$ref` member holds an applicator (`allOf`, `anyOf`, `oneOf`, `if`), `patternProperties`, `additionalProperties`
+or `unevaluatedProperties`, as in 0.97.0: a `dependentSchemas` beside the `$ref`, which evaluates `owner` once `status`
+is present, is not read, so the model forbids extra keys and rejects `{"status": "x", "owner": "y"}`, which the schema
+accepts. With it they are read as the schema validators read them, wherever the schema version applies the keywords
+beside a `$ref`, so the member does not close the model and the payload validates.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input allof_unevaluated_closed_member_ref_siblings.json --read-ref-siblings-in-closed-allof-members # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-ref-siblings-in-closed-allof-members` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Filters",
+      "type": "object",
+      "$defs": {
+        "Base": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "properties": {
+        "status": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "unevaluatedProperties": false,
+          "allOf": [
+            {
+              "$ref": "#/$defs/Base",
+              "dependentSchemas": {
+                "status": {
+                  "properties": {
+                    "owner": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  allof_unevaluated_closed_member_ref_siblings.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+
+        class Base(BaseModel):
+            status: str | None = None
+
+
+        class Filters(Base):
+            status: str | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  allof_unevaluated_closed_member_ref_siblings.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, ConfigDict
+
+
+        class Base(BaseModel):
+            status: str | None = None
+
+
+        class Filters(Base):
+            model_config = ConfigDict(
+                extra='forbid',
+            )
+            status: str | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-refs-in-their-resources` {#read-refs-in-their-resources}
+
+Read each `$ref` in the schema resource that encloses it, and every `$id`, `$anchor` and
+`$dynamicAnchor` wherever a document holds schemas.
+
+A `$defs` member with its own `$id` is a schema resource: a pointer written inside it, such as `#/$defs/Code`, names
+that resource's `$defs`. Without this option a `$defs` member that holds definitions but no schema keywords is read
+for its entries alone, so its `$id` declares nothing and the pointer names the root's `Code`; the field then accepts
+the root's values instead of the resource's. The option also reads a schema an OpenAPI operation, webhook or component
+holds inline as a resource of its own, names the schema a plain-name anchor of another document declares (a
+`$dynamicAnchor`, an anchor in a version namespace, a draft-07 `$id: "#name"`, an OpenAPI component's `$anchor`), and
+never fetches a URL a document of the run declares; without it those give `Any` models or a request, as in 0.100.0.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input embedded_resource_definitions.json --read-refs-in-their-resources # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-refs-in-their-resources` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Main",
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "https://example.com/wrap.json#/$defs/Status"},
+        "nested": {"$ref": "#/$defs/Wrap/$defs/Status"},
+        "alias": {"$ref": "https://example.com/wrap.json#/$defs/Alias"}
+      },
+      "$defs": {
+        "Code": {"type": "string", "enum": ["x", "y"]},
+        "Wrap": {
+          "$id": "https://example.com/wrap.json",
+          "$defs": {
+            "Status": {"type": "object", "properties": {"code": {"$ref": "#/$defs/Code"}}},
+            "Alias": {"allOf": [{"$ref": "#/$defs/Code"}]},
+            "Code": {"type": "string", "enum": ["a", "b"]}
+          }
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  embedded_resource_definitions.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Code(Enum):
+            x = 'x'
+            y = 'y'
+
+
+        class CodeModel(Enum):
+            a = 'a'
+            b = 'b'
+
+
+        class Status(BaseModel):
+            code: CodeModel | None = None
+
+
+        class Alias(RootModel[CodeModel]):
+            root: CodeModel
+
+
+        class Main(BaseModel):
+            status: Status | None = None
+            nested: Status | None = None
+            alias: Alias | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  embedded_resource_definitions.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Code(Enum):
+            x = 'x'
+            y = 'y'
+
+
+        class Alias(RootModel[Code]):
+            root: Code
+
+
+        class Code1(Enum):
+            a = 'a'
+            b = 'b'
+
+
+        class Status(BaseModel):
+            code: Code | None = None
+
+
+        class Main(BaseModel):
+            status: Status | None = None
+            nested: Status | None = None
+            alias: Alias | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-schema-version-per-document` {#read-schema-version-per-document}
+
+Read each document by the schema version it declares.
+
+Without the option the schema version of the document parsed first decides, for every document of a run, whether the
+keywords beside a `$ref` apply and which features of its version are read (`const`, `prefixItems`, `$id`, `$defs`).
+With `--read-schema-version-per-document` each document is read by the version its `$schema`, `openapi` or `asyncapi`
+field declares; a referenced document that declares none takes the version of the document whose reference loads it,
+and an input document that declares none is read as it is on its own. Here the draft-07 document ignores the `maximum`
+beside its allOf `$ref`, as draft 7 says, and the 2020-12 root keeps it. An OpenAPI 3.1 document reads the keywords
+beside a `$ref` as JSON Schema 2020-12 does, and the property-count rule of `--generate-schema-validators` leaves out a
+`minProperties` beside an allOf `$ref` of a draft-07 document. An explicit `--schema-version` reads every document by
+that version, with or without the option, except that without it the schema validators of
+`--generate-schema-validators` read an OpenAPI or AsyncAPI document as draft 7.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input root.json --read-schema-version-per-document # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-schema-version-per-document` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Root",
+      "type": "object",
+      "properties": {
+        "legacy": {
+          "$ref": "legacy_draft07.json#/definitions/Score"
+        },
+        "score": {
+          "$ref": "#/$defs/Score"
+        }
+      },
+      "$defs": {
+        "Positive": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "Score": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Positive",
+              "maximum": 10
+            }
+          ]
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  root.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel, conint
+
+
+        class Positive(RootModel[conint(ge=1)]):
+            root: conint(ge=1)
+
+
+        class Score(RootModel[conint(ge=1, le=10)]):
+            root: conint(ge=1, le=10)
+
+
+        class ScoreModel(RootModel[Positive]):
+            root: Positive
+
+
+        class Root(BaseModel):
+            legacy: ScoreModel | None = None
+            score: Score | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  root.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel, conint
+
+
+        class Score(RootModel[conint(ge=1, le=10)]):
+            root: conint(ge=1, le=10)
+
+
+        class Positive(RootModel[conint(ge=1)]):
+            root: conint(ge=1)
+
+
+        class Root(BaseModel):
+            legacy: Score | None = None
+            score: Score | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-single-allof-refs-in-their-documents` {#read-single-allof-refs-in-their-documents}
+
+Read the target of an allOf of one `$ref` in the document that holds the schema.
+
+A schema whose `allOf` is one local `$ref` alone (`Status: {allOf: [{$ref: "#/definitions/Code"}]}`) is typed by
+its target: a root model over the referenced enum (`Status(RootModel[Code])`), a root model over a `true` target, or
+refused when the target is `false`. Without this option the target is read at the same pointer of the input
+document, not of the document that holds the schema, and a plain-name anchor such as `#code` is read as a pointer
+that names nothing. In a file the input refers to, such a schema is then written as a copy of the enum
+(`class Status(Enum)`), or as a root model when the input document happens to hold an enum at that pointer, and a
+`false` there refuses the valid file; an anchor reference gives a copy of the enum in one file too, as in 0.96.0.
+With `--read-single-allof-refs-in-their-documents` the target is read as every other `$ref` is read, so the schema
+takes the form the same schemas take in one file. The copy and the root model accept the same values; the option
+changes the classes written, and a referenced `true` target that was written as an empty model now accepts every
+value, as the schema does.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input main.json --read-single-allof-refs-in-their-documents # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-single-allof-refs-in-their-documents` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "Main",
+      "type": "object",
+      "properties": {
+        "status": {"$ref": "other.json#/definitions/Status"}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  main.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Code(Enum):
+            a = 'a'
+            b = 'b'
+
+
+        class Status(RootModel[Code]):
+            root: Code
+
+
+        class Main(BaseModel):
+            status: Status | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  main.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel
+
+
+        class Code(Enum):
+            a = 'a'
+            b = 'b'
+
+
+        class Status(Enum):
+            a = 'a'
+            b = 'b'
+
+
+        class Main(BaseModel):
+            status: Status | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-yaml-1-1-numbers-as-text` {#read-yaml-1-1-numbers-as-text}
+
+Read the unquoted YAML values that only YAML 1.1 reads as numbers as their text.
+
+PyYAML reads YAML 1.1, where an unquoted value of digits joined by `_` (`18_24`, `1_000`) or by `:` in base 60
+(`16:9` is 969, `00:00:00.00` is 0.0) is a number. OpenAPI names YAML 1.2, which reads such a value as a string, as the
+optional `ryaml` reader does. With this option they are their text everywhere: in `enum`, `default`, `const`,
+`examples`, extensions and YAML data input, so an enum of aspect ratios keeps the values `'16:9'` and `'4:3'`.
+
+Without it they are the numbers YAML 1.1 reads, as before, except in a document that these numbers make invalid: where
+a string is required (a `pattern`, `format`, `title` or `description`, a component, path or property name, an item of
+`required`) such a document is read again with these values as their text, and with the numbers elsewhere.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input ratio.yaml --read-yaml-1-1-numbers-as-text # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-yaml-1-1-numbers-as-text` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.0.0
+    info: {title: t, version: '1'}
+    paths: {}
+    components:
+      schemas:
+        VideoAspectRatio:
+          type: string
+          enum:
+            - 16:9
+            - 4:3
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ratio.yaml
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+
+        class VideoAspectRatio(Enum):
+            field_16_9 = '16:9'
+            field_4_3 = '4:3'
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ratio.yaml
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+
+        class VideoAspectRatio(Enum):
+            field_969 = 969
+            field_243 = 243
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--reuse-every-reached-input-model-type` {#reuse-every-reached-input-model-type}
+
+Reach the types to reuse through every model kind and write no copy of an imported type.
+
+With `--input-model-ref-strategy reuse-all` or `reuse-foreign` the types an input model reaches are imported from its
+module instead of generated. Reuse follows the fields of Pydantic models only, so a type reached through a dataclass
+field is still generated: `Color`, which only the dataclass `Box` uses, is written although `Box` is imported
+(reuse-all), or written beside the imported `Size` (reuse-foreign). A field whose Python type the output keeps, such as
+`Mapping[str, Item]`, imports `Item`, and a copy of `Item` (`ItemModel`) is written too. With this option reuse follows
+the fields of dataclasses, TypedDicts and msgspec Structs too, and a type that the Python type of a field imports is
+reused instead of copied, so references to it name the import.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input schema.json --input-model mymodule:Order --input-model-ref-strategy reuse-foreign --reuse-every-reached-input-model-type # (1)!
+    ```
+
+    1. :material-arrow-left: `--reuse-every-reached-input-model-type` - the option documented here
+
+??? example "Examples"
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+        #   timestamp: 1985-10-26T08:21:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel
+
+        from reached_types import Color, Size
+
+
+        class Box(BaseModel):
+            color: Color
+
+
+        class Order(BaseModel):
+            box: Box
+            size: Size
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  <stdin>
+        #   timestamp: 1985-10-26T08:21:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel
+
+        from reached_types import Size
+
+
+        class Color(Enum):
+            red = 'red'
+            blue = 'blue'
+
+
+        class Box(BaseModel):
+            color: Color
+
+
+        class Order(BaseModel):
+            box: Box
+            size: Size
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--schema-version` {#schema-version}
 
 Schema version to use for parsing.
@@ -788,7 +2025,7 @@ or OpenAPI (3.0, 3.1, 3.2). Default is 'auto' (detected from $schema or openapi 
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --schema-version draft-07 # (1)!
+    datamodel-codegen --input simple_string.json --schema-version draft-07 # (1)!
     ```
 
     1. :material-arrow-left: `--schema-version` - the option documented here
@@ -1030,7 +2267,7 @@ The `--schema-version-mode` option controls how schema version validation is per
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --schema-version-mode lenient # (1)!
+    datamodel-codegen --input simple_string.json --schema-version-mode lenient # (1)!
     ```
 
     1. :material-arrow-left: `--schema-version-mode` - the option documented here

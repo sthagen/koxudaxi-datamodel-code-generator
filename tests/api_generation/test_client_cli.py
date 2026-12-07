@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from datamodel_code_generator import generate, load_pyproject_config
+from datamodel_code_generator import LeftoverFilesWarning, generate, load_pyproject_config
 from datamodel_code_generator.__main__ import Exit
 from tests.api_generation.support.client_generation import (
     client_cli_arguments,
@@ -19,26 +19,30 @@ from tests.api_generation.support.client_generation import (
     client_generate_options,
     prepare_client_case,
 )
-from tests.conftest import assert_generated_modules_output, assert_output, create_assert_file_content
+from tests.conftest import assert_generated_modules_output, assert_output
 from tests.main.conftest import run_main_and_assert, run_main_with_args, run_main_with_system_exit
 
 DATA = Path(__file__).parents[1] / "data"
 SOURCE = DATA / "generation_platform" / "client"
 CLI = SOURCE / "cli"
-EXPECTED = DATA / "expected" / "main" / "generation_platform" / "client"
-DEPENDENCIES = (EXPECTED / "cli" / "dependencies.txt").read_text(encoding="utf-8")
 OPTIONS = [
     *("--target-python-version", "3.11", "--openapi-scopes", "schemas", "api"),
     *("--output-model-type", "pydantic_v2.BaseModel", "--formatters", "builtin", "--disable-timestamp"),
 ]
+ASYNCAPI_OPTIONS = [
+    *("--target-python-version", "3.11", "--output-model-type", "pydantic_v2.BaseModel"),
+    *("--formatters", "builtin", "--disable-timestamp"),
+]
 PACKAGES = ["--client-package", "client", "--client-model-package", "models"]
 CLIENT = ["--generate-client", "httpx2", "--client-output", "client", *PACKAGES]
+MISSING = ["--use-missing-sentinel", "--target-pydantic-version", "2.14"]
+SENTINEL_TARGET = (
+    "Error: The client target needs --target-pydantic-version 2.14 for --use-missing-sentinel, so that the models "
+    "import MISSING from pydantic\n"
+)
 DOC_OPTIONS = ["--input-file-type", "openapi", "--output", "models.py", *OPTIONS, *CLIENT]
 DOC_INPUT = "generation_platform/client/cli/options.yaml"
-DOC_OUTPUT = "main/generation_platform/client/cli/options"
 SYNC = "client/resources/pets/_sync.py"
-
-assert_file_content = create_assert_file_content(EXPECTED)
 
 
 def _inputs(root: Path, *pyproject: str) -> list[tuple[Path, Path]]:
@@ -73,6 +77,50 @@ def _methods(module: Path, root: Path) -> str:
     )
 
 
+_NEW_LETTER_DOCUMENT = {
+    "openapi": "3.1.0",
+    "info": {"title": "Pets", "version": "1"},
+    "servers": [{"url": "https://example.com"}],
+    "paths": {
+        "/pets": {
+            "get": {
+                "operationId": "listPets",
+                "summary": "List \U0001e4d0 pets",
+                "tags": ["pets"],
+                "parameters": [{"name": "q\U0001e4d0", "in": "query", "schema": {"type": "string"}}],
+                "responses": {
+                    "200": {
+                        "description": "ok \U0001e4d0",
+                        "content": {"application/json": {"schema": {"type": "string"}}},
+                    }
+                },
+            }
+        }
+    },
+}
+"""An operation whose summary, query parameter and response hold U+1E4D0, a letter Python 3.11 does not print."""
+
+
+def test_client_cli_quotes_text_alike_whatever_python_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write the names of an operation's parameters as the newest Python writes them, whatever Python generates them.
+
+    ``repr()`` of Python 3.11 escapes U+1E4D0, which later Pythons print as itself.
+    """
+    monkeypatch.chdir(tmp_path)
+    Path("api.json").write_text(json.dumps(_NEW_LETTER_DOCUMENT), encoding="utf-8")
+    run_main_with_args([
+        "--input",
+        "api.json",
+        "--input-file-type",
+        "openapi",
+        "--output",
+        "models.py",
+        *OPTIONS,
+        *CLIENT,
+    ])
+    assert_output((tmp_path / "client" / "_operations.py").read_text(encoding="utf-8"), suffix=".py")
+
+
 def test_client_cli_generate(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -84,10 +132,10 @@ def test_client_cli_generate(
         input_file_type="openapi",
         extra_args=[*OPTIONS, *CLIENT],
         copy_files=_inputs(tmp_path),
-        capsys=capsys,
-        expected_stderr=DEPENDENCIES,
+        name="model",
     )
-    assert_file_content(tmp_path / SYNC, "cli/options/_sync.py")
+    assert_output(capsys.readouterr().err, name="stderr")
+    assert_output((tmp_path / SYNC).read_text(encoding="utf-8"), name="client", suffix=".py")
     run_main_and_assert(
         input_path=Path("options.yaml"),
         output_path=Path("models.py"),
@@ -95,6 +143,7 @@ def test_client_cli_generate(
         extra_args=[*OPTIONS, *CLIENT, "--check"],
         capsys=capsys,
         assert_no_stderr=True,
+        name="model",
     )
     (tmp_path / SYNC).write_text("# edited\n", encoding="utf-8")
     run_main_and_assert(
@@ -104,7 +153,7 @@ def test_client_cli_generate(
         extra_args=[*OPTIONS, *CLIENT, "--check"],
         expected_exit=Exit.DIFF,
         capsys=capsys,
-        expected_stdout_path=EXPECTED / "cli" / "check-edited.txt",
+        derived_stdout=True,
         assert_no_stderr=True,
     )
 
@@ -122,8 +171,9 @@ def test_client_cli_nested_models(
         *CLIENT,
         *("--client-model-package", "client.models"),
     ]
-    run_main_with_args(arguments, capsys=capsys, expected_stderr=DEPENDENCIES)
-    assert_file_content(tmp_path / "client" / "models.py", "cli/options/models.py")
+    run_main_with_args(arguments)
+    assert_output(capsys.readouterr().err, name="stderr")
+    assert_output((tmp_path / "client" / "models.py").read_text(encoding="utf-8"), suffix=".py")
     run_main_with_args([*arguments, "--check"], capsys=capsys, assert_no_stderr=True)
     (tmp_path / "client" / "extensions.py").write_text("# User extension\n", encoding="utf-8")
     (tmp_path / "client" / "models.py").unlink()
@@ -131,7 +181,7 @@ def test_client_cli_nested_models(
         [*arguments, "--check"],
         expected_exit=Exit.DIFF,
         capsys=capsys,
-        expected_stdout_path=EXPECTED / "cli" / "check-nested.txt",
+        derived_stdout=True,
         assert_no_stderr=True,
     )
 
@@ -164,25 +214,24 @@ def test_client_cli_equivalence(
             (elsewhere := tmp_path / "elsewhere").mkdir()
             monkeypatch.chdir(elsewhere)
             generate(tmp_path / source, config=load_pyproject_config(tmp_path))
-    expected, modules = client_cli_modules(case, tmp_path)
-    assert_generated_modules_output(modules, EXPECTED / "packages" / expected / "pydantic_v2_BaseModel")
+    _, modules = client_cli_modules(case, tmp_path)
+    assert_generated_modules_output(modules)
 
 
 @pytest.mark.parametrize(
-    ("name", "arguments"),
+    "arguments",
     [
-        ("base", []),
-        ("profile", ["--profile", "unpack"]),
-        ("cli-over-profile", ["--profile", "unpack", "--client-signature-style", "explicit"]),
-        ("operation-over-cli", ["--client-body-arguments", "both"]),
-        ("cli-table", ["--client-operations", '{"/paths/~1pets/post": {"name": "add"}}']),
-        ("cli-empty-table", ["--client-operations", "{}"]),
-        ("profile-output", ["--profile", "elsewhere"]),
-        ("cli-output", ["--profile", "elsewhere", "--client-output", "service"]),
+        pytest.param([], id="base"),
+        pytest.param(["--profile", "unpack"], id="profile"),
+        pytest.param(["--profile", "unpack", "--client-signature-style", "explicit"], id="cli-over-profile"),
+        pytest.param(["--client-body-arguments", "both"], id="operation-over-cli"),
+        pytest.param(["--client-operations", '{"/paths/~1pets/post": {"name": "add"}}'], id="cli-table"),
+        pytest.param(["--client-operations", "{}"], id="cli-empty-table"),
+        pytest.param(["--profile", "elsewhere"], id="profile-output"),
+        pytest.param(["--profile", "elsewhere", "--client-output", "service"], id="cli-output"),
     ],
 )
 def test_client_cli_precedence(
-    name: str,
     arguments: list[str],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -194,11 +243,10 @@ def test_client_cli_precedence(
     """
     monkeypatch.chdir(tmp_path)
     _copy(tmp_path, "pyproject-precedence.toml")
-    run_main_with_args(arguments, capsys=capsys, expected_stderr=DEPENDENCIES)
+    run_main_with_args(arguments)
+    notice = capsys.readouterr().err
     report = "".join(_methods(path, tmp_path) for path in sorted(tmp_path.glob("*/resources/pets/_sync.py")))
-    assert_output(
-        f"$ datamodel-codegen {' '.join(arguments)}\n{report}", EXPECTED / "cli" / "precedence" / f"{name}.txt"
-    )
+    assert_output(f"$ datamodel-codegen {' '.join(arguments)}\n{notice}{report}")
 
 
 def test_client_cli_pyproject_paths(
@@ -212,7 +260,8 @@ def test_client_cli_pyproject_paths(
     work.mkdir(parents=True)
     _copy(project, "pyproject-paths.toml")
     monkeypatch.chdir(work)
-    run_main_with_args([], capsys=capsys, expected_stderr=DEPENDENCIES)
+    run_main_with_args([])
+    notices = capsys.readouterr().err
     helpers = (
         (CLI / "protocols.json")
         .read_text(encoding="utf-8")
@@ -226,13 +275,12 @@ def test_client_cli_pyproject_paths(
             *("--client-output", "service", "--client-protocols", helpers),
             *("--client-operations", '{"../options.yaml#/paths/~1pets/get": {"name": "find_pets"}}'),
         ],
-        capsys=capsys,
-        expected_stderr=DEPENDENCIES,
     )
+    notices += capsys.readouterr().err
     packages = sorted(path.parents[1] for path in tmp_path.rglob("protocols/_helpers.py"))
     assert_output(
-        "".join(_methods(path / "resources" / "pets" / "_sync.py", tmp_path) for path in packages),
-        EXPECTED / "cli" / "pyproject-paths.txt",
+        notices.replace(project.as_posix(), "<project>")
+        + "".join(_methods(path / "resources" / "pets" / "_sync.py", tmp_path) for path in packages),
     )
 
 
@@ -244,8 +292,13 @@ def test_client_cli_pyproject_protocols_file(
     work.mkdir(parents=True)
     _copy(project, "pyproject-protocols.toml")
     monkeypatch.chdir(work)
-    run_main_with_args([], capsys=capsys, expected_stderr=DEPENDENCIES)
-    assert_file_content(project / "client" / "protocols" / "_helpers.py", "cli/options/protocols/_helpers.py")
+    run_main_with_args([])
+    assert_output(
+        capsys.readouterr().err.replace(project.as_posix(), "<project>"),
+    )
+    assert_output(
+        (project / "client" / "protocols" / "_helpers.py").read_text(encoding="utf-8"), name="helpers", suffix=".py"
+    )
 
 
 def _json_files(root: Path, *pyproject: str) -> None:
@@ -303,11 +356,13 @@ def test_client_cli_json_file_documents(
     work.mkdir(parents=True)
     _json_files(project, *pyproject)
     monkeypatch.chdir(work)
-    run_main_with_args(
-        [argument.format(project=project) for argument in arguments], capsys=capsys, expected_stderr=DEPENDENCIES
+    run_main_with_args([argument.format(project=project) for argument in arguments])
+    assert_output(
+        capsys.readouterr().err.replace(project.as_posix(), "<project>"),
+        name="notice",
     )
-    assert_file_content(project / "client" / "protocols" / "_helpers.py", "cli/json-files/_helpers.py")
-    assert_output(_methods(project / SYNC, tmp_path), EXPECTED / "cli" / "json-files" / "documents.txt")
+    assert_output((project / "client" / "protocols" / "_helpers.py").read_text(encoding="utf-8"), suffix=".py")
+    assert_output(_methods(project / SYNC, tmp_path), name="documents")
 
 
 @pytest.mark.parametrize(
@@ -338,7 +393,6 @@ def test_client_cli_json_file_errors(
     )
     assert_output(
         capsys.readouterr().err.replace(tmp_path.resolve().as_posix(), "<root>"),
-        EXPECTED / "cli" / "json-files" / f"{name}.txt",
     )
 
 
@@ -355,7 +409,7 @@ def test_client_cli_generate_pyproject_config(capsys: pytest.CaptureFixture[str]
             "--generate-pyproject-config",
         ],
         capsys=capsys,
-        expected_stdout_path=EXPECTED / "cli" / "pyproject-config.txt",
+        derived_stdout=True,
     )
 
 
@@ -365,9 +419,7 @@ def test_client_cli_generate_cli_command(
     """Print the client keys of pyproject.toml as command-line options, like model keys."""
     monkeypatch.chdir(tmp_path)
     shutil.copy2(CLI / "pyproject-configured.toml", tmp_path / "pyproject.toml")
-    run_main_with_args(
-        ["--generate-cli-command"], capsys=capsys, expected_stdout_path=EXPECTED / "cli" / "cli-command.txt"
-    )
+    run_main_with_args(["--generate-cli-command"], capsys=capsys, derived_stdout=True)
 
 
 def test_client_cli_ignore_pyproject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -430,7 +482,6 @@ def test_client_cli_selector_replaces_pyproject(
     )
     assert_output(
         f"{written} {(tmp_path / written).is_dir()}\n{unwritten} {(tmp_path / unwritten).exists()}\n",
-        EXPECTED / "cli" / f"selected-{written}.txt",
     )
 
 
@@ -458,6 +509,36 @@ def test_client_cli_selector_replaces_pyproject(
             [*OPTIONS, *CLIENT, "--server-layout", "single"],
             "--server-layout requires --generate-server",
         ),
+        (
+            [*OPTIONS, *CLIENT, "--input-file-type", "jsonschema"],
+            "--generate-client requires --input-file-type openapi or asyncapi, not jsonschema",
+        ),
+        (
+            [*OPTIONS, *CLIENT, "--client-asyncapi-perspective", "client"],
+            "--client-asyncapi-perspective requires --input-file-type asyncapi",
+        ),
+        (
+            [*OPTIONS, *CLIENT, "--input-file-type", "asyncapi", "--client-protocols", "{}"],
+            "--client-protocols cannot be used with --input-file-type asyncapi, whose channels the client opens",
+        ),
+        (
+            [
+                *OPTIONS,
+                "--input-file-type",
+                "asyncapi",
+                *("--generate-server", "fastapi", "--server-output", "server", "--server-package", "server"),
+                *("--server-model-package", "models"),
+            ],
+            "--generate-server requires --input-file-type openapi, not asyncapi",
+        ),
+        (
+            [*OPTIONS, *CLIENT, "--input-file-type", "asyncapi", "--client-tools", "functions"],
+            "--client-tools cannot be used with --input-file-type asyncapi, whose channels are sessions, not calls",
+        ),
+        (
+            [*OPTIONS, *CLIENT, "--output-model-type", "dataclasses.dataclass", "--client-tools", "functions"],
+            "--client-tools requires --output-model-type pydantic_v2.BaseModel or pydantic_v2.dataclass",
+        ),
     ],
     ids=[
         "client-option",
@@ -466,6 +547,12 @@ def test_client_cli_selector_replaces_pyproject(
         "no-client-settings",
         "missing-settings",
         "server-option",
+        "input-file-type",
+        "asyncapi-perspective-openapi",
+        "asyncapi-protocols",
+        "asyncapi-server",
+        "tools-asyncapi",
+        "tools-backend",
     ],
 )
 def test_client_cli_usage(
@@ -525,7 +612,7 @@ def test_client_cli_invalid_pyproject(
 
 
 def _payload(result: dict[str, Any], root: Path) -> list[str]:
-    """Describe a generation payload and whether each file it reports matches the published file.
+    """Describe a generation payload, its target, and whether each file it reports matches the published file.
 
     The copied runtime modules are reported together.
     """
@@ -533,6 +620,7 @@ def _payload(result: dict[str, Any], root: Path) -> list[str]:
     runtime = [matched for path, matched in matches.items() if "_runtime" in Path(path).parts]
     return [
         f"kind {result['kind']}; output {result['output']}",
+        f"target {json.dumps(result['target'])}",
         *(
             f"file {path}; matches published {matched}"
             for path, matched in matches.items()
@@ -564,9 +652,279 @@ def test_client_cli_generation_json(
     lines.append("$ datamodel-codegen --all-jobs --output-format json")
     for job in json.loads(jobs.out)["jobs"]:
         lines.extend((f"job {job['name']}", *_payload(job["result"], tmp_path)))
-    assert_output(single.err, EXPECTED / "cli" / "dependencies.txt")
-    assert_output(jobs.err, EXPECTED / "cli" / "shared-models-dependencies.txt")
-    assert_output("\n".join(lines).replace(Path.cwd().as_posix(), "<root>") + "\n", EXPECTED / "cli" / "json.txt")
+    assert_output(single.err, name="notice")
+    assert_output(jobs.err, name="jobs_notice")
+    assert_output("\n".join(lines).replace(Path.cwd().as_posix(), "<root>") + "\n", name="payload")
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param(["--target-pydantic-version", "2.14", "--use-missing-sentinel"], id="target-2.14-missing"),
+        pytest.param(["--target-pydantic-version", "2.14"], id="target-2.14"),
+        pytest.param(["--output-model-type", "pydantic_v2.dataclass", *MISSING], id="dataclass-missing"),
+        pytest.param(
+            [
+                *("--target-pydantic-version", "2", "--output-model-type", "msgspec.Struct"),
+                *("--use-msgspec-tagged-unions", "--use-msgspec-nullable-enum-alias"),
+            ],
+            id="target-2-msgspec",
+        ),
+        pytest.param(
+            ["--target-pydantic-version", "2", "--output-model-type", "dataclasses.dataclass"], id="target-2-dataclass"
+        ),
+        pytest.param(
+            ["--target-pydantic-version", "2", "--output-model-type", "typing.TypedDict"], id="target-2-typed-dict"
+        ),
+    ],
+)
+def test_client_cli_pydantic_dependency(
+    arguments: list[str],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Print and document the pydantic requirement that the pydantic imports of the models need.
+
+    A backend without pydantic prints no pydantic requirement, so it accepts any target pydantic version.
+    """
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, *arguments],
+        copy_files=_inputs(tmp_path),
+        skip_code_validation=True,
+    )
+    models = Path("models.py").read_text(encoding="utf-8").splitlines(keepends=True)
+    readme = Path("client", "README.md").read_text(encoding="utf-8").splitlines(keepends=True)
+    assert_output(
+        "".join((
+            capsys.readouterr().err,
+            *(line for line in models if "MISSING" in line and "import" in line),
+            *(line for line in readme if "pydantic>=" in line),
+        )),
+    )
+
+
+@pytest.mark.parametrize("client", [[], CLIENT], ids=["models", "client"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        [],
+        ["--output-model-type", "pydantic_v2.dataclass"],
+    ],
+    ids=["missing-sentinel", "dataclass-missing-sentinel"],
+)
+def test_client_cli_missing_sentinel_models_as_given(
+    client: list[str], options: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Write the models a model-only run writes when they use MISSING, which a client needs a 2.14 target for."""
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *MISSING, *options, *client],
+        copy_files=_inputs(tmp_path),
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--target-pydantic-version", "2"],
+        ["--target-pydantic-version", "2.11", "--check"],
+        ["--target-pydantic-version", "2.12", "--output-format", "json"],
+    ],
+    ids=["2", "2.11-check", "2.12-json"],
+)
+def test_client_cli_target_pydantic(
+    arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a client generation whose explicit target pydantic version is older than the pydantic it requires."""
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, *arguments],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=(
+            "Error: --target-pydantic-version: The client target needs a target pydantic version of 2.14 or later; "
+            "leave it unset or use '2.14'\n"
+        ),
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--target-pydantic-version", "2"],
+        ["--target-pydantic-version", "2.11"],
+        ["--target-pydantic-version", "2.12"],
+        ["--output-model-type", "pydantic_v2.dataclass", "--target-pydantic-version", "2.11"],
+        ["--output-model-type", "pydantic_v2.dataclass", "--target-pydantic-version", "2.11", "--check"],
+    ],
+    ids=["2", "2.11", "2.12", "dataclass-2.11", "dataclass-2.11-check"],
+)
+def test_client_cli_missing_sentinel_target(
+    arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a client whose models use MISSING with a given target pydantic version that cannot import it.
+
+    The models stay those of a model-only run, which imports MISSING from pydantic for that target only. A target
+    older than the sentinel's own minimum gets the same message, so that one change fixes the run.
+    """
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, "--use-missing-sentinel", *arguments],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=SENTINEL_TARGET,
+        output_should_not_exist=True,
+    )
+
+
+def test_client_cli_missing_sentinel_target_pyproject(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse the sentinel and a target pydantic version from pyproject.toml as from the command line."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.datamodel-codegen]\nuse-missing-sentinel = true\ntarget-pydantic-version = "2.11"\n', encoding="utf-8"
+    )
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=SENTINEL_TARGET,
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        ["msgspec.Struct", "--use-msgspec-tagged-unions", "--use-msgspec-nullable-enum-alias"],
+        ["dataclasses.dataclass"],
+        ["typing.TypedDict"],
+    ],
+    ids=["msgspec.Struct", "dataclasses.dataclass", "typing.TypedDict"],
+)
+def test_client_cli_missing_sentinel_backend(
+    backend: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse the sentinel for a backend without pydantic as a model-only run does, whatever the target says."""
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, "--output-model-type", *backend, "--use-missing-sentinel"],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=(
+            "Error: `--use-missing-sentinel` is only supported for `--output-model-type pydantic_v2.BaseModel` or "
+            "`pydantic_v2.dataclass`\n"
+        ),
+        output_should_not_exist=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [[], ["--target-pydantic-version", "2.14"], ["--target-pydantic-version", "2"]],
+    ids=["unset", "2.14", "2"],
+)
+def test_client_cli_dataclass_missing_sentinel(
+    arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a client of Pydantic dataclasses whose pyproject.toml turns --use-missing-sentinel off.
+
+    The sentinel tells unset members from None; the message names the target pydantic version it needs as well.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.datamodel-codegen]\nuse-missing-sentinel = false\n", encoding="utf-8"
+    )
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, "--output-model-type", "pydantic_v2.dataclass", *arguments],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=(
+            "Error: The client target needs --use-missing-sentinel with --target-pydantic-version 2.14 for "
+            "'pydantic_v2.dataclass' models, whose fields cannot tell an unset member from None\n"
+        ),
+        output_should_not_exist=True,
+    )
+
+
+_MSGSPEC_TAGGED_UNIONS = (
+    "The client target needs --use-msgspec-tagged-unions for 'msgspec.Struct' models, so that their discriminated "
+    "unions can be decoded"
+)
+_MSGSPEC_NULLABLE_ENUM_ALIAS = (
+    "The client target needs --use-msgspec-nullable-enum-alias for 'msgspec.Struct' models, so that their enums that "
+    "list null can be decoded"
+)
+
+
+@pytest.mark.parametrize(
+    ("keys", "missing"),
+    [
+        (
+            ["use-msgspec-tagged-unions", "use-msgspec-nullable-enum-alias"],
+            f"{_MSGSPEC_TAGGED_UNIONS}; {_MSGSPEC_NULLABLE_ENUM_ALIAS}",
+        ),
+        (["use-msgspec-tagged-unions"], _MSGSPEC_TAGGED_UNIONS),
+        (["use-msgspec-nullable-enum-alias"], _MSGSPEC_NULLABLE_ENUM_ALIAS),
+    ],
+    ids=["both", "tagged-unions", "nullable-enum-alias"],
+)
+def test_client_cli_msgspec_options(
+    keys: list[str],
+    missing: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Refuse a client of msgspec structs whose pyproject.toml turns off the options that let msgspec decode them.
+
+    The message names every one turned off; the target sets one left unset.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.datamodel-codegen]\n" + "".join(f"{key} = false\n" for key in keys), encoding="utf-8"
+    )
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, "--output-model-type", "msgspec.Struct"],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=f"Error: {missing}\n",
+        output_should_not_exist=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -607,16 +965,17 @@ def test_client_cli_job(tmp_path: Path, capsys: pytest.CaptureFixture[str], monk
     """Write the models and the package of a client job as a single run does, check them, then check a drift."""
     monkeypatch.chdir(tmp_path)
     _copy(tmp_path, "pyproject-jobs.toml")
-    run_main_with_args(["--job", "client"], capsys=capsys, expected_stderr=DEPENDENCIES)
-    assert_file_content(tmp_path / "models.py", "cli/options/models.py")
-    assert_file_content(tmp_path / SYNC, "cli/options/_sync.py")
+    run_main_with_args(["--job", "client"])
+    assert_output(capsys.readouterr().err, name="stderr")
+    assert_output((tmp_path / "models.py").read_text(encoding="utf-8"), name="model", suffix=".py")
+    assert_output((tmp_path / SYNC).read_text(encoding="utf-8"), name="client", suffix=".py")
     run_main_with_args(["--job", "client", "--check"], capsys=capsys, assert_no_stderr=True)
     (tmp_path / SYNC).write_text("# edited\n", encoding="utf-8")
     run_main_with_args(
         ["--all-jobs", "--check"],
         expected_exit=Exit.DIFF,
         capsys=capsys,
-        expected_stdout_path=EXPECTED / "cli" / "check-edited.txt",
+        derived_stdout=True,
         assert_no_stderr=True,
     )
 
@@ -643,7 +1002,94 @@ def test_client_cli_shadowed_module(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         lines.extend(
             f"{item.category.__name__}: {str(item.message).replace(tmp_path.as_posix(), '<root>')}" for item in recorded
         )
-    assert_output("\n".join(lines) + "\n", EXPECTED / "cli" / "shadowed-module.txt")
+    assert_output("\n".join(lines) + "\n")
+
+
+@pytest.mark.parametrize(
+    "option",
+    [[], ["--check"], ["--diff-against", str(DATA / "openapi" / "modular.yaml")]],
+    ids=["write", "check", "diff"],
+)
+def test_client_cli_models_package_onto_a_file(
+    option: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a models package whose output is an existing file, as a model run does, and write nothing (#4497).
+
+    --diff-against reads no destination, so it compares the two inputs instead.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "models").write_text("kept = 1\n", encoding="utf-8")
+    compares = bool(option) and option[0] == "--diff-against"
+    run_main_and_assert(
+        input_path=DATA / "openapi" / "modular.yaml",
+        output_path=Path("models"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, *CLIENT, *option],
+        expected_exit=Exit.OK if compares else Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=None if compares else "Error: Modular references require an output directory, not a file\n",
+        assert_no_stderr=compares,
+    )
+    assert_output(
+        "".join(
+            f"{path.relative_to(tmp_path).as_posix()}: {path.read_text(encoding='utf-8')}"
+            for path in sorted(tmp_path.rglob("*"))
+            if path.is_file()
+        )
+    )
+
+
+def test_client_cli_leftover_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Warn on each run that leaves the modules of a removed resource in place, which a check lists as extra.
+
+    A first run and a check warn about nothing. As an error, the warning stops the run, like any Python warning.
+    """
+    monkeypatch.chdir(tmp_path)
+    for name in ("v1.yaml", "v2.yaml"):
+        shutil.copy2(SOURCE / "regeneration" / name, name)
+    lines = []
+    for run, document, options, action, expected_exit in (
+        ("first", "v1.yaml", [], "always", Exit.OK),
+        ("changed", "v2.yaml", [], "always", Exit.OK),
+        ("json", "v2.yaml", ["--output-format", "json"], "always", Exit.OK),
+        ("check", "v2.yaml", ["--check"], "always", Exit.DIFF),
+        ("error", "v2.yaml", [], "error", Exit.ERROR),
+    ):
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter(action, LeftoverFilesWarning)
+            run_main_with_args(["--input", document, *DOC_OPTIONS, *options], expected_exit=expected_exit)
+        captured = capsys.readouterr()
+        lines.append(f"# {run} run")
+        lines.extend(f"{item.category.__name__}: {item.message}" for item in recorded)
+        lines.extend(
+            line
+            for line in (captured.out + captured.err).splitlines()
+            if line.startswith(("EXTRA", "datamodel_code_generator.LeftoverFilesWarning"))
+        )
+    assert_output("\n".join(lines) + "\n")
+
+
+def test_client_cli_leftover_files_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warn once for each job of a batch about the files its own package holds, not those beside or inside another.
+
+    Files that are not Python modules, and those of a `__pycache__` directory, are not reported, as in a check: the
+    README that earlier development builds wrote into `_generated_docs/` stays unreported.
+    """
+    monkeypatch.chdir(tmp_path)
+    _copy(tmp_path, "pyproject-shared-models-jobs.toml")
+    run_main_with_args(["--all-jobs"])
+    names = ("old.py", "server/old.py", "server/notes.md", "client/old.py", "client/__pycache__/old.py")
+    for name in (*names, "client/_generated_docs/README.md"):
+        (path := tmp_path / name).parent.mkdir(exist_ok=True)
+        path.touch()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always", UserWarning)
+        run_main_with_args(["--all-jobs"])
+    assert_output(
+        "".join(f"{item.category.__name__}: {item.message}\n" for item in recorded),
+    )
 
 
 def test_client_cli_shared_models_jobs(
@@ -652,14 +1098,11 @@ def test_client_cli_shared_models_jobs(
     """Write the models a server job and a client job share once, next to the package of each job, then check them."""
     monkeypatch.chdir(tmp_path)
     _copy(tmp_path, "pyproject-shared-models-jobs.toml")
-    run_main_with_args(
-        ["--all-jobs"],
-        capsys=capsys,
-        expected_stderr=(EXPECTED / "cli" / "shared-models-dependencies.txt").read_text(encoding="utf-8"),
-    )
-    assert_file_content(tmp_path / "models.py", "cli/options/models.py")
-    assert_file_content(tmp_path / SYNC, "cli/options/_sync.py")
-    assert_file_content(tmp_path / "server" / "services.py", "cli/shared-models-services.py")
+    run_main_with_args(["--all-jobs"])
+    assert_output(capsys.readouterr().err, name="stderr")
+    assert_output((tmp_path / "models.py").read_text(encoding="utf-8"), name="model", suffix=".py")
+    assert_output((tmp_path / SYNC).read_text(encoding="utf-8"), name="client", suffix=".py")
+    assert_output((tmp_path / "server" / "services.py").read_text(encoding="utf-8"), name="server", suffix=".py")
     run_main_with_args(["--all-jobs", "--check"], capsys=capsys, assert_no_stderr=True)
 
 
@@ -720,9 +1163,7 @@ def test_client_cli_jobs(
             lock=root / "client" / "py.typed",
         ),
     )
-    assert_output(
-        "".join(f"{path.name}\n" for path in sorted(tmp_path.iterdir())), EXPECTED / "cli" / "jobs-unwritten.txt"
-    )
+    assert_output("".join(f"{path.name}\n" for path in sorted(tmp_path.iterdir())))
 
 
 def test_client_cli_api_scope_required(
@@ -739,6 +1180,27 @@ def test_client_cli_api_scope_required(
         expected_exit=Exit.ERROR,
         capsys=capsys,
         expected_stderr="Error: --generate-client requires --openapi-scopes to include api\n",
+        file_should_not_exist=[tmp_path / "models.py", tmp_path / "client"],
+    )
+
+
+def test_client_cli_strict_date_time_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a client whose models hold a strict date or time type, which its text values cannot satisfy."""
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("options.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="openapi",
+        extra_args=[*OPTIONS, "--strict-types", "date", *CLIENT],
+        copy_files=_inputs(tmp_path),
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr=(
+            "Error: --strict-types date is not supported with --generate-client: the generated client reads "
+            "date and time values from text, which strict mode rejects\n"
+        ),
         file_should_not_exist=[tmp_path / "models.py", tmp_path / "client"],
     )
 
@@ -824,10 +1286,9 @@ def test_client_cli_json_errors(
 
 
 @pytest.mark.parametrize(
-    ("name", "arguments"),
+    "arguments",
     [
-        (
-            "operations",
+        pytest.param(
             [
                 "--client-operations",
                 (
@@ -842,9 +1303,9 @@ def test_client_cli_json_errors(
                     '"/paths/~1apes/get": {"body_field_names": null}}'
                 ),
             ],
+            id="operations",
         ),
-        (
-            "values",
+        pytest.param(
             [
                 *("--client-resource-names", '{"pets": "Pets"}', "--client-default-base-url", "ftp://example.com"),
                 "--client-operations",
@@ -855,25 +1316,26 @@ def test_client_cli_json_errors(
                     '"runtime": {"idempotency": {"header_name": "bad name"}, "success_statuses": "302"}}}'
                 ),
             ],
+            id="values",
         ),
-        (
-            "protocols",
+        pytest.param(
             [
                 *("--client-protocols", '{"pets.all": {"kind": "pagination"}, "Bad": {"kind": "teleport"}}'),
                 *("--client-operations", '{"/paths/~1pets/get": {"name": "list_all"}}'),
             ],
+            id="protocols",
         ),
-        (
-            "references",
+        pytest.param(
             [
                 "--client-operations",
                 '{"/paths/~1cats/get": {"name": "list_cats"}, "other.yaml#/paths/~1pets/get": {"name": "list_all"}}',
             ],
+            id="references",
         ),
     ],
 )
 def test_client_cli_setting_errors(
-    name: str, arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    arguments: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Report every client setting the client cannot use, before any file is written."""
     monkeypatch.chdir(tmp_path)
@@ -888,7 +1350,6 @@ def test_client_cli_setting_errors(
     )
     assert_output(
         capsys.readouterr().err.replace(tmp_path.resolve().as_posix(), "<root>"),
-        EXPECTED / "cli" / "setting-errors" / f"{name}.txt",
     )
 
 
@@ -902,17 +1363,16 @@ def test_client_cli_member_types(
     run_main_with_args(
         [] if form == "pyproject" else client_cli_arguments(CLI / "pyproject-types.toml"), expected_exit=Exit.ERROR
     )
-    assert_output(capsys.readouterr().err, EXPECTED / "cli" / "setting-errors" / "types.txt")
+    assert_output(capsys.readouterr().err)
 
 
 @pytest.mark.parametrize(
-    ("source", "arguments", "generated", "expected"),
+    ("source", "arguments", "generated"),
     [
         pytest.param(
             "options.yaml",
             [],
             SYNC,
-            "_sync.py",
             id="generate-client",
             marks=pytest.mark.cli_doc(
                 options=["--generate-client"],
@@ -925,14 +1385,13 @@ or later. Like every client setting, it can also be set in `[tool.datamodel-code
 `generate-client = "httpx2"`. It cannot be used with `--generate-server`.""",
                 input_schema=DOC_INPUT,
                 cli_args=DOC_OPTIONS,
-                golden_output=f"{DOC_OUTPUT}/_sync.py",
+                golden_output="api_generation/client_cli/generate.client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             [],
             SYNC,
-            "_sync.py",
             id="client-output",
             marks=pytest.mark.cli_doc(
                 options=["--client-output"],
@@ -943,14 +1402,13 @@ directory, and the `client-output` key of pyproject.toml is relative to the pypr
 `--output`.""",
                 input_schema=DOC_INPUT,
                 cli_args=DOC_OPTIONS,
-                golden_output=f"{DOC_OUTPUT}/_sync.py",
+                golden_output="api_generation/client_cli/generate.client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             [],
             SYNC,
-            "_sync.py",
             id="client-package",
             marks=pytest.mark.cli_doc(
                 options=["--client-package"],
@@ -960,14 +1418,13 @@ directory, and the `client-output` key of pyproject.toml is relative to the pypr
 generation prints name the package by it; the package imports its own modules relatively.""",
                 input_schema=DOC_INPUT,
                 cli_args=DOC_OPTIONS,
-                golden_output=f"{DOC_OUTPUT}/_sync.py",
+                golden_output="api_generation/client_cli/generate.client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             [],
             SYNC,
-            "_sync.py",
             id="client-model-package",
             marks=pytest.mark.cli_doc(
                 options=["--client-model-package"],
@@ -977,31 +1434,29 @@ generation prints name the package by it; the package imports its own modules re
 generates.""",
                 input_schema=DOC_INPUT,
                 cli_args=DOC_OPTIONS,
-                golden_output=f"{DOC_OUTPUT}/_sync.py",
+                golden_output="api_generation/client_cli/generate.client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             ["--client-signature-style", "unpack"],
             SYNC,
-            "signature-style/_sync.py",
             id="client-signature-style",
             marks=pytest.mark.cli_doc(
                 options=["--client-signature-style"],
                 option_description="""Declare the arguments of the operation methods (experimental).
 
-`explicit` (the default) declares each argument as a keyword parameter; `unpack` declares one
-`**kwargs: Unpack[TypedDict]` per operation, whose keys are the same arguments.""",
+`explicit` (the default) declares each argument as a keyword parameter; `unpack` declares
+`**kwargs: Unpack[TypedDict]` with one TypedDict per overload of each operation, whose keys are the same arguments.""",
                 input_schema=DOC_INPUT,
                 cli_args=[*DOC_OPTIONS, "--client-signature-style", "unpack"],
-                golden_output=f"{DOC_OUTPUT}/signature-style/_sync.py",
+                golden_output="api_generation/client_cli/options[client-signature-style].client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             ["--client-body-arguments", "both"],
             SYNC,
-            "body-arguments/_sync.py",
             id="client-body-arguments",
             marks=pytest.mark.cli_doc(
                 options=["--client-body-arguments"],
@@ -1012,25 +1467,25 @@ keyword arguments, so a call can pass either. The `body_arguments` of an operati
 overrides it for that operation.""",
                 input_schema=DOC_INPUT,
                 cli_args=[*DOC_OPTIONS, "--client-body-arguments", "both"],
-                golden_output=f"{DOC_OUTPUT}/body-arguments/_sync.py",
+                golden_output="api_generation/client_cli/options[client-body-arguments].client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             ["--client-resource-names", '{"pets": "animals"}'],
             "client/resources/animals/_sync.py",
-            "resource-names/_sync.py",
             id="client-resource-names",
             marks=pytest.mark.cli_doc(
                 options=["--client-resource-names"],
                 option_description="""Name the resources of tags (experimental).
 
 The JSON object, inline or in a file, maps a tag to the dotted namespace of the resource its operations join, such
-as `{"pets": "store.pets"}` for `client.store.pets`. Other operations join the resource of their first tag. In
+as `{"pets": "store.pets"}` for `client.store.pets`. Other operations join the resource of their first tag, and
+operations without a tag join the resource `default`. In
 pyproject.toml, `client-resource-names` is a table, and a command-line value replaces the whole table.""",
                 input_schema=DOC_INPUT,
                 cli_args=[*DOC_OPTIONS, "--client-resource-names", '{"pets": "animals"}'],
-                golden_output=f"{DOC_OUTPUT}/resource-names/_sync.py",
+                golden_output="api_generation/client_cli/options[client-resource-names].client.py",
             ),
         ),
         pytest.param(
@@ -1040,7 +1495,6 @@ pyproject.toml, `client-resource-names` is a table, and a command-line value rep
                 '{"/paths/~1pets/get": {"name": "list_all", "parameter_names": {"query:limit": "page_size"}}}',
             ],
             SYNC,
-            "operations/_sync.py",
             id="client-operations",
             marks=pytest.mark.cli_doc(
                 options=["--client-operations"],
@@ -1051,8 +1505,9 @@ JSON pointer of the path item method, such as `/paths/~1pets/get`, optionally af
 `pets.yaml#/paths/~1pets/get`. A relative document resolves against the JSON file that holds the reference, or
 without a file against the working directory, and against the pyproject.toml directory for a table. The settings are
 `resource`, `name`, `parameter_names` (keyed by location and name,
-such as `{"query:limit": "page_size"}`), `request_media_type`, `response_media_type`, `description`,
-`body_arguments`, which overrides `--client-body-arguments`, `body_field_names` (keyed by media type, then property,
+such as `{"query:limit": "page_size"}`), `request_media_type`, `response_media_type`, `description`, `tool`
+(`false` leaves the operation out of the tools of `--client-tools`), `body_arguments`, which overrides
+`--client-body-arguments`, `body_field_names` (keyed by media type, then property,
 such as `{"application/json": {"petName": "pet_name"}}`), and `runtime`: `request_id_header`, `success_statuses`,
 `retry_safety`, `idempotency` (`{"header_name": "Idempotency-Key"}`), `retry_after_ms_header`,
 `should_retry_header`, `auth_challenge_less_401`, and `accepted_content_encodings`. In pyproject.toml,
@@ -1063,14 +1518,13 @@ such as `{"application/json": {"petName": "pet_name"}}`), and `runtime`: `reques
                     "--client-operations",
                     '{"/paths/~1pets/get": {"name": "list_all", "parameter_names": {"query:limit": "page_size"}}}',
                 ],
-                golden_output=f"{DOC_OUTPUT}/operations/_sync.py",
+                golden_output="api_generation/client_cli/options[client-operations].client.py",
             ),
         ),
         pytest.param(
             "options-unserved.yaml",
             ["--client-default-base-url", "https://api.example.com/v1"],
             "client/_operations.py",
-            "default-base-url/_operations.py",
             id="client-default-base-url",
             marks=pytest.mark.cli_doc(
                 options=["--client-default-base-url"],
@@ -1080,14 +1534,13 @@ An absolute `http` or `https` URL without userinfo, query, or fragment. Operatio
 servers keep them.""",
                 input_schema="generation_platform/client/cli/options-unserved.yaml",
                 cli_args=[*DOC_OPTIONS, "--client-default-base-url", "https://api.example.com/v1"],
-                golden_output=f"{DOC_OUTPUT}/default-base-url/_operations.py",
+                golden_output="api_generation/client_cli/options[client-default-base-url].client.py",
             ),
         ),
         pytest.param(
             "options-relative.yaml",
             ["--client-server-base-url", "https://api.example.com/"],
             "client/_operations.py",
-            "server-base-url/_operations.py",
             id="client-server-base-url",
             marks=pytest.mark.cli_doc(
                 options=["--client-server-base-url"],
@@ -1097,14 +1550,37 @@ An absolute `http` or `https` URL without userinfo, query, or fragment. Without 
 against the document's URL when it is read from one.""",
                 input_schema="generation_platform/client/cli/options-relative.yaml",
                 cli_args=[*DOC_OPTIONS, "--client-server-base-url", "https://api.example.com/"],
-                golden_output=f"{DOC_OUTPUT}/server-base-url/_operations.py",
+                golden_output="api_generation/client_cli/options[client-server-base-url].client.py",
+            ),
+        ),
+        pytest.param(
+            "options-deep-object.yaml",
+            ["--client-deep-object-brackets"],
+            "client/_operations.py",
+            id="client-deep-object-brackets",
+            marks=pytest.mark.cli_doc(
+                options=["--client-deep-object-brackets"],
+                option_description="""Write deepObject values in brackets: a[]=v, a=v, a[k][k]=v (experimental).
+
+OpenAPI defines `style: deepObject` for objects of scalars alone, so an operation whose deepObject query parameter, or
+member of an `application/x-www-form-urlencoded` body, takes an array, a scalar, a nested object or a union of a
+scalar and an object is left out with a warning. With this option the client writes such values in the bracket form:
+an array of scalars as `name[]=value` for each item, such as `expand[]=a&expand[]=b`, a scalar as `name=value`, the
+members of objects as `name[key]=value` at any depth, such as `shipping[address][city]=Paris`, and an array of objects
+by index, such as `items[0][price]=p_1`, with the brackets percent-encoded as those of an object's `name[key]` pairs
+are. A value that may be a scalar or an object or array is written as the one a call gives: `created=5` or
+`created[gt]=5`, and an empty string as `metadata=`. Arrays of arrays, recursive values, and unions whose members a
+value does not tell apart stay left out. `--no-client-deep-object-brackets` turns off the
+`client-deep-object-brackets` key of pyproject.toml.""",
+                input_schema="generation_platform/client/cli/options-deep-object.yaml",
+                cli_args=[*DOC_OPTIONS, "--client-deep-object-brackets"],
+                golden_output="api_generation/client_cli/options[client-deep-object-brackets].client.py",
             ),
         ),
         pytest.param(
             "options.yaml",
             ["--client-protocols", "protocols.json"],
             "client/protocols/_helpers.py",
-            "protocols/_helpers.py",
             id="client-protocols",
             marks=pytest.mark.cli_doc(
                 options=["--client-protocols"],
@@ -1117,13 +1593,13 @@ references name resolve against the directory of the JSON file that holds them, 
 `client-protocols` key against the pyproject.toml directory.""",
                 input_schema=DOC_INPUT,
                 cli_args=[*DOC_OPTIONS, "--client-protocols", "protocols.json"],
-                golden_output=f"{DOC_OUTPUT}/protocols/_helpers.py",
+                golden_output="api_generation/client_cli/options[client-protocols].client.py",
             ),
         ),
     ],
 )
 def test_client_cli_options(
-    source: str, arguments: list[str], generated: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    source: str, arguments: list[str], generated: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Write the client file each client option changes."""
     monkeypatch.chdir(tmp_path)
@@ -1134,4 +1610,126 @@ def test_client_cli_options(
         extra_args=[*OPTIONS, *CLIENT, *arguments],
         copy_files=[(CLI / source, tmp_path / source), (CLI / "protocols.json", tmp_path / "protocols.json")],
     )
-    assert_file_content(tmp_path / generated, f"cli/options/{expected}")
+    assert_output((tmp_path / generated).read_text(encoding="utf-8"), name="client", suffix=".py")
+
+
+@pytest.mark.cli_doc(
+    options=["--client-asyncapi-perspective"],
+    option_description="""Read an AsyncAPI document as its server's or its client's (experimental).
+
+With `--input-file-type asyncapi`, `--generate-client` opens each channel of a `ws` or `wss` server as
+`client.<channel>.connect(...)`, a WebSocket session that sends one message type and receives another. `server` (the
+default) reads the document as the server's, as the AsyncAPI operations define it: the client sends what the server
+receives (AsyncAPI 2 `publish`, AsyncAPI 3 `action: receive`) and receives what it sends (`subscribe`,
+`action: send`). `client` reads the document as the client's and swaps the two. A server-sent event channel, which
+`client.<channel>.open(...)` opens, flows from the server only, so the client receives each of its messages whichever
+the option says. Other input types refuse the option.""",
+    input_schema="generation_platform/client/asyncapi-market-v3.yaml",
+    cli_args=[
+        *("--input-file-type", "asyncapi", "--output", "models.py"),
+        *ASYNCAPI_OPTIONS,
+        *CLIENT,
+        *("--client-asyncapi-perspective", "client"),
+    ],
+    golden_output="api_generation/client_cli/asyncapi_perspective.plans.py",
+)
+def test_client_cli_asyncapi_perspective(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Swap the messages a client of an AsyncAPI document sends and receives under the client perspective."""
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=Path("asyncapi.yaml"),
+        output_path=Path("models.py"),
+        input_file_type="asyncapi",
+        extra_args=[*ASYNCAPI_OPTIONS, *CLIENT, "--client-asyncapi-perspective", "client"],
+        copy_files=[(SOURCE / "asyncapi-market-v3.yaml", tmp_path / "asyncapi.yaml")],
+    )
+    assert_output(
+        (tmp_path / "client" / "protocols" / "_plans.py").read_text(encoding="utf-8"), name="plans", suffix=".py"
+    )
+
+
+@pytest.mark.cli_doc(
+    options=["--client-tools"],
+    option_description="""Add a tool table over the client's operations for agents (experimental).
+
+`--client-tools functions` adds `tools.py` to the client package: `Toolset(client)` and `AsyncToolset(client)` hold a
+tool for each operation, named by its client method with `_`, such as `pets_get_pet`. `search(query)` ranks the
+tools by the words of their names, tags, routes, descriptions, and signatures; `schema(name)` gives the JSON schemas
+of a tool's arguments and result, which Pydantic derives from the models; `call(name, arguments)` validates the JSON
+arguments as JSON through the models, calls the client's method, and returns the JSON result, or an error value with
+the failure's class, status, and bounded body, never its headers or URL; each credential the client placed on the
+call's requests is replaced by `[redacted]` in both. The arguments are the operation's parameters by their Python
+names and its JSON body as `body`, never a parameter at a credential's position or the request options, so the
+credentials stay in the client. `read_only=True` leaves out the tools of methods that are not safe. An
+operation whose arguments or success results are no JSON value, such as a binary upload or an event stream, keeps its
+method and has no tool; generation warns why. Under `--untrusted-input` a tool's description leaves out the operation's
+summary and description, and `schema(name)` leaves out the `description`, `title`, and `examples` of every JSON
+schema, while the models keep theirs; a search or the catalog lists no tags. The models must be Pydantic v2 ones, and
+AsyncAPI input refuses the option.
+
+`--client-tools mcp` also adds `mcp_server.py`, which serves the same tools of the asyncio client over MCP through
+the low-level server of the `mcp` SDK, whose release the printed requirements name. `server(client)` returns the
+server, and `serve(make_client)` serves it on stdin and stdout with the client a function of yours builds, so the
+credentials stay in your script; `python -m <package>.mcp_server --base-url URL` serves a client without credentials.
+Each tool is listed with the JSON schemas `schema(name)` gives, without the output schema where it holds a pattern
+Python's `re` rejects, which MCP clients cannot check, and with read-only and idempotent annotations from its HTTP
+method, `read_only=True` or `--read-only` lists only the tools of safe methods, a refused argument or a failed call
+is a result marked as an error, and an unknown tool name is a protocol error.""",
+    input_schema="generation_platform/client/tools.yaml",
+    cli_args=["--output", "models.py", *OPTIONS, *CLIENT, "--client-tools", "functions"],
+    golden_output="api_generation/client_cli/tools.table.py",
+)
+def test_client_cli_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Add the tool table to a client package, leaving out the operations whose calls take or return no JSON value."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.warns(UserWarning, match=r"Leaving \S+ \S+ \(client\.pets\.\w+\) out of the tools, since "):
+        run_main_and_assert(
+            input_path=Path("tools.yaml"),
+            output_path=Path("models.py"),
+            input_file_type="openapi",
+            extra_args=[*OPTIONS, *CLIENT, "--client-tools", "functions"],
+            copy_files=[(SOURCE / "tools.yaml", tmp_path / "tools.yaml")],
+        )
+    assert_output((tmp_path / "client" / "tools.py").read_text(encoding="utf-8"), name="table", suffix=".py")
+
+
+def test_client_cli_tools_mcp(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Add the MCP server module beside the tool table; the printed requirements gain the MCP SDK."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.warns(UserWarning, match=r"Leaving \S+ \S+ \(client\.pets\.\w+\) out of the tools, since "):
+        run_main_and_assert(
+            input_path=Path("tools.yaml"),
+            output_path=Path("models.py"),
+            input_file_type="openapi",
+            extra_args=[*OPTIONS, *CLIENT, "--client-tools", "mcp"],
+            copy_files=[(SOURCE / "tools.yaml", tmp_path / "tools.yaml")],
+        )
+    assert_output(capsys.readouterr().err, name="notice")
+
+
+@pytest.mark.parametrize(
+    ("backend", "given"),
+    [
+        ("msgspec.Struct", ["--use-msgspec-tagged-unions", "--use-msgspec-nullable-enum-alias"]),
+        ("pydantic_v2.dataclass", ["--use-missing-sentinel", "--target-pydantic-version", "2.14"]),
+    ],
+)
+def test_client_cli_implied_settings(
+    backend: str, given: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Set the backend settings the client needs and the run left unset, and say how to set them, after the run.
+
+    The models are those of a model-only run given the same settings.
+    """
+    monkeypatch.chdir(tmp_path)
+    _copy(tmp_path)
+    source = ["--input", "options.yaml", "--input-file-type", "openapi", *OPTIONS, "--output-model-type", backend]
+    run_main_with_args([*source, "--output", "models.py", *CLIENT])
+    notice = capsys.readouterr().err
+    run_main_with_args([*source, "--output", "given.py", *given])
+    same = (tmp_path / "given.py").read_text(encoding="utf-8") == (tmp_path / "models.py").read_text(encoding="utf-8")
+    assert_output(
+        f"{notice}models equal those of a model-only run given {' '.join(given)}: {same}\n",
+    )

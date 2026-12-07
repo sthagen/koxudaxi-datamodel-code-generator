@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from datamodel_code_generator._client._compiled_templates import facade as facade_template
+from datamodel_code_generator._python_syntax import set_display
 from datamodel_code_generator._target_templates import templated
+from datamodel_code_generator.python_literal import stable_repr
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -30,10 +32,15 @@ class Lazy:
 
 @dataclass(frozen=True, slots=True)
 class Attribute:
-    """One class attribute: its name and value expression."""
+    """One class attribute: its name, value expression, and the annotation of the attribute it overrides.
+
+    A class attribute of a base is writable, so an override whose value would make a type checker infer a narrower
+    type repeats the base's annotation.
+    """
 
     name: str
     value: str
+    annotation: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,17 +53,12 @@ class Subclass:
     attributes: tuple[Attribute, ...]
 
 
-def statement(module: str, names: Iterable[str]) -> str:
-    """Return one import statement of names from a module."""
-    return f"from {module} import {', '.join(names)}"
-
-
 def name_set(values: Iterable[str]) -> str:
     """Return the set literal of names, in the order given."""
-    return f"{{{', '.join(map(repr, values))}}}"
+    return set_display(map(stable_repr, values))
 
 
-def facade_module(  # noqa: PLR0913
+def facade_module(
     module: str,
     docstring: str,
     *,
@@ -77,7 +79,7 @@ def facade_module(  # noqa: PLR0913
     """
     return templated(
         "facade.jinja2",
-        facade_template.render,
+        facade_template.render_with_scope,
         module=module,
         docstring=docstring,
         future=future,

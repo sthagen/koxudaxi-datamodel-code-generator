@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
@@ -21,9 +22,9 @@ import pytest
 
 import datamodel_code_generator
 from datamodel_code_generator.__main__ import Exit
-from tests.conftest import TARGET_PYTHON, assert_output
+from tests.capabilities import needs
+from tests.conftest import CHILD_COVERAGE_ENV, assert_output
 from tests.main.conftest import (
-    EXPECTED_MAIN_PATH,
     JSON_SCHEMA_DATA_PATH,
     assert_watchfiles_module,
     run_main_with_args,
@@ -41,6 +42,7 @@ PROJECT_ROOT = Path(__file__).parents[2]
 PACKAGE_ROOT = Path(datamodel_code_generator.__file__).parent
 WATCH_DATA_PATH = PROJECT_ROOT / "tests/data/watch"
 WATCH_CLI_TIMEOUT_SECONDS = 15.0
+WATCH_CLI_STARTUP_TIMEOUT_SECONDS = 120.0
 WATCH_CLI_STOP_TIMEOUT_SECONDS = 5.0
 WATCH_CLI_READY_DELAY_SECONDS = 0.3
 WATCH_CLI_CHANGE_RETRY_SECONDS = 0.75
@@ -179,6 +181,7 @@ def _start_watch_process(
 ) -> tuple[subprocess.Popen[str], list[str], list[str], threading.Thread, threading.Thread]:
     environment = {
         **os.environ,
+        **CHILD_COVERAGE_ENV,
         "PYTHONUNBUFFERED": "1",
         "WATCHFILES_FORCE_POLLING": os.environ.get("WATCHFILES_FORCE_POLLING", "true"),
     }
@@ -260,9 +263,17 @@ def _wait_for_watch_cli(
     stderr_lines: list[str],
     condition: Callable[[], bool],
     description: str,
+    *,
+    timeout: float | None = None,
 ) -> None:
-    deadline = time.monotonic() + WATCH_CLI_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
+    """Wait until the condition holds, failing when the process exits first or ``timeout`` seconds pass.
+
+    The default, ``WATCH_CLI_TIMEOUT_SECONDS`` as it is when the wait starts, bounds a reaction of the watcher. The
+    start waits ``WATCH_CLI_STARTUP_TIMEOUT_SECONDS``: it covers the process's initial generation, whose first run under
+    the coverage tracer takes seconds on a loaded runner.
+    """
+    end = time.monotonic() + (WATCH_CLI_TIMEOUT_SECONDS if timeout is None else timeout)
+    while time.monotonic() < end:
         if condition():
             return
         if (return_code := process.poll()) is not None:
@@ -283,22 +294,23 @@ def _write_watch_cli_input_and_wait(
     condition: Callable[[], bool],
     description: str,
 ) -> None:
+    """Replace the watched file with the content and wait for the condition.
+
+    Windows refuses to replace a file while the watch process has it open for reading, which only means the watcher is
+    still reading the previous version: the replacement is retried on each poll of the wait, within its timeout.
+    """
     pending_input = input_file.with_name(f".{input_file.name}.pending")
     pending_input.write_text(content, encoding="utf-8")
-    pending_input.replace(input_file)
-    last_write = time.monotonic()
+    replaced = False
 
     def condition_after_write() -> bool:
-        nonlocal last_write
+        nonlocal replaced
 
-        if condition():
-            return True
-
-        now = time.monotonic()
-        if now - last_write >= WATCH_CLI_CHANGE_RETRY_SECONDS:
-            input_file.touch()
-            last_write = now
-        return False
+        if not replaced:
+            with suppress(PermissionError):
+                pending_input.replace(input_file)
+                replaced = True
+        return replaced and condition()
 
     _wait_for_watch_cli(process, stdout_lines, stderr_lines, condition_after_write, description)
 
@@ -307,10 +319,19 @@ def _lines_contain(lines: list[str], expected_text: str) -> bool:
     return any(expected_text in line for line in lines)
 
 
+def _watched_text(path: Path) -> str:
+    """Return the text of a file the watch process writes, or an empty string while it is missing or being replaced.
+
+    Windows refuses to open a file while another process replaces it, which only means it is not ready yet.
+    """
+    try:
+        return path.read_text(encoding="utf-8")
+    except (FileNotFoundError, PermissionError):
+        return ""
+
+
 def _file_contains(path: Path, expected_text: str) -> bool:
-    if not path.is_file():
-        return False
-    return expected_text in path.read_text(encoding="utf-8")
+    return expected_text in _watched_text(path)
 
 
 @dataclass
@@ -328,7 +349,7 @@ class _WatchedOutput:
         """Return a wait condition that keeps the file's text once it has the included and not the excluded text."""
 
         def condition() -> bool:
-            text = self.path.read_text(encoding="utf-8") if self.path.is_file() else ""
+            text = _watched_text(self.path)
             if included not in text or (excluded is not None and excluded in text):
                 return False
             self.text = text
@@ -398,8 +419,8 @@ def _wait_for_watch_cli_ready(
             stderr_lines,
             lambda: _lines_contain(stdout_lines, "Watching "),
             "watch mode to start",
+            timeout=WATCH_CLI_STARTUP_TIMEOUT_SECONDS,
         )
-        time.sleep(WATCH_CLI_READY_DELAY_SECONDS)
     except BaseException:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
         raise
@@ -418,7 +439,6 @@ def _start_batch_watch_cli_until_ready(
 
 @pytest.mark.allow_direct_assert
 def test_watch_cli_command_uses_coverage_for_coverage_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test watch CLI subprocess runs under coverage for coverage-enabled tox envs."""
     monkeypatch.setenv("COVERAGE_FILE", ".tox/.coverage.py314-parallel")
 
     command = _watch_cli_command(tmp_path / "schema.json", tmp_path / "output.py")
@@ -429,7 +449,6 @@ def test_watch_cli_command_uses_coverage_for_coverage_env(tmp_path: Path, monkey
 
 @pytest.mark.allow_direct_assert
 def test_watch_cli_command_skips_coverage_for_nocov_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test watch CLI subprocess skips coverage for no-cov tox envs."""
     monkeypatch.setenv("COVERAGE_FILE", ".tox/.coverage.py314-nocov-parallel")
 
     command = _watch_cli_command(tmp_path / "schema.json", tmp_path / "output.py")
@@ -438,10 +457,7 @@ def test_watch_cli_command_skips_coverage_for_nocov_env(tmp_path: Path, monkeypa
 
 
 @pytest.mark.allow_direct_assert
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="CTRL_BREAK_EVENT does not flush coverage.py parallel data before the helper exits the subprocess",
-)
+@needs("posix")
 def test_watch_cli_resolves_relative_coverage_file_for_other_working_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -479,8 +495,6 @@ def test_watch_cli_helpers_report_process_output(tmp_path: Path) -> None:
 
 
 def test_wait_for_watch_cli_reports_process_exit() -> None:
-    """Test watch CLI waiting reports early process exits."""
-
     class ExitedProcess:
         def poll(self) -> int:
             return 7
@@ -497,8 +511,6 @@ def test_wait_for_watch_cli_reports_process_exit() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_wait_for_watch_cli_reports_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test watch CLI waiting reports timeouts."""
-
     class RunningProcess:
         def poll(self) -> None:
             return None
@@ -541,8 +553,6 @@ def test_stop_watch_cli_joins_threads_after_completed_process() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_stop_watch_cli_sends_windows_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test watch CLI cleanup sends the Windows interrupt signal on Windows."""
-
     class RunningProcess:
         def __init__(self) -> None:
             self.sent_signal: int | None = None
@@ -645,11 +655,14 @@ def test_start_watch_cli_until_ready_stops_process_on_start_failure(
         stderr_lines: list[str],
         condition: Callable[[], bool],
         description: str,
+        *,
+        timeout: float,
     ) -> None:
         assert process_ is process
         assert not stdout_lines
         assert not stderr_lines
         assert description == "watch mode to start"
+        assert timeout == WATCH_CLI_STARTUP_TIMEOUT_SECONDS
         assert not condition()
         raise KeyboardInterrupt
 
@@ -881,12 +894,45 @@ def test_watch_cli_regenerates_file_output_on_change(tmp_path: Path) -> None:
             lambda: _file_contains(output_file, "age: int | None = None"),
             "file output to be regenerated",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
 
-@pytest.mark.skipif(sys.version_info < TARGET_PYTHON, reason="The server and client targets need Python 3.11 or later")
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="removing every permission denies reading only to an unprivileged POSIX user",
+)
+def test_watch_cli_keeps_watching_beside_an_unreadable_directory(tmp_path: Path) -> None:
+    """A directory the user cannot read beside the watched files does not stop watch mode."""
+    input_file = tmp_path / "schema.json"
+    output_file = tmp_path / "output.py"
+    unreadable_directory = tmp_path / "pgdata"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[tool.datamodel-codegen]\n", encoding="utf-8")
+    unreadable_directory.mkdir()
+    unreadable_directory.chmod(0)
+    try:
+        process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_watch_cli_until_ready(
+            input_file, output_file, working_directory=tmp_path
+        )
+        try:
+            _write_watch_cli_input_and_wait(
+                process,
+                stdout_lines,
+                stderr_lines,
+                input_file,
+                WATCH_SCHEMA_CHANGED,
+                lambda: _file_contains(output_file, "age: int | None = None"),
+                "file output to be regenerated",
+            )
+            assert_output(output_file.read_text(encoding="utf-8"))
+        finally:
+            _stop_watch_cli(process, stdout_thread, stderr_thread)
+    finally:
+        unreadable_directory.chmod(0o700)
+
+
 def test_watch_cli_regenerates_server_on_change(tmp_path: Path) -> None:
     """Regenerate the models and the server package of a single run whenever its input changes."""
     source = PROJECT_ROOT / "tests/data/generation_platform/fastapi"
@@ -914,12 +960,89 @@ def test_watch_cli_regenerates_server_on_change(tmp_path: Path) -> None:
             router.contains("Page size of a listing."),
             "the server package to be regenerated",
         )
-        assert_output(router.text, EXPECTED_MAIN_PATH / "generation_platform/fastapi/cli/watch/pets.py")
+        assert_output(router.text, suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
 
-@pytest.mark.skipif(sys.version_info < TARGET_PYTHON, reason="The server and client targets need Python 3.11 or later")
+def test_watch_cli_announces_implied_settings_once(tmp_path: Path) -> None:
+    """Name the settings a watched server implies on the first generation only, and the next steps after each."""
+    source = PROJECT_ROOT / "tests/data/generation_platform/fastapi"
+    input_file = tmp_path / "pets.yaml"
+    shutil.copy2(source / "pets.yaml", input_file)
+    router = _WatchedOutput(tmp_path / "server" / "routers" / "pets.py")
+    process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_watch_cli_until_ready(
+        input_file,
+        tmp_path / "models.py",
+        [
+            *("--input-file-type", "openapi", "--output-model-type", "pydantic_v2.BaseModel"),
+            *("--generate-server", "fastapi", "--server-output", str(tmp_path / "server")),
+            *("--server-package", "server", "--server-model-package", "models"),
+        ],
+    )
+
+    def notices(text: str) -> int:
+        return sum(text in line for line in stderr_lines)
+
+    regenerated = router.contains("Page size of a listing.")
+    try:
+        _write_watch_cli_input_and_wait(
+            process,
+            stdout_lines,
+            stderr_lines,
+            input_file,
+            (source / "cli" / "pets-baseline.yaml").read_text(encoding="utf-8"),
+            lambda: regenerated() and notices("Add the runtime dependencies") == 2,
+            "the server package to be regenerated with its notice",
+        )
+        assert_output(
+            f"implied notices {notices('set the options it needs')}; next steps {notices('Next steps:')}\n",
+        )
+    finally:
+        _stop_watch_cli(process, stdout_thread, stderr_thread)
+
+
+@pytest.mark.parametrize(
+    ("options", "pyproject"),
+    [
+        pytest.param([], "[tool.datamodel-codegen]\nwatch = true\nwatch-delay = 0.1\n", id="pyproject-watch"),
+        pytest.param(["--watch", "--watch-delay", "0.1"], "", id="watch-option"),
+    ],
+)
+def test_watch_cli_naming_hint(options: list[str], pyproject: str, tmp_path: Path) -> None:
+    """Point to --recommend-options once when pyproject.toml sets watch, and never with --watch, which it refuses.
+
+    A regeneration whose class names still call for the hint does not repeat it.
+    """
+    source = (PROJECT_ROOT / "tests/data/recommend_options/naming_hint.yaml").read_text(encoding="utf-8")
+    input_file = tmp_path / "naming_hint.yaml"
+    input_file.write_text(source, encoding="utf-8")
+    if pyproject:
+        (tmp_path / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    output = _WatchedOutput(tmp_path / "models.py")
+    arguments = ["--input", str(input_file), "--output", str(output.path), "--input-file-type", "openapi"]
+    process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _wait_for_watch_cli_ready(
+        *_start_watch_process(
+            [*_watch_cli_prefix(), *arguments, "--formatters", "builtin", "--disable-timestamp", *options], tmp_path
+        )
+    )
+    ledger = "    Ledger:\n      type: object\n      properties:\n        metadata:\n          type: object\n"
+    try:
+        _write_watch_cli_input_and_wait(
+            process,
+            stdout_lines,
+            stderr_lines,
+            input_file,
+            f"{source}{ledger}          properties:\n            ledger_source:\n              type: string\n",
+            output.contains("class Ledger("),
+            "the models to be regenerated",
+        )
+        hints = [line.partition("NamingHintWarning: ")[2] for line in stderr_lines if "NamingHintWarning: " in line]
+        assert_output(f"hints {len(hints)}\n{''.join(hints)}")
+    finally:
+        _stop_watch_cli(process, stdout_thread, stderr_thread)
+
+
 def test_watch_cli_regenerates_client_job_on_change(tmp_path: Path) -> None:
     """Regenerate a client job of a watched batch whenever its input changes, as a model job is.
 
@@ -946,7 +1069,7 @@ def test_watch_cli_regenerates_client_job_on_change(tmp_path: Path) -> None:
             resource.contains("List every pet."),
             "the client package to be regenerated",
         )
-        assert_output(resource.text, EXPECTED_MAIN_PATH / "generation_platform/client/cli/watch/_sync.py")
+        assert_output(resource.text, suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -968,7 +1091,6 @@ def test_watch_cli_regenerates_for_consecutive_input_changes_without_restart(
     )
 
     try:
-        time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         completed_before_first_change = sum(line.strip() == "Done." for line in stdout_lines)
         first_update = tmp_path / "schema-first-update.json"
         first_update.write_text((file_change_data_path / "changed.json").read_text(encoding="utf-8"), encoding="utf-8")
@@ -983,7 +1105,7 @@ def test_watch_cli_regenerates_for_consecutive_input_changes_without_restart(
             ),
             "the first consecutive input change to regenerate",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="changed", suffix=".py")
         completed_before_second_change = sum(line.strip() == "Done." for line in stdout_lines)
         time.sleep(0.05)
         second_update = tmp_path / "schema-second-update.json"
@@ -999,12 +1121,12 @@ def test_watch_cli_regenerates_for_consecutive_input_changes_without_restart(
             ),
             "the second consecutive input change to regenerate without re-sending it",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="initial", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the lexical input fixture requires POSIX symlinks")
+@needs("symlinks")
 def test_watch_cli_regenerates_when_a_symlinked_input_is_repointed(tmp_path: Path) -> None:
     """Watch both the lexical input link and its resolved schema target."""
     file_change_data_path = WATCH_DATA_PATH / "file_change"
@@ -1023,7 +1145,6 @@ def test_watch_cli_regenerates_when_a_symlinked_input_is_repointed(tmp_path: Pat
     )
 
     try:
-        time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         replacement_link = tmp_path / "input-replacement.json"
         replacement_link.symlink_to(second_input.relative_to(tmp_path))
         replacement_link.replace(input_link)
@@ -1034,12 +1155,12 @@ def test_watch_cli_regenerates_when_a_symlinked_input_is_repointed(tmp_path: Pat
             lambda: _file_contains(output_file, "age: int | None = None"),
             "the repointed symlink input to regenerate",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the lexical input fixture requires POSIX symlinks")
+@needs("symlinks")
 def test_watch_cli_regenerates_when_a_symlinked_input_directory_is_repointed(tmp_path: Path) -> None:
     """Watch the symlink ancestor of a lexical ``link/schema.json`` input path."""
     file_change_data_path = WATCH_DATA_PATH / "file_change"
@@ -1064,7 +1185,6 @@ def test_watch_cli_regenerates_when_a_symlinked_input_directory_is_repointed(tmp
     )
 
     try:
-        time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         input_link.unlink()
         input_link.symlink_to(second_directory.relative_to(tmp_path), target_is_directory=True)
         _wait_for_watch_cli(
@@ -1074,7 +1194,7 @@ def test_watch_cli_regenerates_when_a_symlinked_input_directory_is_repointed(tmp
             lambda: _file_contains(output_file, "age: int | None = None"),
             "the repointed symlink ancestor input to regenerate",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -1118,7 +1238,7 @@ def test_watch_cli_reloads_custom_formatter_module_after_edit(
     )
 
     try:
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="initial", suffix=".py")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         formatter_update = formatter_directory / "reloadable-watch-update.py"
         shutil.copyfile(
@@ -1136,7 +1256,7 @@ def test_watch_cli_reloads_custom_formatter_module_after_edit(
             lambda: _file_contains(output_file, 'formatter_revision = "changed"'),
             "the edited custom formatter module to be reloaded",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_changed.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="changed", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -1178,10 +1298,8 @@ def test_watch_cli_reloads_custom_formatter_package_after_refactor(
     )
 
     try:
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_initial.py")
-        assert_output(
-            execution_marker.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_formatter_executed_once.txt"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="initial", suffix=".py")
+        assert_output(execution_marker.read_text(encoding="utf-8"), name="initial_marker")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         helper_update = formatter_directory / "helper-update.py"
         shutil.copyfile(
@@ -1198,10 +1316,8 @@ def test_watch_cli_reloads_custom_formatter_package_after_refactor(
             lambda: _file_contains(output_file, 'formatter_revision = "changed"'),
             "the edited custom formatter helper to be reloaded",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_changed.py")
-        assert_output(
-            execution_marker.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_formatter_executed_twice.txt"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="changed", suffix=".py")
+        assert_output(execution_marker.read_text(encoding="utf-8"), name="changed_marker")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         shutil.copyfile(
             WATCH_DATA_PATH.parent / "python/custom_formatters/reloadable_watch_package/new_helper.py",
@@ -1221,12 +1337,8 @@ def test_watch_cli_reloads_custom_formatter_package_after_refactor(
             lambda: _file_contains(output_file, 'formatter_revision = "refactored"'),
             "the refactored custom formatter package to be reloaded",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_refactored.py"
-        )
-        assert_output(
-            execution_marker.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_formatter_executed_thrice.txt"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="refactored", suffix=".py")
+        assert_output(execution_marker.read_text(encoding="utf-8"), name="refactored_marker")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -1277,7 +1389,7 @@ def test_watch_once_discards_a_stale_polling_timeout(monkeypatch: pytest.MonkeyP
             condition.notify()
 
     monkeypatch.setattr(watch_module, "_watch_changes", publish_stale_timeout)
-    context = watch_module._WatchContext(SimpleNamespace(), config, dependencies, lambda: Exit.OK)
+    context = watch_module._WatchContext(SimpleNamespace(), config, dependencies, lambda: Exit.OK, input_file)
 
     assert not watch_module._watch_once(context, dependencies.watch_roots(), catch_up=False)
 
@@ -1344,6 +1456,7 @@ def test_watch_dependencies_collect_module_formatter_and_protobuf_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Generation collection includes module, formatter, and nested protobuf resources."""
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     import py_compile
     from importlib.util import cache_from_source
 
@@ -1498,9 +1611,7 @@ def test_watch_formatter_package_reload_is_transactional(tmp_path: Path, monkeyp
                 custom_formatters=[package_name],
                 formatters=[Formatter.BUILTIN],
             )
-        assert_output(
-            formatter.format_code("value=1\n"), EXPECTED_MAIN_PATH / "watch_transactional_formatter_changed.txt"
-        )
+        assert_output(formatter.format_code("value=1\n"))
     finally:
         for loaded_name in tuple(sys.modules.copy()):
             if loaded_name == package_name or loaded_name.startswith(f"{package_name}."):
@@ -2098,6 +2209,7 @@ def test_watch_polling_filters_unchanged_timeouts_and_late_directory_events(
     dependencies.configure(config, config_values={})
     replacement = tmp_path / "replacement.json"
     replacement.write_text(WATCH_SCHEMA_CHANGED, encoding="utf-8")
+    dependencies.enable_polling_fingerprints()
     watch_options: dict[str, object] = {}
 
     class PollingEvents:
@@ -2114,7 +2226,7 @@ def test_watch_polling_filters_unchanged_timeouts_and_late_directory_events(
     condition = threading.Condition()
     state = watch_module._WatcherState(set())
     watch_module._watch_changes(
-        watch_module._WatchContext(PollingEvents(), config, dependencies, lambda: Exit.OK),
+        watch_module._WatchContext(PollingEvents(), config, dependencies, lambda: Exit.OK, input_file),
         dependencies.watch_roots(),
         threading.Event(),
         condition,
@@ -2137,7 +2249,7 @@ def test_watch_polling_filters_unchanged_timeouts_and_late_directory_events(
     monkeypatch.setattr(watch_module.sys, "platform", "linux")
     native_state = watch_module._WatcherState(set())
     watch_module._watch_changes(
-        watch_module._WatchContext(NativeEvents(), config, dependencies, lambda: Exit.OK),
+        watch_module._WatchContext(NativeEvents(), config, dependencies, lambda: Exit.OK, input_file),
         dependencies.watch_roots(),
         threading.Event(),
         threading.Condition(),
@@ -2166,7 +2278,10 @@ def test_watch_dependencies_rejects_polling_directory_events_containing_output(t
 
 @pytest.mark.allow_direct_assert
 def test_watch_dependencies_accepts_polling_parent_events_for_changed_inputs(tmp_path: Path) -> None:
-    """A polling parent event is kept when an atomic input replacement changed its fingerprint."""
+    """A polling parent event is kept when an atomic input replacement changed its fingerprint.
+
+    A configured directory removed during a generation still differs from what that generation read.
+    """
     from datamodel_code_generator.__main__ import Config
     from datamodel_code_generator.watch_dependencies import WatchDependencies, _path_fingerprint
 
@@ -2181,18 +2296,18 @@ def test_watch_dependencies_accepts_polling_parent_events_for_changed_inputs(tmp
     dependencies.enable_polling_fingerprints()
 
     assert _path_fingerprint(tmp_path / "missing.json") == (-1, -1, -1)
-    assert not dependencies._polling_dependencies_changed()
+    assert not dependencies._changed_since_generation()
     assert not dependencies.accepts_event(project_directory, accept_directory_events=True)
     replacement = project_directory / "schema-replacement.json"
     replacement.write_text(WATCH_SCHEMA_CHANGED, encoding="utf-8")
     replacement.replace(input_file)
-    assert dependencies._polling_dependencies_changed()
+    assert dependencies._changed_since_generation()
     assert dependencies.accepts_event(project_directory, accept_directory_events=True)
 
     with dependencies.generation():
         pass
     output_file.touch()
-    assert not dependencies._polling_dependencies_changed()
+    assert not dependencies._changed_since_generation()
     assert not dependencies.accepts_event(project_directory, accept_directory_events=True)
 
     dependencies.add_directory(project_directory)
@@ -2211,14 +2326,26 @@ def test_watch_dependencies_accepts_polling_parent_events_for_changed_inputs(tmp
             "builtin",
             "--disable-timestamp",
         ])
-        assert_output(output_file.read_text(), EXPECTED_MAIN_PATH / "watch_reference_change.py")
+        assert_output(output_file.read_text(), suffix=".py")
         replacement.write_text("generated output\n", encoding="utf-8")
         replacement.replace(output_file)
-    assert not dependencies._polling_dependencies_changed()
+    assert not dependencies._changed_since_generation()
     assert not dependencies.accepts_event(output_file, accept_directory_events=True)
     child_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
-    assert dependencies._polling_dependencies_changed()
+    assert dependencies._changed_since_generation()
     assert dependencies.accepts_event(project_directory, accept_directory_events=True)
+
+    template_directory = tmp_path / "templates"
+    template_directory.mkdir()
+    dependencies.configure(
+        Config(input=input_file, output=output_file, custom_template_dir=template_directory), config_values={}
+    )
+    with dependencies.generation():
+        pass
+    assert not dependencies._changed_since_generation()
+    with dependencies.generation():
+        template_directory.rmdir()
+    assert dependencies._changed_since_generation()
 
 
 @pytest.mark.allow_direct_assert
@@ -2232,15 +2359,15 @@ def test_watch_dependencies_accept_events_with_unresolvable_paths(
     input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
     dependencies = WatchDependencies()
     dependencies.add_file(input_file)
-    original_resolve = Path.resolve
+    original_realpath = os.path.realpath
 
-    def raise_value_error(path: Path, *args: object, **kwargs: object) -> Path:
-        if path == input_file:
+    def raise_value_error(path: str | os.PathLike[str], *args: object, **kwargs: object) -> str:
+        if Path(path) == input_file:
             msg = "unresolvable"
             raise ValueError(msg)
-        return original_resolve(path, *args, **kwargs)
+        return original_realpath(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "resolve", raise_value_error)
+    monkeypatch.setattr(os.path, "realpath", raise_value_error)
 
     assert dependencies.accepts_event(input_file)
 
@@ -2414,6 +2541,179 @@ input = "{input_file.as_posix()}"
     assert dependencies.accepts_event(input_file)
 
 
+@pytest.mark.allow_direct_assert("checks which paths the failed plan's recovery graph accepts")
+def test_batch_watch_records_raw_json_option_files_from_their_bases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed plan below the project root watches model JSON files in the working directory, as jobs read them.
+
+    The JSON files of target options stay relative to pyproject.toml.
+    """
+    from datamodel_code_generator import __main__ as main_module
+    from datamodel_code_generator.arguments import arg_parser
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    (tmp_path / "pyproject.toml").write_text(
+        """[tool.datamodel-codegen.jobs.invalid]
+input = "input.json"
+aliases = "aliases.json"
+client-operations = "operations.json"
+""",
+        encoding="utf-8",
+    )
+    working_directory = tmp_path / "child"
+    working_directory.mkdir()
+    dependencies = WatchDependencies()
+    monkeypatch.chdir(working_directory)
+    arg_parser.parse_args(["--all-jobs"], namespace=main_module.namespace)
+
+    assert main_module._main(["--all-jobs"], start_watch=False, dependencies=dependencies) is Exit.ERROR
+    assert [
+        dependencies.accepts_event(path)
+        for path in (
+            tmp_path / "input.json",
+            working_directory / "aliases.json",
+            tmp_path / "aliases.json",
+            tmp_path / "operations.json",
+            working_directory / "operations.json",
+        )
+    ] == [True, True, False, True, False]
+
+
+@pytest.mark.allow_direct_assert("checks which paths the failed plan's recovery graph accepts")
+def test_batch_watch_reads_raw_paths_as_the_planned_job_does(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed plan watches `~` in the home directory and no file for inline JSON, as a planned job reads them.
+
+    A `~user` that names no user is left unwatched without stopping the other values.
+    """
+    from datamodel_code_generator import __main__ as main_module
+    from datamodel_code_generator.arguments import arg_parser
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    (tmp_path / "pyproject.toml").write_text(
+        """[tool.datamodel-codegen.jobs.invalid]
+client-protocols = "~no-such-user-for-datamodel-codegen/protocols.json"
+input = "~/input.json"
+aliases = "{}"
+client-operations = "~/operations.json"
+server-operation-names = "[]"
+""",
+        encoding="utf-8",
+    )
+    working_directory = tmp_path / "child"
+    working_directory.mkdir()
+    dependencies = WatchDependencies()
+    monkeypatch.chdir(working_directory)
+    arg_parser.parse_args(["--all-jobs"], namespace=main_module.namespace)
+
+    assert main_module._main(["--all-jobs"], start_watch=False, dependencies=dependencies) is Exit.ERROR
+    assert [
+        dependencies.accepts_event(path)
+        for path in (
+            home / "input.json",
+            tmp_path / "~" / "input.json",
+            home / "operations.json",
+            tmp_path / "~" / "operations.json",
+            working_directory / "{}",
+            tmp_path / "[]",
+        )
+    ] == [True, False, True, False, False, False]
+
+
+@pytest.mark.allow_direct_assert("checks which paths the failed run's recovery graph accepts")
+def test_watch_records_raw_inline_json_values_as_values(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed configuration watches the JSON file a value names, not a file named like an inline JSON value."""
+    from datamodel_code_generator import __main__ as main_module
+    from datamodel_code_generator.arguments import arg_parser
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    (tmp_path / "pyproject.toml").write_text(
+        """[tool.datamodel-codegen]
+input = "input.json"
+aliases = "{}"
+client-protocols = "protocols.json"
+""",
+        encoding="utf-8",
+    )
+    dependencies = WatchDependencies()
+    monkeypatch.chdir(tmp_path)
+    arg_parser.parse_args([], namespace=main_module.namespace)
+
+    assert main_module._main([], start_watch=False, dependencies=dependencies) is Exit.ERROR
+    assert [
+        dependencies.accepts_event(path)
+        for path in (tmp_path / "input.json", tmp_path / "protocols.json", tmp_path / "{}")
+    ] == [True, True, False]
+
+
+@pytest.mark.allow_direct_assert("checks which paths the failed run's recovery graph accepts")
+def test_watch_records_a_json_file_named_like_inline_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A failed configuration watches a JSON file whose name starts like inline JSON, as the option reads it first.
+
+    The option reads a file of that name before it reads the value as JSON, for a model option (`aliases`) and for a
+    target option (`client-protocols`); a name no file has is inline JSON and watches nothing.
+    """
+    from datamodel_code_generator import __main__ as main_module
+    from datamodel_code_generator.arguments import arg_parser
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    (tmp_path / "pyproject.toml").write_text(
+        """[tool.datamodel-codegen]
+input = "input.json"
+aliases = "[aliases].json"
+client-protocols = "{protocols}.json"
+default-values = "{missing}.json"
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "[aliases].json").write_text("{}", encoding="utf-8")
+    (tmp_path / "{protocols}.json").write_text("{}", encoding="utf-8")
+    dependencies = WatchDependencies()
+    monkeypatch.chdir(tmp_path)
+    arg_parser.parse_args([], namespace=main_module.namespace)
+
+    assert main_module._main([], start_watch=False, dependencies=dependencies) is Exit.ERROR
+    assert [
+        dependencies.accepts_event(path)
+        for path in (
+            tmp_path / "input.json",
+            tmp_path / "[aliases].json",
+            tmp_path / "{protocols}.json",
+            tmp_path / "{missing}.json",
+        )
+    ] == [True, True, True, False]
+
+
+@pytest.mark.allow_direct_assert("checks which paths a raw config adds to the watch graph")
+def test_watch_dependencies_read_a_json_file_before_inline_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A raw config value that starts like inline JSON is a watched file where a file has that name."""
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    (tmp_path / "[aliases].json").write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    dependencies = WatchDependencies()
+    dependencies.stage_raw_config({"aliases": "[aliases].json", "default_values": "[missing].json"})
+
+    assert [dependencies.includes(tmp_path / name) for name in ("[aliases].json", "[missing].json")] == [True, False]
+
+
 @pytest.mark.allow_direct_assert
 def test_batch_watch_excludes_a_shared_update_lock_from_events(
     monkeypatch: pytest.MonkeyPatch,
@@ -2451,7 +2751,6 @@ lockfile = "{lockfile.as_posix()}"
     assert not dependencies.accepts_event(lockfile)
 
 
-@pytest.mark.skipif(sys.version_info < TARGET_PYTHON, reason="The server and client targets need Python 3.11 or later")
 def test_target_watch_registers_the_remote_lock_like_the_model_run(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2490,7 +2789,7 @@ def test_target_watch_registers_the_remote_lock_like_the_model_run(
     input_file.write_text("openapi: [", encoding="utf-8")
     run("failing")
 
-    assert_output("\n".join(report) + "\n", EXPECTED_MAIN_PATH / "watch_target_remote_lock.txt")
+    assert_output("\n".join(report) + "\n")
 
 
 @pytest.mark.skipif(find_spec("grpc_tools") is None, reason="requires the protobuf extra")
@@ -2543,7 +2842,7 @@ if "datamodel_code_generator.watch_dependencies" in sys.modules:
     subprocess.run([sys.executable, "-c", formatter_script], check=True, cwd=PROJECT_ROOT, env=environment)
     subprocess.run([sys.executable, "-c", protobuf_script], check=True, cwd=PROJECT_ROOT, env=environment)
 
-    assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_protobuf_import_change.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.allow_direct_assert
@@ -2596,6 +2895,460 @@ def test_watch_with_no_collected_dependencies_stops_cleanly(tmp_path: Path) -> N
     )
 
 
+WATCH_STEPS_TIMEOUT_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class _OnceHandled:
+    """A watch step that runs ``action`` in the background once the watcher has handled the change to ``path``.
+
+    The previous step changes ``path``. watchfiles can lose the event of a change, so the harness drops every event
+    watchfiles reports for ``path`` and announces the change itself in one batch at the next poll, late or not like
+    any other batch. The step waits until the watcher has finished that batch and its last generation found ``path``
+    as it is, so its own change reaches the watcher in a later batch, and a generation the batch starts for a change
+    the watcher already saw finds ``path`` as the previous step left it.
+    """
+
+    path: Path
+    action: Callable[[], None]
+
+
+@dataclass(frozen=True)
+class _Announced:
+    """A watch step that runs ``action``, which changes ``path``, and announces that change itself.
+
+    A native watcher on a host whose own watcher dcg does not use, macOS's, can lose the event for good, so the harness
+    drops every event watchfiles reports for ``path`` and announces the change in one batch at the next poll.
+    """
+
+    path: Path
+    action: Callable[[], None]
+
+
+@pytest.mark.abnormal_path(
+    "the macOS polling backend is selected by the platform, so other hosts patch it; the batches of real watchfiles "
+    "are observed to know which ones the watcher handled, delayed to replay the late batches of a slow runner, and "
+    "replaced by the harness's own batch for a path whose change a step waits for or announces, since watchfiles can "
+    "lose an event"
+)
+@pytest.mark.allow_direct_assert("a watch run that never finishes its steps fails instead of hanging the suite")
+def _watch_in_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    dependencies: WatchDependencies,
+    observed_path: Path,
+    steps: list[Callable[[], None] | _OnceHandled | _Announced],
+    watch_delay: float = 0.05,
+    *,
+    late_events: bool = False,
+    timeline: list[str] | None = None,
+) -> list[bool]:
+    """Watch with real watchfiles as on ``platform`` and return, per generation, whether ``observed_path`` existed.
+
+    ``timeline`` receives ``live`` when a watcher yields its first batch, which it does only once it watches, and
+    ``generation`` when a generation ends.
+
+    Each generation runs the next step after it ends (an ``_OnceHandled`` step starts in the background), and the
+    generation after the last step stops watch mode. With ``late_events``, each batch of events arrives after two polls
+    without events, as on a slow runner: when a dependency changed, those polls start a fingerprint fallback, and the
+    batch arrives once the generation it started has ended. The changes before ``_OnceHandled`` steps and those of
+    ``_Announced`` steps arrive as the batches those steps describe.
+    """
+    import watchfiles
+
+    from datamodel_code_generator import watch as watch_module
+    from datamodel_code_generator.__main__ import Config
+
+    monkeypatch.setattr(watch_module.sys, "platform", platform)
+    prompt_watch = watchfiles.watch
+    handled = threading.Condition()
+    handled_paths: set[Path] = set()
+    watch_ended = threading.Event()
+    background_steps: list[threading.Thread] = []
+    handled_before_steps: list[tuple[Path, bool]] = []
+    announced_paths = [
+        (index - 1 if isinstance(step, _OnceHandled) else index, step.path.resolve())
+        for index, step in enumerate(steps)
+        if isinstance(step, (_OnceHandled, _Announced))
+    ]
+    dropped_paths = {path for _index, path in announced_paths}
+    pending_announcements: set[Path] = set()
+    events: list[str] = [] if timeline is None else timeline
+
+    def wait_for_a_generation_after(ended_generations: int) -> None:
+        with handled:
+            handled.wait_for(
+                lambda: len(generations) > ended_generations or watch_ended.is_set(), WATCH_STEPS_TIMEOUT_SECONDS
+            )
+
+    def deliver(changes: set[tuple[watchfiles.Change, str]]) -> Iterator[set[tuple[watchfiles.Change, str]]]:
+        if late_events and changes:
+            with handled:
+                ended_generations = len(generations)
+            falls_back = dependencies._changed_since_generation()
+            yield set()
+            yield set()
+            if falls_back:
+                wait_for_a_generation_after(ended_generations)
+        yield changes
+        with handled:
+            handled_paths.update(Path(path).resolve() for _change, path in changes)
+            handled.notify_all()
+
+    def observed_watch(*paths: Path, **options: object) -> Iterator[set[tuple[watchfiles.Change, str]]]:
+        live = False
+        for reported in prompt_watch(*paths, **options):
+            if not live:
+                live = True
+                events.append("live")
+            with handled:
+                announcement = {
+                    (watchfiles.Change.added if path.exists() else watchfiles.Change.deleted, str(path))
+                    for path in pending_announcements
+                }
+                pending_announcements.clear()
+            if announcement:
+                yield from deliver(announcement)
+            yield from deliver({
+                (change, path) for change, path in reported if Path(path).resolve() not in dropped_paths
+            })
+
+    def run_once_handled(step: _OnceHandled) -> None:
+        event_path = step.path.resolve()
+
+        def handled_change() -> bool:
+            return event_path in handled_paths and dependencies._saw_changes({str(event_path)})
+
+        with handled:
+            handled.wait_for(lambda: handled_change() or watch_ended.is_set(), WATCH_STEPS_TIMEOUT_SECONDS)
+            handled_before_steps.append((step.path, handled_change()))
+        step.action()
+
+    monkeypatch.setattr(watchfiles, "watch", observed_watch)
+    generations: list[bool] = []
+    pending_steps = enumerate(steps)
+
+    def regenerate() -> Exit:
+        with dependencies.generation():
+            observed = observed_path.exists()
+        with handled:
+            generations.append(observed)
+            events.append("generation")
+            handled.notify_all()
+        if (pending := next(pending_steps, None)) is None:
+            raise KeyboardInterrupt
+        index, step = pending
+        if isinstance(step, _OnceHandled):
+            background_step = threading.Thread(target=run_once_handled, args=(step,), daemon=True)
+            background_steps.append(background_step)
+            background_step.start()
+        else:
+            with handled:
+                handled_paths.clear()
+            (step.action if isinstance(step, _Announced) else step)()
+            with handled:
+                pending_announcements.update(path for after, path in announced_paths if after == index)
+        return Exit.OK if observed else Exit.ERROR
+
+    watcher = threading.Thread(
+        target=watch_module.watch_and_regenerate,
+        args=(Config(input=observed_path, watch_delay=watch_delay),),
+        kwargs={"dependencies": dependencies, "regenerate": regenerate},
+        name="watch-in-steps",
+        daemon=True,
+    )
+    watcher.start()
+    watcher.join(WATCH_STEPS_TIMEOUT_SECONDS)
+    with handled:
+        watch_ended.set()
+        handled.notify_all()
+    for background_step in background_steps:
+        background_step.join(WATCH_STEPS_TIMEOUT_SECONDS)
+    unhandled_paths = [path for path, was_handled in handled_before_steps if not was_handled]
+    assert not unhandled_paths, (
+        f"the watcher did not handle the change to {unhandled_paths} before their steps; generations so far: "
+        f"{generations}"
+    )
+    assert not watcher.is_alive(), f"watch mode did not finish its steps; generations so far: {generations}"
+    return generations
+
+
+def _write_atomically(path: Path, content: str) -> None:
+    pending = path.with_name(f".{path.name}.pending")
+    pending.write_text(content, encoding="utf-8")
+    pending.replace(path)
+
+
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_keeps_its_roots_when_the_input_is_renamed_away_and_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A polling watcher keeps scanning a vanished input, so renaming it away and back regenerates twice, no more."""
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    renamed_file = tmp_path / "renamed.json"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    dependencies.enable_polling_fingerprints()
+    _write_atomically(input_file, WATCH_SCHEMA_CHANGED)
+
+    generations = _watch_in_steps(
+        monkeypatch,
+        "darwin",
+        dependencies,
+        input_file,
+        [lambda: input_file.rename(renamed_file), lambda: renamed_file.rename(input_file)],
+    )
+
+    assert generations == [True, False, True]
+    assert "restarting the watcher" not in capsys.readouterr().out
+
+
+POSIX_DIRECTORY_RENAME_ONLY = needs("posix")
+
+
+@POSIX_DIRECTORY_RENAME_ONLY
+@pytest.mark.parametrize("late_events", [False, True], ids=["prompt", "late"])
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_keeps_scanning_a_configured_directory_that_is_removed_and_recreated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], late_events: bool
+) -> None:
+    """While a configured directory is missing, polls do not regenerate again; once recreated, its tree is watched.
+
+    Events that arrive after a fingerprint fallback regenerated their change start no second generation.
+    """
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    template_directory = tmp_path / "templates"
+    removed_directory = tmp_path / "removed-templates"
+    template_file = template_directory / "pydantic_v2" / "BaseModel.jinja2"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    template_file.parent.mkdir(parents=True)
+    template_file.write_text("initial", encoding="utf-8")
+    template_timestamp = 1_700_000_000
+    os.utime(template_file, (template_timestamp, template_timestamp))
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    dependencies.add_directory(template_directory)
+    dependencies.enable_polling_fingerprints()
+    _write_atomically(input_file, WATCH_SCHEMA_CHANGED)
+
+    generations = _watch_in_steps(
+        monkeypatch,
+        "darwin",
+        dependencies,
+        template_directory,
+        [
+            lambda: template_directory.rename(removed_directory),
+            _OnceHandled(template_directory, lambda: removed_directory.rename(template_directory)),
+            lambda: _write_atomically(template_file, "changed"),
+        ],
+        late_events=late_events,
+    )
+
+    assert generations == [True, False, True, True]
+    assert "restarting the watcher" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("late_events", [False, True], ids=["prompt", "late"])
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_regenerates_for_a_template_added_after_a_fingerprint_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, late_events: bool
+) -> None:
+    """The events of a removal a fingerprint fallback regenerated are skipped; a template added later regenerates.
+
+    No fingerprint covers a new file inside a configured directory, so only its events, late or not, announce it.
+    """
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    template_directory = tmp_path / "templates"
+    header_file = template_directory / "header.txt"
+    added_template = template_directory / "pydantic_v2" / "RootModel.jinja2"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    added_template.parent.mkdir(parents=True)
+    header_file.write_text("# header", encoding="utf-8")
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    dependencies.add_file(header_file)
+    dependencies.add_directory(template_directory)
+    dependencies.enable_polling_fingerprints()
+    _write_atomically(input_file, WATCH_SCHEMA_CHANGED)
+
+    generations = _watch_in_steps(
+        monkeypatch,
+        "darwin",
+        dependencies,
+        added_template,
+        [header_file.unlink, _OnceHandled(header_file, lambda: _write_atomically(added_template, "root"))],
+        late_events=late_events,
+    )
+
+    assert generations == [False, False, True]
+
+
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_keeps_running_without_an_existing_dependency(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A polling watcher without roots still notices a missing input appearing."""
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    dependencies.enable_polling_fingerprints()
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+
+    assert not dependencies.watch_roots()
+    assert _watch_in_steps(monkeypatch, "darwin", dependencies, input_file, []) == [True]
+
+
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_notices_a_missing_dependency_beside_a_vanished_former_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A former dependency removed under a polling watcher does not hide a missing dependency appearing.
+
+    The watcher still scans the removed root and reports its removal on every poll, which at the default delay leaves
+    no poll without events.
+    """
+    from datamodel_code_generator.__main__ import Config
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    former_file = tmp_path / "former.json"
+    lock_file = tmp_path / "datamodel-codegen.lock"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    former_file.write_text("{}", encoding="utf-8")
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    dependencies.record_file(former_file)
+    dependencies.enable_polling_fingerprints()
+    _write_atomically(input_file, WATCH_SCHEMA_CHANGED)
+
+    restoration = threading.Timer(WATCH_CLI_READY_DELAY_SECONDS * 2, lock_file.write_text, ["{}"])
+
+    def remove_former_and_restore_lock() -> None:
+        former_file.unlink()
+        dependencies.record_file(lock_file)
+        restoration.start()
+
+    generations = _watch_in_steps(
+        monkeypatch,
+        "darwin",
+        dependencies,
+        lock_file,
+        [remove_former_and_restore_lock],
+        Config.model_fields["watch_delay"].default,
+    )
+    restoration.join()
+
+    assert generations == [False, True]
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_restarts_when_a_root_vanishes_before_the_watcher_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], platform: str
+) -> None:
+    """A root removed after the graph was published restarts the watcher on the current roots and catches up.
+
+    The input restored in a new directory is a new root again: the watcher restarts once more and catches up the edit
+    made before it started. Each catch-up runs once its watcher is live.
+    """
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    schema_directory = tmp_path / "schemas"
+    restored_directory = tmp_path / "restored-schemas"
+    input_file = schema_directory / "schema.json"
+    schema_directory.mkdir()
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    if platform == "darwin":
+        dependencies.enable_polling_fingerprints()
+    published_roots = dependencies.watch_roots()
+    shutil.rmtree(schema_directory)
+    restored_directory.mkdir()
+    (restored_directory / input_file.name).write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    timeline: list[str] = []
+
+    generations = _watch_in_steps(
+        monkeypatch,
+        platform,
+        dependencies,
+        input_file,
+        [
+            _Announced(schema_directory, lambda: restored_directory.rename(schema_directory)),
+            lambda: _write_atomically(input_file, WATCH_SCHEMA_CHANGED),
+        ],
+        timeline=timeline,
+    )
+
+    assert published_roots
+    assert generations == [False, True, True]
+    assert timeline == ["live", "generation", "generation", "live", "generation"]
+    assert capsys.readouterr().out.count("Detected changes while restarting the watcher.") == 2
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_regenerates_an_edit_made_before_the_watcher_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], platform: str
+) -> None:
+    """An edit made after the last generation read the input and before watch mode starts is regenerated at once.
+
+    No watcher exists yet, so no event reports the edit and a polling watcher's first scan already holds it; only
+    what the generation read tells it changed.
+    """
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    input_file = tmp_path / "schema.json"
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    dependencies = WatchDependencies()
+    dependencies.add_file(input_file)
+    with dependencies.generation():
+        input_file.read_text(encoding="utf-8")
+    _write_atomically(input_file, WATCH_SCHEMA_CHANGED)
+
+    assert _watch_in_steps(monkeypatch, platform, dependencies, input_file, []) == [True]
+    assert "Detected changes while starting the watcher." in capsys.readouterr().out
+
+
+@pytest.mark.allow_direct_assert("a watch run is checked by the generations it made, which no output file records")
+def test_watch_polling_roots_leave_out_unrelated_project_trees(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """With the configuration in the project's pyproject.toml, a poll scans the dependencies, not the project tree."""
+    from datamodel_code_generator.__main__ import Config
+    from datamodel_code_generator.watch_dependencies import WatchDependencies
+
+    project_directory = tmp_path / "project"
+    input_file = project_directory / "schema.json"
+    template_directory = project_directory / "templates"
+    pyproject_file = project_directory / "pyproject.toml"
+    (project_directory / ".venv" / "lib").mkdir(parents=True)
+    (project_directory / ".venv" / "lib" / "module.py").write_text("", encoding="utf-8")
+    template_directory.mkdir()
+    input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
+    pyproject_file.write_text("[tool.datamodel-codegen]\n", encoding="utf-8")
+    monkeypatch.chdir(project_directory)
+    monkeypatch.delenv("PWD", raising=False)
+    config = Config(input=input_file, output=project_directory / "output.py", custom_template_dir=template_directory)
+    native_dependencies = WatchDependencies()
+    native_dependencies.configure(config, config_values={})
+    polling_dependencies = WatchDependencies()
+    polling_dependencies.enable_polling_fingerprints()
+    polling_dependencies.configure(config, config_values={})
+
+    assert native_dependencies.watch_roots() == (project_directory,)
+    assert polling_dependencies.watch_roots() == tuple(
+        path.resolve() for path in (pyproject_file, input_file, template_directory)
+    )
+
+
 @pytest.mark.parametrize("layout", ["sibling", "child", "same"])
 @pytest.mark.parametrize("emit_metadata", [False, True])
 def test_watch_cli_regenerates_directory_output_on_change(tmp_path: Path, layout: str, emit_metadata: bool) -> None:
@@ -2622,7 +3375,7 @@ def test_watch_cli_regenerates_directory_output_on_change(tmp_path: Path, layout
             lambda: _file_contains(output_file, "age: int | None = None"),
             "directory output to be regenerated",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2649,7 +3402,7 @@ def test_watch_cli_regenerates_on_nested_reference_change(tmp_path: Path) -> Non
             lambda: _file_contains(output_file, "age: int | None = None"),
             "nested reference output to be regenerated",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_nested_ref_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2677,7 +3430,7 @@ def test_watch_cli_regenerates_on_xmlschema_include_change(tmp_path: Path) -> No
             lambda: _file_contains(output_file, "age: conint(ge=-2147483648, le=2147483647) | None = None"),
             "included XML Schema output to be regenerated",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_xmlschema_include_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2706,7 +3459,7 @@ def test_watch_cli_regenerates_on_protobuf_import_change(tmp_path: Path) -> None
             lambda: _file_contains(output_file, "age: int | None = 0"),
             "imported Protocol Buffers output to be regenerated",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_protobuf_import_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2746,9 +3499,7 @@ def test_watch_cli_recovers_when_an_existing_protobuf_import_adds_a_missing_nest
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_create,
             "the newly created nested protobuf import to recover generation",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_protobuf_missing_nested_recovery.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2929,7 +3680,7 @@ def test_watch_cli_recovers_when_missing_alias_configuration_is_created(tmp_path
             lambda: _file_contains(output_file, "first_name: str"),
             "the created aliases file to recover generation",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_alias_configuration.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -2972,7 +3723,7 @@ def test_watch_cli_recovers_when_missing_custom_formatter_is_created(
             lambda: _file_contains(output_file, 'formatter_revision = "initial"'),
             "the created custom formatter to recover generation",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_custom_formatter_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3043,12 +3794,44 @@ def test_watch_cli_update_lock_does_not_trigger_its_own_regeneration(
             lambda: lockfile.is_file() and output_file.is_file(),
             "the initial remote lock to be published",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS * 2)
         done_count = sum(line.strip() == "Done." for line in stdout_lines)
-        assert_output(f"done={done_count}\n", WATCH_DATA_PATH / "batch_no_cycle.txt")
+        assert_output(f"done={done_count}\n", name="done")
+    finally:
+        _stop_watch_cli(process, stdout_thread, stderr_thread)
+
+
+def test_watch_cli_update_lock_watches_the_input_an_argument_gives(tmp_path: Path) -> None:
+    """A run that holds the remote lock watches the input an argument gives, not the one pyproject.toml names."""
+    (tmp_path / "pyproject.toml").write_text('[tool.datamodel-codegen]\ninput = "first.json"\n', encoding="utf-8")
+    (tmp_path / "first.json").write_text('{"title": "First", "type": "object"}\n', encoding="utf-8")
+    input_file = tmp_path / "second.json"
+    output_file = tmp_path / "output.py"
+    input_file.write_text('{"title": "Second", "type": "object"}\n', encoding="utf-8")
+    process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _wait_for_watch_cli_ready(
+        *_start_watch_process(
+            [
+                *_watch_cli_prefix(),
+                *("--watch", "--watch-delay", "0.1", "--formatters", "builtin", "--disable-timestamp"),
+                *("--input", str(input_file), "--output", str(output_file)),
+                *("--update-lock", "--lockfile", str(tmp_path / "remote.lock")),
+            ],
+            tmp_path,
+        )
+    )
+
+    try:
+        _write_watch_cli_input_and_wait(
+            process,
+            stdout_lines,
+            stderr_lines,
+            input_file,
+            '{"title": "Second", "type": "object", "properties": {"added": {"type": "string"}}}\n',
+            lambda: _file_contains(output_file, "added: str | None = None"),
+            "the input of the argument to be regenerated",
+        )
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3113,8 +3896,8 @@ def test_watch_exception_after_initial_remote_lock_commit_preserves_real_artifac
         expected_exit=Exit.ERROR,
     )
 
-    assert_output(output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/main/person.py")
-    assert_output(lockfile.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_empty.txt")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
+    assert_output(lockfile.read_text(encoding="utf-8"), name="lock")
 
 
 def test_watch_cli_locked_lock_recovery_after_external_deletion(
@@ -3152,9 +3935,7 @@ def test_watch_cli_locked_lock_recovery_after_external_deletion(
     monkeypatch.chdir(tmp_path)
     run_main_with_args([*common_args, "--update-lock"])
     lock_content = lockfile.read_text(encoding="utf-8")
-    assert_output(
-        output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-    )
+    assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
     process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_watch_cli_until_ready(
         input_file,
         output_file,
@@ -3176,9 +3957,7 @@ def test_watch_cli_locked_lock_recovery_after_external_deletion(
             ),
             "the locked watch to report external lock deletion",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
         completed_before_restore = sum(line.strip() == "Done." for line in stdout_lines)
         lockfile.parent.mkdir()
         _write_watch_cli_input_and_wait(
@@ -3190,9 +3969,7 @@ def test_watch_cli_locked_lock_recovery_after_external_deletion(
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_restore,
             "the locked watch to recover after the lock is restored",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3250,9 +4027,7 @@ def test_watch_cli_implicit_lock_verification_recovers_after_deletion(
             ),
             "the implicit lock watch to fail closed after lock deletion",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
         completed_before_restore = sum(line.strip() == "Done." for line in stdout_lines)
         _write_watch_cli_input_and_wait(
             process,
@@ -3263,9 +4038,7 @@ def test_watch_cli_implicit_lock_verification_recovers_after_deletion(
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_restore,
             "the implicit lock watch to recover after lock restoration",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3326,9 +4099,7 @@ output = "{output_file.as_posix()}"
             ),
             "the implicit batch lock watch to fail closed after lock deletion",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
         completed_before_restore = sum(line.strip() == "Done." for line in stdout_lines)
         _write_watch_cli_input_and_wait(
             process,
@@ -3339,9 +4110,7 @@ output = "{output_file.as_posix()}"
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_restore,
             "the implicit batch lock watch to recover after lock restoration",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3473,9 +4242,7 @@ input-file-type = "jsonschema"
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_restore,
             "the restored original lock to recover the watch",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3595,9 +4362,7 @@ output = "{output_file.as_posix()}"
             ),
             "the restored input to remain blocked by the missing original lock",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
         completed_before_restore = sum(line.strip() == "Done." for line in stdout_lines)
         _write_watch_cli_input_and_wait(
             process,
@@ -3608,9 +4373,7 @@ output = "{output_file.as_posix()}"
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_restore,
             "the restored original implicit lock to recover the batch watch",
         )
-        assert_output(
-            output_file.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/http/remote_lock_nested.py"
-        )
+        assert_output(output_file.read_text(encoding="utf-8"), name="output", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3625,8 +4388,6 @@ def test_batch_watch_nested_dependency_reruns_full_batch_without_output_loop(tmp
     second_output = tmp_path / "second.py"
     first_metadata = tmp_path / "first.metadata.json"
     second_metadata = tmp_path / "second.metadata.json"
-    second_expected = tmp_path / "second.expected.py"
-    metadata_expected = tmp_path / "second.metadata.expected.txt"
     shutil.copyfile(WATCH_DATA_PATH / "nested_ref/root.json", root_file)
     shutil.copyfile(WATCH_DATA_PATH / "nested_ref/child.json", child_file)
     second_input.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
@@ -3640,19 +4401,15 @@ def test_batch_watch_nested_dependency_reruns_full_batch_without_output_loop(tmp
     process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_batch_watch_cli_until_ready(tmp_path)
 
     try:
-        shutil.copyfile(second_output, second_expected)
-        shutil.copyfile(second_metadata, metadata_expected)
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
+        assert_output(second_metadata.read_text(encoding="utf-8"), name="metadata", suffix=".json")
         second_output.write_text("stale\n", encoding="utf-8")
         second_metadata.write_text("stale\n", encoding="utf-8")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS * 2)
         done_count = sum(line.strip() == "Done." for line in stdout_lines)
-        assert_output(f"done={done_count}\n", WATCH_DATA_PATH / "batch_no_cycle.txt")
-        assert_output(
-            second_output.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/main_kr/jobs/stale.py"
-        )
-        assert_output(
-            second_metadata.read_text(encoding="utf-8"), PROJECT_ROOT / "tests/data/expected/main_kr/jobs/stale.py"
-        )
+        assert_output(f"done={done_count}\n", name="done")
+        assert_output(second_output.read_text(encoding="utf-8"), name="stale", suffix=".py")
+        assert_output(second_metadata.read_text(encoding="utf-8"), name="stale", suffix=".py")
         shutil.copyfile(WATCH_DATA_PATH / "nested_ref/child_changed.json", child_file.with_suffix(".pending"))
         child_file.with_suffix(".pending").replace(child_file)
         # Do not open batch destinations until their atomic publication completes. On Windows,
@@ -3664,16 +4421,16 @@ def test_batch_watch_nested_dependency_reruns_full_batch_without_output_loop(tmp
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > done_count,
             "the full watched batch to be republished",
         )
-        assert_output(first_output.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_nested_ref_change.py")
-        assert_output(second_output.read_text(encoding="utf-8"), second_expected)
-        assert_output(second_metadata.read_text(encoding="utf-8"), metadata_expected)
+        assert_output(first_output.read_text(encoding="utf-8"), name="first", suffix=".py")
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
+        assert_output(second_metadata.read_text(encoding="utf-8"), name="metadata", suffix=".json")
         # Polling can deliver file and parent-directory input notifications separately.
         # Check for output-driven cycles after that input notification burst settles.
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS * 2)
         done_count = sum(line.strip() == "Done." for line in stdout_lines)
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS * 2)
         done_count = sum(line.strip() == "Done." for line in stdout_lines) - done_count
-        assert_output(f"done={done_count}\n", WATCH_DATA_PATH / "batch_no_cycle.txt")
+        assert_output(f"done={done_count}\n", name="done")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3687,8 +4444,6 @@ def test_batch_watch_failed_cycle_preserves_outputs_and_recovers_from_new_depend
     second_input = tmp_path / "second.json"
     first_output = tmp_path / "first.py"
     second_output = tmp_path / "second.py"
-    first_expected = tmp_path / "first.expected.py"
-    second_expected = tmp_path / "second.expected.py"
     shutil.copyfile(WATCH_DATA_PATH / "nested_ref/root.json", root_file)
     shutil.copyfile(WATCH_DATA_PATH / "nested_ref/child.json", nested_dir / "child.json")
     second_input.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
@@ -3702,8 +4457,8 @@ def test_batch_watch_failed_cycle_preserves_outputs_and_recovers_from_new_depend
     process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_batch_watch_cli_until_ready(tmp_path)
 
     try:
-        shutil.copyfile(first_output, first_expected)
-        shutil.copyfile(second_output, second_expected)
+        assert_output(first_output.read_text(encoding="utf-8"), name="first", suffix=".py")
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
         broken_root = root_file.read_text(encoding="utf-8").replace('"child.json"', '"missing.json"')
         _write_watch_cli_input_and_wait(
             process,
@@ -3714,8 +4469,8 @@ def test_batch_watch_failed_cycle_preserves_outputs_and_recovers_from_new_depend
             lambda: _lines_contain(stderr_lines, "Generation failed"),
             "the failed batch cycle to be reported",
         )
-        assert_output(first_output.read_text(encoding="utf-8"), first_expected)
-        assert_output(second_output.read_text(encoding="utf-8"), second_expected)
+        assert_output(first_output.read_text(encoding="utf-8"), name="first", suffix=".py")
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
 
         completed_before_recovery = sum(line.strip() == "Done." for line in stdout_lines)
         _write_watch_cli_input_and_wait(
@@ -3727,8 +4482,8 @@ def test_batch_watch_failed_cycle_preserves_outputs_and_recovers_from_new_depend
             lambda: sum(line.strip() == "Done." for line in stdout_lines) > completed_before_recovery,
             "the failed batch to recover from its newly created dependency",
         )
-        assert_output(first_output.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_missing_ref_recovery.py")
-        assert_output(second_output.read_text(encoding="utf-8"), second_expected)
+        assert_output(first_output.read_text(encoding="utf-8"), name="recovered", suffix=".py")
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3739,7 +4494,6 @@ def test_batch_watch_all_jobs_replans_membership_from_pyproject(tmp_path: Path) 
     second_input = tmp_path / "schema.json"
     first_output = tmp_path / "first.py"
     second_output = tmp_path / "second.py"
-    first_expected = tmp_path / "first.expected.py"
     first_input.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
     second_input.write_text(WATCH_SCHEMA_CHANGED, encoding="utf-8")
     pyproject_file = tmp_path / "pyproject.toml"
@@ -3748,7 +4502,7 @@ def test_batch_watch_all_jobs_replans_membership_from_pyproject(tmp_path: Path) 
     process, stdout_lines, stderr_lines, stdout_thread, stderr_thread = _start_batch_watch_cli_until_ready(tmp_path)
 
     try:
-        shutil.copyfile(first_output, first_expected)
+        assert_output(first_output.read_text(encoding="utf-8"), name="first", suffix=".py")
         first_output.write_text("stale\n", encoding="utf-8")
         _write_watch_cli_input_and_wait(
             process,
@@ -3759,14 +4513,13 @@ def test_batch_watch_all_jobs_replans_membership_from_pyproject(tmp_path: Path) 
             lambda: second_output.is_file() and first_output.read_text(encoding="utf-8") != "stale\n",
             "all-jobs membership to be replanned",
         )
-        assert_output(first_output.read_text(encoding="utf-8"), first_expected)
-        assert_output(second_output.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(first_output.read_text(encoding="utf-8"), name="first", suffix=".py")
+        assert_output(second_output.read_text(encoding="utf-8"), name="second", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
 
 def test_watch_and_regenerate_handles_keyboard_interrupt(mocker: pytest.MockerFixture) -> None:
-    """Test that watch_and_regenerate handles KeyboardInterrupt gracefully."""
     from datamodel_code_generator.__main__ import Config
 
     mock_watchfiles = mocker.Mock()
@@ -3831,7 +4584,7 @@ def test_watch_cli_catches_up_changes_queued_while_restarting_roots(
     )
 
     try:
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="initial", suffix=".py")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         pyproject_update = project_directory / "pyproject-update.toml"
         pyproject_update.write_text(
@@ -3872,7 +4625,7 @@ def test_watch_cli_catches_up_changes_queued_while_restarting_roots(
             ),
             "the queued input change to be caught up after the watcher restart",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="changed", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -3885,10 +4638,10 @@ def test_watch_dependencies_handle_path_resolution_errors(monkeypatch: pytest.Mo
     unresolved_path = tmp_path / "unresolved.json"
     resolution_error = "unresolvable"
 
-    def raise_resolution_error(_path: Path, *_args: object, **_kwargs: object) -> Path:
+    def raise_resolution_error(_path: str | os.PathLike[str], *_args: object, **_kwargs: object) -> str:
         raise OSError(resolution_error)
 
-    monkeypatch.setattr(Path, "resolve", raise_resolution_error)
+    monkeypatch.setattr(os.path, "realpath", raise_resolution_error)
     assert _path_variants(unresolved_path) == frozenset({unresolved_path})
 
     def raise_samefile_error(_path: Path, _other: Path) -> bool:
@@ -3898,7 +4651,7 @@ def test_watch_dependencies_handle_path_resolution_errors(monkeypatch: pytest.Mo
     assert _logical_working_directory() == Path.cwd()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX symlinks")
+@needs("symlinks")
 @pytest.mark.allow_direct_assert
 def test_watch_dependencies_track_symlink_parent_events(tmp_path: Path) -> None:
     """Directory events from symlink replacement remain part of the graph."""
@@ -3922,7 +4675,7 @@ def test_watch_dependencies_track_symlink_parent_events(tmp_path: Path) -> None:
 
 
 def test_watch_cli_reports_generation_error_after_change(tmp_path: Path) -> None:
-    """Watch mode reports generation errors after a watched file change."""
+    """Watch mode reports generation errors after a watched file change, and again when the invalid file is retried."""
     input_file = tmp_path / "schema.json"
     output_file = tmp_path / "output.py"
     input_file.write_text(WATCH_SCHEMA_INITIAL, encoding="utf-8")
@@ -3931,21 +4684,8 @@ def test_watch_cli_reports_generation_error_after_change(tmp_path: Path) -> None
         output_file,
     )
 
-    first_modified_time: int | None = None
-    first_error_count = 0
-
-    def error_after_retry() -> bool:
-        nonlocal first_modified_time, first_error_count
-
-        modified_time = input_file.stat().st_mtime_ns
-        if first_modified_time is None:
-            first_modified_time = modified_time
-            return False
-        error_count = sum("Error:" in line for line in stderr_lines)
-        if not first_error_count:
-            first_error_count = error_count
-            return False
-        return modified_time != first_modified_time and error_count > first_error_count
+    def error_count() -> int:
+        return sum("Error:" in line for line in stderr_lines)
 
     try:
         _write_watch_cli_input_and_wait(
@@ -3954,10 +4694,20 @@ def test_watch_cli_reports_generation_error_after_change(tmp_path: Path) -> None
             stderr_lines,
             input_file,
             WATCH_SCHEMA_INVALID,
-            error_after_retry,
+            lambda: error_count() > 0,
+            "the invalid input's generation error to be reported",
+        )
+        first_error_count = error_count()
+        _write_watch_cli_input_and_wait(
+            process,
+            stdout_lines,
+            stderr_lines,
+            input_file,
+            WATCH_SCHEMA_INVALID,
+            lambda: error_count() > first_error_count,
             "the invalid input to be retried and its generation error reported",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -4001,9 +4751,9 @@ def test_watch_migration_notice_is_not_repeated(notice: str, tmp_path: Path) -> 
                 for line in stderr_lines
                 if f"FutureWarning: {prefix}" in line
             ),
-            EXPECTED_MAIN_PATH / "migration_warnings" / f"{notice}.txt",
+            name="warnings",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "migration_warnings" / "watched.py")
+        assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -4046,7 +4796,7 @@ def test_watch_cli_keeps_input_changes_during_generation(
     try:
         marker_file.unlink()
         release_file.unlink()
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_initial.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="initial", suffix=".py")
         time.sleep(WATCH_CLI_CHANGE_RETRY_SECONDS)
         pyproject_update = project_directory / "pyproject-update.toml"
         pyproject_update.write_text(
@@ -4076,7 +4826,7 @@ def test_watch_cli_keeps_input_changes_during_generation(
             lambda: _file_contains(output_file, "age: int | None = None"),
             "the input changed during formatting to regenerate",
         )
-        assert_output(output_file.read_text(encoding="utf-8"), EXPECTED_MAIN_PATH / "watch_file_change.py")
+        assert_output(output_file.read_text(encoding="utf-8"), name="changed", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)
 
@@ -4105,7 +4855,7 @@ def test_watch_cli_tracks_new_reference_after_generation(tmp_path: Path) -> None
             output.contains("age: int | None = None"),
             "the newly referenced child to generate",
         )
-        assert_output(output.text, EXPECTED_MAIN_PATH / "watch_reference_change.py")
+        assert_output(output.text, name="changed", suffix=".py")
         _write_watch_cli_input_and_wait(
             process,
             stdout_lines,
@@ -4115,6 +4865,6 @@ def test_watch_cli_tracks_new_reference_after_generation(tmp_path: Path) -> None
             output.contains("name: str", excluded="age:"),
             "an edit to the newly referenced child to regenerate",
         )
-        assert_output(output.text, EXPECTED_MAIN_PATH / "watch_reference_initial.py")
+        assert_output(output.text, name="initial", suffix=".py")
     finally:
         _stop_watch_cli(process, stdout_thread, stderr_thread)

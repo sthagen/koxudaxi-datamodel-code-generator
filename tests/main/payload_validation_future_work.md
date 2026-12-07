@@ -183,11 +183,15 @@ Current Pydantic 2.0 compatibility fixes:
 Current version-specific exclusions:
 
 - Pydantic before 2.5.0 does not support generated `regex_engine="python-re"` for
-  lookaround pattern validators, so the Pydantic v2 BaseModel payload runtime
-  matrix skips only the classified lookaround pattern cases under older runtimes.
-- Pydantic before 2.8.0 cannot validate the compiled lookaround patterns that
-  generated type aliases carry, so the Pydantic v2 dataclass payload runtime
-  matrix skips only the classified lookaround pattern cases under older runtimes.
+  lookaround pattern validators, so the Pydantic v2 BaseModel and dataclass
+  payload runtime matrices skip only the classified lookaround pattern cases
+  under older runtimes.
+- The payload target of Pydantic before 2.11.0 is `2`, which predates compiled
+  patterns (Pydantic 2.8) and keeps string lookaround patterns in generated type
+  aliases. Every generated model or dataclass that reaches such an alias selects
+  the engine, but a bare alias has no model config, so the Pydantic v2 dataclass
+  payload runtime matrix skips only the classified bare alias cases under those
+  runtimes.
 - Pydantic before 2.5.0 can reject schema-valid Decimal `multipleOf` values near
   float-originated boundaries, so only the classified Decimal `multipleOf` cases
   are skipped under older runtimes.
@@ -245,7 +249,6 @@ The following cases expose a mismatch between OpenAPI discriminator semantics,
 JSON Schema validation semantics, and backend-specific runtime validators:
 
 - `openapi/discriminator.yaml::components.schemas.Demo`
-- `openapi/discriminator_float_mapping.yaml::components.schemas.Base`
 - `openapi/discriminator_in_array_oneof.yaml::components.schemas.Demo`
 - `openapi/discriminator_without_mapping.yaml::components.schemas.Demo`
 
@@ -279,6 +282,15 @@ Future work:
 - Add backend-specific tests when enabling any excluded discriminator case. A
   change that is correct for Pydantic may not be correct for dataclasses,
   TypedDict, msgspec, or other output types.
+
+An OpenAPI case holds the components it references, and payload sampling reads
+the tag rule of a discriminator wherever it sits (the case root, its properties
+and items, its components): the tag property of each `$ref` branch takes the tag
+that selects the branch, which JSON Schema validation does not read. The rule
+holds only where the branch declares a string tag property of its own. A tag
+taken through `allOf` or from an enum `$ref`, a tag that is no string, a branch
+without the tag property, or a variant that two discriminators tag differently
+stays unconstrained; such cases are excluded with that reason in `EXCLUDED_CASES`.
 
 ## Top-Level Nullable Object Components
 

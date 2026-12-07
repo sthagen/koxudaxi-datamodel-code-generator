@@ -31,9 +31,11 @@ from datamodel_code_generator import (
     InputFileType,
     ModuleSplitMode,
     YamlValue,
+    chdir,
     generate,
     load_pyproject_config,
 )
+from datamodel_code_generator.__main__ import Exit, main
 from datamodel_code_generator.model.msgspec import DataModelField as MsgspecDataModelField
 from datamodel_code_generator.model.msgspec import DataTypeManager as MsgspecDataTypeManager
 from datamodel_code_generator.model.msgspec import Struct as MsgspecStruct
@@ -42,7 +44,6 @@ from datamodel_code_generator.model.pydantic_v2.base_model import DataModelField
 from datamodel_code_generator.model.pydantic_v2.base_model import _construct_parser_simple_field
 from datamodel_code_generator.reference import PydanticFieldNameResolver, Reference
 from datamodel_code_generator.types import DataType
-from tests.conftest import TARGET_PYTHON
 from tests.main.conftest import _generated_model
 
 if TYPE_CHECKING:
@@ -59,9 +60,6 @@ EXPECTED_STARTUP_MEASUREMENT_CASES = {
     "cli-schema-generation",
     "cli-schema-structured-output",
 }
-needs_target_python = pytest.mark.skipif(
-    sys.version_info < TARGET_PYTHON, reason="The server and client targets need Python 3.11 or later"
-)
 
 
 @pytest.fixture(scope="module")
@@ -523,6 +521,50 @@ def test_perf_local_reference_file_resolution(local_reference_file_cache_perform
     assert result.endswith("    value_499: First")
 
 
+@pytest.fixture(scope="module")
+def mapped_reference_users_performance_input(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Prepare a wide model of fields typed by the import of a mapped document, outside CodSpeed's measured call."""
+    schema_directory = tmp_path_factory.mktemp("mapped-reference-users")
+    (schema_directory / "shared.json").write_text(
+        json.dumps({
+            "$defs": {
+                "Twig": {
+                    "type": "object",
+                    "properties": {"kids": {"type": "array", "items": {"$ref": "#/$defs/Twig"}}},
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    (root := schema_directory / "root.json").write_text(
+        json.dumps({
+            "title": "MappedReferenceUsersPerformance",
+            "x-group": {"Shrub": {"$ref": "shared.json#/$defs/Twig", "minProperties": 1}},
+            "type": "object",
+            "properties": {f"value_{index}": {"$ref": "#/x-group/Shrub"} for index in range(2000)},
+        }),
+        encoding="utf-8",
+    )
+    return root
+
+
+@pytest.mark.perf
+@pytest.mark.benchmark
+def test_perf_mapped_reference_users(mapped_reference_users_performance_input: Path) -> None:
+    """Type the many fields of one model that name a definition --external-ref-mapping imports in linear time."""
+    result = generate(
+        mapped_reference_users_performance_input,
+        input_file_type=InputFileType.JsonSchema,
+        output_model_type=DataModelType.PydanticV2BaseModel,
+        external_ref_mapping={"shared.json": "mapped.models"},
+        formatters=[],
+        disable_timestamp=True,
+    )
+    assert isinstance(result, str)
+    assert "from mapped.models import Twig" in result
+    assert result.endswith("    value_1999: Twig | None = None")
+
+
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_ordinary_array_constraint_generation(
@@ -756,7 +798,6 @@ def test_perf_large_models(tmp_path: Path) -> None:
         output=output_file,
     )
     content = output_file.read_text()
-    # Verify we generated all 500 models
     assert content.count("class Model") >= 500
 
 
@@ -891,6 +932,38 @@ def test_perf_large_models_dataclass(tmp_path: Path) -> None:
 
 @pytest.mark.perf
 @pytest.mark.benchmark
+def test_perf_large_models_dataclass_builtin(tmp_path: Path) -> None:
+    """Benchmark 500 dataclass models with the built-in formatter: their render plans and constructor ordering."""
+    output_file = tmp_path / "output.py"
+    generate(
+        input_=PERFORMANCE_DATA_PATH / "large_models.json",
+        input_file_type=InputFileType.JsonSchema,
+        output=output_file,
+        output_model_type=DataModelType.DataclassesDataclass,
+        formatters=[Formatter.BUILTIN],
+    )
+    content = output_file.read_text()
+    assert content.count("class Model") >= 500
+
+
+@pytest.mark.perf
+@pytest.mark.benchmark
+def test_perf_large_models_msgspec(tmp_path: Path) -> None:
+    """Benchmark 500 msgspec Structs with the built-in formatter: their ``Meta`` calls, imports and ordering."""
+    output_file = tmp_path / "output.py"
+    generate(
+        input_=PERFORMANCE_DATA_PATH / "large_models.json",
+        input_file_type=InputFileType.JsonSchema,
+        output=output_file,
+        output_model_type=DataModelType.MsgspecStruct,
+        formatters=[Formatter.BUILTIN],
+    )
+    content = output_file.read_text()
+    assert content.count("class Model") >= 500
+
+
+@pytest.mark.perf
+@pytest.mark.benchmark
 @pytest.mark.parametrize(
     "use_total_false_for_typed_dict",
     [
@@ -929,20 +1002,17 @@ def test_perf_duplicate_names(tmp_path: Path) -> None:
         output=output_file,
     )
     content = output_file.read_text()
-    # Verify we generated Container models
     assert content.count("class Container") >= 100
 
 
 @pytest.mark.perf
 def test_perf_duplicate_names_multiple_files(tmp_path: Path) -> None:
-    """Performance test: Handle duplicate names with multiple file output."""
     output_dir = tmp_path / "models"
     generate(
         input_=PERFORMANCE_DATA_PATH / "duplicate_names.json",
         input_file_type=InputFileType.JsonSchema,
         output=output_dir,
     )
-    # Check output directory was created
     assert output_dir.exists()
 
 
@@ -964,7 +1034,6 @@ def test_perf_complex_refs(tmp_path: Path) -> None:
         output=output_file,
     )
     content = output_file.read_text()
-    # Verify we generated Node models
     assert content.count("class Node") >= 200
 
 
@@ -999,7 +1068,6 @@ def test_perf_deep_nested(tmp_path: Path) -> None:
         output=output_file,
     )
     content = output_file.read_text()
-    # Verify we generated Level and WideModel classes
     assert content.count("class Level") >= 50
     assert content.count("class WideModel") >= 100
 
@@ -1035,11 +1103,9 @@ def test_perf_multiple_files_input(tmp_path: Path) -> None:
         input_file_type=InputFileType.JsonSchema,
         output=output_dir,
     )
-    # Verify output directory was created with models
     assert output_dir.exists()
     py_files = list(output_dir.glob("**/*.py"))
     assert len(py_files) >= 1
-    # Count total Module models across all files
     total_models = 0
     for py_file in py_files:
         content = py_file.read_text()
@@ -1049,7 +1115,6 @@ def test_perf_multiple_files_input(tmp_path: Path) -> None:
 
 @pytest.mark.perf
 def test_perf_multiple_files_to_multiple_outputs(tmp_path: Path) -> None:
-    """Performance test: Multiple input files to multiple output files."""
     output_dir = tmp_path / "models"
     generate(
         input_=PERFORMANCE_DATA_PATH / "multiple_files",
@@ -1088,7 +1153,6 @@ def test_perf_openapi_large(tmp_path: Path) -> None:
         output=output_file,
     )
     content = output_file.read_text()
-    # Verify we generated Entity models
     assert content.count("class Entity") >= 300
 
 
@@ -1125,7 +1189,6 @@ def target_size(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-@needs_target_python
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_target_render(target_render: Callable[[], Any]) -> None:
@@ -1142,7 +1205,6 @@ def client_calls(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Cal
         yield calls[request.param]
 
 
-@needs_target_python
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_client_calls(client_calls: Callable[[], Any]) -> None:
@@ -1260,7 +1322,6 @@ def test_perf_kubernetes_style(tmp_path: Path) -> None:
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_kubernetes_style_pydantic_v2(tmp_path: Path) -> None:
-    """Performance test: Kubernetes-style schema with Pydantic v2."""
     output_file = tmp_path / "output.py"
     generate(
         input_=PERFORMANCE_DATA_PATH / "kubernetes_style.json",
@@ -1270,6 +1331,27 @@ def test_perf_kubernetes_style_pydantic_v2(tmp_path: Path) -> None:
     )
     content = output_file.read_text()
     assert "ObjectMeta" in content
+
+
+@pytest.mark.perf
+@pytest.mark.benchmark
+def test_perf_recommend_options_full_kubernetes_style(tmp_path: Path) -> None:
+    """Performance test: --recommend-options full over the Kubernetes-style schema.
+
+    The recommender generates each candidate configuration in memory and measures its class names.
+    """
+    with chdir(tmp_path):
+        exit_code = main([
+            "--input",
+            str(PERFORMANCE_DATA_PATH / "kubernetes_style.json"),
+            "--input-file-type",
+            "jsonschema",
+            "--target-python-version",
+            "3.14",
+            "--recommend-options",
+            "full",
+        ])
+    assert exit_code == Exit.OK
 
 
 @pytest.mark.perf
@@ -1296,7 +1378,6 @@ def test_perf_stripe_style(tmp_path: Path) -> None:
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_stripe_style_pydantic_v2(tmp_path: Path) -> None:
-    """Performance test: Stripe-style schema with Pydantic v2."""
     output_file = tmp_path / "output.py"
     generate(
         input_=PERFORMANCE_DATA_PATH / "stripe_style.json",
@@ -1332,7 +1413,6 @@ def test_perf_aws_style_openapi(tmp_path: Path) -> None:
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_aws_style_openapi_pydantic_v2(tmp_path: Path) -> None:
-    """Performance test: AWS-style OpenAPI with Pydantic v2."""
     output_file = tmp_path / "output.py"
     generate(
         input_=PERFORMANCE_DATA_PATH / "aws_style.yaml",
@@ -1369,7 +1449,6 @@ def test_perf_graphql_style(tmp_path: Path) -> None:
 @pytest.mark.perf
 @pytest.mark.benchmark
 def test_perf_graphql_style_pydantic_v2(tmp_path: Path) -> None:
-    """Performance test: GraphQL-style schema with Pydantic v2."""
     output_file = tmp_path / "output.py"
     generate(
         input_=PERFORMANCE_DATA_PATH / "graphql_style.json",
@@ -1558,7 +1637,6 @@ def test_perf_extreme_duplicate_names(tmp_path: Path, extreme_duplicate_names_sc
 
 @pytest.mark.perf
 def test_perf_extreme_duplicate_names_pydantic_v2(tmp_path: Path, extreme_duplicate_names_schema: Path) -> None:
-    """Performance test: Extreme duplicate names with Pydantic v2."""
     output_file = tmp_path / "output.py"
     generate(
         input_=extreme_duplicate_names_schema,

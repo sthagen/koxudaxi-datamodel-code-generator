@@ -11,20 +11,14 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from datamodel_code_generator import _GC_YOUNG_THRESHOLD, InputFileType, _tuned_gc, generate
-from tests.conftest import assert_generated_file_matches_output, assert_output, create_assert_file_content
+from tests.conftest import assert_generated_file_matches_output, assert_output
 from tests.main.conftest import (
-    DATA_PATH,
-    EXPECTED_JSON_SCHEMA_PATH,
     JSON_SCHEMA_DATA_PATH,
     run_generate_file_and_assert,
 )
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-
-assert_file_content = create_assert_file_content(EXPECTED_JSON_SCHEMA_PATH)
-_GC_TUNING_DATA_PATH = DATA_PATH / "gc_tuning"
 
 
 class _ThresholdRecordingMapping(Mapping[str, Any]):
@@ -88,8 +82,6 @@ def test_generate_scopes_tuned_gc_for_e2e_mapping_input(gc_state: tuple[int, int
         input_path=JSON_SCHEMA_DATA_PATH / "person.json",
         output_path=tmp_path / "expected-person.py",
         input_file_type=InputFileType.JsonSchema,
-        assert_func=assert_file_content,
-        expected_file="general.py",
     )
 
     assert_output(
@@ -100,13 +92,12 @@ def test_generate_scopes_tuned_gc_for_e2e_mapping_input(gc_state: tuple[int, int
             f"restored_after_generation={gc.get_threshold() == gc_state}",
             "",
         )),
-        _GC_TUNING_DATA_PATH / "generate.txt",
     )
 
 
 def test_generate_restores_gc_threshold_after_exception(gc_state: tuple[int, int, int], mocker: Any) -> None:
     """Restore the threshold when the generation parser raises."""
-    mocker.patch("datamodel_code_generator._parse_generation", side_effect=RuntimeError("parse failure"))
+    mocker.patch("datamodel_code_generator._generation._parse_generation", side_effect=RuntimeError("parse failure"))
 
     with pytest.raises(RuntimeError, match="parse failure"):
         generate(
@@ -116,7 +107,6 @@ def test_generate_restores_gc_threshold_after_exception(gc_state: tuple[int, int
 
     assert_output(
         f"restored_after_exception={gc.get_threshold() == gc_state}\n",
-        _GC_TUNING_DATA_PATH / "exception.txt",
     )
 
 
@@ -132,7 +122,7 @@ def test_tuned_gc_keeps_nested_scope_tuned_until_outer_exit(gc_state: tuple[int,
         observations.append(f"inner_exited={gc.get_threshold() == tuned_threshold}")
 
     observations.append(f"outer_exited={gc.get_threshold() == gc_state}")
-    assert_output("\n".join((*observations, "")), _GC_TUNING_DATA_PATH / "nested.txt")
+    assert_output("\n".join((*observations, "")))
 
 
 def test_tuned_gc_keeps_concurrent_scope_tuned_until_all_workers_exit(gc_state: tuple[int, int, int]) -> None:
@@ -178,7 +168,7 @@ def test_tuned_gc_keeps_concurrent_scope_tuned_until_all_workers_exit(gc_state: 
         f"second_joined={not second.is_alive()}",
         f"restored_after_workers={gc.get_threshold() == gc_state}",
     ))
-    assert_output("\n".join((*observations, "")), _GC_TUNING_DATA_PATH / "concurrent.txt")
+    assert_output("\n".join((*observations, "")))
 
 
 def test_tuned_gc_leaves_disabled_host_unchanged(gc_state: tuple[int, int, int]) -> None:
@@ -203,4 +193,30 @@ def test_tuned_gc_leaves_disabled_host_unchanged(gc_state: tuple[int, int, int])
     finally:
         gc.enable()
 
-    assert_output("\n".join((*observations, "")), _GC_TUNING_DATA_PATH / "disabled.txt")
+    assert_output("\n".join((*observations, "")))
+
+
+@pytest.mark.abnormal_path("CPython always provides gc.get_threshold; PyPy's gc module does not")
+def test_generate_without_gc_threshold_api(
+    gc_state: tuple[int, int, int], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Generate on a runtime such as PyPy whose gc module has no threshold API."""
+    with monkeypatch.context() as patch:
+        patch.delattr(gc, "get_threshold")
+        patch.delattr(gc, "set_threshold")
+        run_generate_file_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+            output_path=tmp_path / "person.py",
+            input_file_type=InputFileType.JsonSchema,
+        )
+
+    with _tuned_gc():
+        tuned_after_api_returns = gc.get_threshold() == (_GC_YOUNG_THRESHOLD, *gc_state[1:])
+
+    assert_output(
+        "\n".join((
+            f"tuned_after_api_returns={tuned_after_api_returns}",
+            f"restored_after_generation={gc.get_threshold() == gc_state}",
+            "",
+        )),
+    )

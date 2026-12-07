@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import contextlib
 import socket
-import ssl
 from _thread import allocate_lock  # noqa: PLC2701
-from collections import OrderedDict
 from collections.abc import Callable, Sequence  # noqa: TC003  # Runtime public annotation introspection
 from dataclasses import dataclass, field
+from functools import partial
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, TypeVar, cast
@@ -27,14 +26,28 @@ from urllib.parse import urlparse
 
 from typing_extensions import Self
 
-from datamodel_code_generator import SchemaFetchError
+from datamodel_code_generator._all_or_none import all_or_none
+from datamodel_code_generator._caches import BoundedLru
+from datamodel_code_generator._json_pointer import document_part
+from datamodel_code_generator._message_text import extra_requirement, install_command
+from datamodel_code_generator._shared_types import SchemaFetchError
 from datamodel_code_generator._url_redaction import redact_url
 from datamodel_code_generator.enums import HTTPBackend
+from datamodel_code_generator.python_literal import stable_repr
+
+_HTTPTransportT_co = TypeVar("_HTTPTransportT_co", bound="_HTTPTransport", covariant=True)
+_NetworkStreamT_co = TypeVar("_NetworkStreamT_co", bound="_NetworkStream", covariant=True)
+_NetworkStreamT = TypeVar("_NetworkStreamT", bound="_NetworkStream")
+_HTTPBackendName = Literal["httpx", "httpx2"]
+_HTTPCoreBackendName = Literal["httpcore", "httpcore2"]
 
 if TYPE_CHECKING:
+    import ssl
     from collections.abc import Iterable, Mapping
     from types import TracebackType
     from typing import Protocol, overload
+
+    from datamodel_code_generator._shared_types import ResponseObserver
 
     class _ResponseHeaders(Protocol):
         @overload
@@ -49,52 +62,58 @@ if TYPE_CHECKING:
         text: str
         content: bytes
 
-
-_HTTPTransportT_co = TypeVar("_HTTPTransportT_co", bound="_HTTPTransport", covariant=True)
-
-
-if TYPE_CHECKING:
-
     class _HTTPTransportURL(Protocol):
         @property
-        def raw_scheme(self) -> bytes: ...
+        def raw_scheme(self) -> bytes:
+            """The scheme of the URL as bytes."""
 
         @property
-        def raw_host(self) -> bytes: ...
+        def raw_host(self) -> bytes:
+            """The host of the URL as bytes."""
 
         @property
-        def port(self) -> int | None: ...
+        def port(self) -> int | None:
+            """The port of the URL, or None for the scheme's default."""
 
         @property
-        def raw_path(self) -> bytes: ...
+        def raw_path(self) -> bytes:
+            """The path and query of the URL as bytes."""
 
     class _HTTPTransportHeaders(Protocol):
         @property
-        def raw(self) -> Sequence[tuple[bytes, bytes]]: ...
+        def raw(self) -> Sequence[tuple[bytes, bytes]]:
+            """The header name and value pairs as bytes."""
 
     # Extension payloads are dynamically typed upstream. Keep them opaque so values must be narrowed before use.
     _Extensions = Mapping[str, object]
 
     class _HTTPTransportRequest(Protocol):
         @property
-        def method(self) -> str: ...
+        def method(self) -> str:
+            """The request method."""
 
         @property
-        def url(self) -> _HTTPTransportURL: ...
+        def url(self) -> _HTTPTransportURL:
+            """The URL the request is sent to."""
 
         @property
-        def headers(self) -> _HTTPTransportHeaders: ...
+        def headers(self) -> _HTTPTransportHeaders:
+            """The headers of the request."""
 
         @property
-        def stream(self) -> Iterable[bytes]: ...
+        def stream(self) -> Iterable[bytes]:
+            """The body of the request as byte chunks."""
 
         @property
-        def extensions(self) -> _Extensions: ...
+        def extensions(self) -> _Extensions:
+            """The transport extensions of the request."""
 
     class _HTTPTransport(Protocol):
-        def handle_request(self, request: _HTTPTransportRequest) -> _HTTPResponse: ...
+        def handle_request(self, request: _HTTPTransportRequest) -> _HTTPResponse:
+            """Send ``request`` and return its response."""
 
-        def close(self) -> None: ...
+        def close(self) -> None:
+            """Release the connections of the transport."""
 
     _SocketOption = tuple[int, int, int] | tuple[int, int, bytes | bytearray] | tuple[int, int, None, int]
 
@@ -105,25 +124,26 @@ if TYPE_CHECKING:
             pinned_host: str,
             pinned_ips: tuple[IPv4Address | IPv6Address, ...],
             verify: bool,
-        ) -> _HTTPTransportT_co: ...
-
-
-if TYPE_CHECKING:
+        ) -> _HTTPTransportT_co:
+            """Return a transport that connects only to ``pinned_ips`` for ``pinned_host``."""
 
     class _HTTPCookies(Protocol):
-        def clear(self) -> None: ...
+        def clear(self) -> None:
+            """Drop every stored cookie."""
 
     class _HTTPXClient(Protocol):
         cookies: _HTTPCookies
 
-        def __enter__(self) -> Self: ...
+        def __enter__(self) -> Self:
+            """Return the client for a ``with`` block."""
 
         def __exit__(
             self,
             exc_type: type[BaseException] | None,
             exc_value: BaseException | None,
             traceback: TracebackType | None,
-        ) -> None: ...
+        ) -> None:
+            """Close the client when the ``with`` block ends."""
 
         def get(
             self,
@@ -132,9 +152,11 @@ if TYPE_CHECKING:
             headers: Sequence[tuple[str, str]] | None,
             follow_redirects: bool,
             params: Sequence[tuple[str, str]] | None,
-        ) -> _HTTPResponse: ...
+        ) -> _HTTPResponse:
+            """Send a GET request to ``url`` and return its response."""
 
-        def close(self) -> None: ...
+        def close(self) -> None:
+            """Release the connections of the client."""
 
     class _HTTPXClientFactory(Protocol):
         def __call__(
@@ -143,15 +165,50 @@ if TYPE_CHECKING:
             transport: _HTTPTransport | None = None,
             timeout: float,
             verify: bool = True,
-        ) -> _HTTPXClient: ...
+        ) -> _HTTPXClient:
+            """Return a client that sends its requests through ``transport``."""
+
+    class _FetchSettings(Protocol):
+        """The options of a config or a parser that say how a URL input is fetched."""
+
+        @property
+        def http_headers(self) -> Sequence[tuple[str, str]] | None:
+            """The headers each request sends."""
+
+        @property
+        def http_ignore_tls(self) -> bool:
+            """Whether a request skips TLS certificate verification."""
+
+        @property
+        def http_query_parameters(self) -> Sequence[tuple[str, str]] | None:
+            """The query parameters the first request sends."""
+
+        @property
+        def http_timeout(self) -> float | None:
+            """The timeout of a request in seconds, or None for the default one."""
+
+        @property
+        def allow_private_network(self) -> bool:
+            """Whether a URL may name a private network host."""
+
+        @property
+        def http_backend(self) -> HTTPBackend:
+            """The HTTP client stack a request without a session uses."""
+
+        @property
+        def encoding(self) -> str:
+            """The encoding the body is read in."""
 
     class _HTTPXURLJoiner(Protocol):
-        def join(self, url: str) -> _HTTPXURLJoiner: ...
+        def join(self, url: str) -> _HTTPXURLJoiner:
+            """Return this URL joined with the relative ``url``."""
 
-        def __str__(self) -> str: ...
+        def __str__(self) -> str:
+            """Return the URL as text."""
 
     class _HTTPXURLFactory(Protocol):
-        def __call__(self, url: str) -> _HTTPXURLJoiner: ...
+        def __call__(self, url: str) -> _HTTPXURLJoiner:
+            """Return the URL ``url``."""
 
     class _HTTPXResponseFactory(Protocol):
         def __call__(
@@ -162,15 +219,17 @@ if TYPE_CHECKING:
             content: bytes,
             extensions: _Extensions,
             request: _HTTPTransportRequest,
-        ) -> _HTTPResponse: ...
+        ) -> _HTTPResponse:
+            """Return a response made of the given status, headers and body."""
 
     class _HTTPXModule(Protocol):
         BaseTransport: type[_HTTPTransport]
         Client: _HTTPXClientFactory
         Response: _HTTPXResponseFactory
         URL: _HTTPXURLFactory
+        create_ssl_context: Callable[[bool], ssl.SSLContext]
 
-        def get(  # noqa: PLR0913
+        def get(
             self,
             url: str,
             *,
@@ -179,35 +238,30 @@ if TYPE_CHECKING:
             follow_redirects: bool,
             params: Sequence[tuple[str, str]] | None,
             timeout: float,
-        ) -> _HTTPResponse: ...
-
-
-_HTTPBackendName = Literal["httpx", "httpx2"]
-_HTTPCoreBackendName = Literal["httpcore", "httpcore2"]
-
-
-_NetworkStreamT_co = TypeVar("_NetworkStreamT_co", bound="_NetworkStream", covariant=True)
-_NetworkStreamT = TypeVar("_NetworkStreamT", bound="_NetworkStream")
-
-
-if TYPE_CHECKING:
+        ) -> _HTTPResponse:
+            """Send a GET request to ``url`` and return its response."""
 
     class _ClosableByteStream(Iterable[bytes], Protocol):
-        def close(self) -> None: ...
+        def close(self) -> None:
+            """Release the resources behind the stream."""
 
     class _NetworkStream(Protocol):
-        def read(self, max_bytes: int, timeout: float | None = None) -> bytes: ...
+        def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+            """Read at most ``max_bytes`` bytes from the stream."""
 
-        def write(self, buffer: bytes, timeout: float | None = None) -> None: ...
+        def write(self, buffer: bytes, timeout: float | None = None) -> None:
+            """Write ``buffer`` to the stream."""
 
-        def close(self) -> None: ...
+        def close(self) -> None:
+            """Close the stream."""
 
         def start_tls(
             self,
             ssl_context: ssl.SSLContext,
             server_hostname: str | None = None,
             timeout: float | None = None,
-        ) -> Self: ...
+        ) -> Self:
+            """Upgrade the stream to TLS and return the secured stream."""
 
     class _NetworkBackend(Protocol[_NetworkStreamT_co]):
         def connect_tcp(
@@ -217,19 +271,19 @@ if TYPE_CHECKING:
             timeout: float | None = None,
             local_address: str | None = None,
             socket_options: Iterable[_SocketOption] | None = None,
-        ) -> _NetworkStreamT_co: ...
+        ) -> _NetworkStreamT_co:
+            """Open a TCP stream to ``host`` and ``port``."""
 
         def connect_unix_socket(
             self,
             path: str,
             timeout: float | None = None,
             socket_options: Iterable[_SocketOption] | None = None,
-        ) -> _NetworkStreamT_co: ...
+        ) -> _NetworkStreamT_co:
+            """Open a stream to the Unix socket at ``path``."""
 
-        def sleep(self, seconds: float) -> None: ...
-
-
-if TYPE_CHECKING:
+        def sleep(self, seconds: float) -> None:
+            """Pause for ``seconds``."""
 
     class _HTTPCoreURL(Protocol):
         scheme: bytes
@@ -258,7 +312,8 @@ if TYPE_CHECKING:
             host: bytes,
             port: int | None,
             target: bytes,
-        ) -> _HTTPCoreURL: ...
+        ) -> _HTTPCoreURL:
+            """Return a URL made of the given parts."""
 
     class _HTTPCoreRequestFactory(Protocol):
         def __call__(
@@ -269,12 +324,15 @@ if TYPE_CHECKING:
             headers: Sequence[tuple[bytes, bytes]],
             content: Iterable[bytes],
             extensions: _Extensions,
-        ) -> _HTTPCoreRequest: ...
+        ) -> _HTTPCoreRequest:
+            """Return a request made of the given method, URL, headers and body."""
 
     class _HTTPCoreConnectionPool(Protocol):
-        def handle_request(self, request: _HTTPCoreRequest) -> _HTTPCoreResponse: ...
+        def handle_request(self, request: _HTTPCoreRequest) -> _HTTPCoreResponse:
+            """Send ``request`` and return its response."""
 
-        def close(self) -> None: ...
+        def close(self) -> None:
+            """Close the connections of the pool."""
 
     class _HTTPCoreConnectionPoolFactory(Protocol):
         def __call__(
@@ -282,10 +340,12 @@ if TYPE_CHECKING:
             *,
             ssl_context: ssl.SSLContext | None,
             network_backend: _NetworkBackend[_NetworkStream],
-        ) -> _HTTPCoreConnectionPool: ...
+        ) -> _HTTPCoreConnectionPool:
+            """Return a pool that opens connections through ``network_backend``."""
 
     class _NetworkBackendFactory(Protocol):
-        def __call__(self) -> _NetworkBackend[_NetworkStream]: ...
+        def __call__(self) -> _NetworkBackend[_NetworkStream]:
+            """Return a network backend."""
 
     class _HTTPCoreModule(Protocol):
         ConnectionPool: _HTTPCoreConnectionPoolFactory
@@ -330,6 +390,14 @@ _AUTO_HTTP_STACK: _HTTPStack[_HTTPTransport] | None = None
 DEFAULT_HTTP_TIMEOUT = 30.0
 MAX_HTTP_REDIRECTS = 20
 _HTTP_BACKEND_PRIORITY: tuple[_HTTPBackendName, ...] = ("httpx", "httpx2")
+_HTTP_CORE_BACKENDS: Mapping[_HTTPBackendName, _HTTPCoreBackendName] = MappingProxyType({
+    "httpx": "httpcore",
+    "httpx2": "httpcore2",
+})
+_HTTP_POLICY_BACKENDS: Mapping[HTTPBackend, tuple[_HTTPBackendName, str]] = MappingProxyType({
+    HTTPBackend.HTTPX: ("httpx", "http"),
+    HTTPBackend.HTTPX2: ("httpx2", "httpx2"),
+})
 _HTTP_FETCH_CLIENT_CACHE_MAX_SIZE = 32
 _HTTP_FETCH_DNS_CACHE_MAX_SIZE = 128
 _HTTP_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
@@ -404,11 +472,8 @@ def _parse_legacy_ipv4_address(host: str) -> IPv4Address | None:
     if len(parts) > _IPV4_PART_COUNT:
         return None
 
-    numbers: list[int] = []
-    for part in parts:
-        if (number := _parse_legacy_ipv4_int(part)) is None:
-            return None
-        numbers.append(number)
+    if (numbers := all_or_none(map(_parse_legacy_ipv4_int, parts))) is None:
+        return None
 
     ipv4_value: int | None
     match numbers:
@@ -584,20 +649,6 @@ class _PinnedNetworkBackend(Generic[_NetworkStreamT]):
         self._backend.sleep(seconds)
 
 
-def _create_ssl_context(*, verify: bool) -> ssl.SSLContext | None:
-    """Create the SSL context used by the pinned transport.
-
-    Returning `None` preserves the HTTP core's normal certificate verification. A custom context is needed only when
-    the caller requested the existing `ignore_tls` behavior.
-    """
-    if verify:
-        return None
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    return context
-
-
 def _create_pinned_transport_type(
     httpx_module: _HTTPXModule,
     httpcore_module: _HTTPCoreModule,
@@ -607,7 +658,7 @@ def _create_pinned_transport_type(
     class _PinnedHTTPTransport(httpx_module.BaseTransport):  # ty: ignore[unsupported-base]
         """Transport bound to a DNS-pinned HTTP connection pool."""
 
-        __slots__ = ("_pool",)
+        __slots__ = ("_network_backend", "_pools", "_verify")
 
         def __init__(
             self,
@@ -616,19 +667,23 @@ def _create_pinned_transport_type(
             pinned_ips: tuple[IPv4Address | IPv6Address, ...],
             verify: bool,
         ) -> None:
-            """Create a pool whose TCP connections use only validated addresses."""
-            network_backend = _PinnedNetworkBackend(
+            """Configure DNS pinning and initialize connection pools on demand."""
+            self._verify = verify
+            self._pools: dict[bool, _HTTPCoreConnectionPool] = {}
+            self._network_backend = _PinnedNetworkBackend(
                 pinned_host=pinned_host,
                 pinned_ips=pinned_ips,
                 backend=httpcore_module.SyncBackend(),
             )
-            self._pool = httpcore_module.ConnectionPool(
-                ssl_context=_create_ssl_context(verify=verify),
-                network_backend=network_backend,
-            )
 
         def handle_request(self, request: _HTTPTransportRequest) -> _HTTPResponse:
             """Send a client request through the matched core and eagerly consume its stream."""
+            is_https = request.url.raw_scheme == b"https"
+            if (pool := self._pools.get(is_https)) is None:
+                pool = self._pools[is_https] = httpcore_module.ConnectionPool(
+                    ssl_context=httpx_module.create_ssl_context(self._verify) if is_https else None,
+                    network_backend=self._network_backend,
+                )
             req = httpcore_module.Request(
                 method=request.method,
                 url=httpcore_module.URL(
@@ -641,7 +696,7 @@ def _create_pinned_transport_type(
                 content=request.stream,
                 extensions=dict(request.extensions),
             )
-            resp = self._pool.handle_request(req)
+            resp = pool.handle_request(req)
             stream = resp.stream
             try:
                 content = b"".join(stream)
@@ -656,37 +711,21 @@ def _create_pinned_transport_type(
             )
 
         def close(self) -> None:
-            """Close the pinned connection pool and release sockets."""
-            self._pool.close()
+            """Close the pinned connection pools and release sockets."""
+            for pool in self._pools.values():
+                pool.close()
 
     return _PinnedHTTPTransport
 
 
-def _load_matched_http_stack(
-    backend: _HTTPBackendName,
-    core_backend: _HTTPCoreBackendName,
-) -> _HTTPStack[_HTTPTransport]:
-    """Import the selected client while retaining its exact paired core name."""
+def _load_http_stack(backend: _HTTPBackendName) -> _HTTPStack[_HTTPTransport]:
+    """Import the selected client, keeping its exact paired core name, without probing package metadata."""
+    if (core_backend := _HTTP_CORE_BACKENDS.get(backend)) is None:
+        msg = f"Unexpected HTTP backend: {stable_repr(backend)}"
+        raise AssertionError(msg)
     from importlib import import_module  # noqa: PLC0415
 
-    httpx_module = cast("_HTTPXModule", import_module(backend))
-    return _HTTPStack(
-        backend=backend,
-        httpx=httpx_module,
-        core_backend=core_backend,
-    )
-
-
-def _load_http_stack(backend: _HTTPBackendName) -> _HTTPStack[_HTTPTransport]:
-    """Select one matched HTTP client/core pair without probing package metadata."""
-    match backend:
-        case "httpx":
-            return _load_matched_http_stack(backend, "httpcore")
-        case "httpx2":
-            return _load_matched_http_stack(backend, "httpcore2")
-        case _:
-            msg = f"Unexpected HTTP backend: {backend!r}"
-            raise AssertionError(msg)
+    return _HTTPStack(backend=backend, httpx=cast("_HTTPXModule", import_module(backend)), core_backend=core_backend)
 
 
 def _get_or_load_http_stack(backend: _HTTPBackendName) -> _HTTPStack[_HTTPTransport]:
@@ -711,40 +750,28 @@ def _get_http_stack(http_backend: HTTPBackend = HTTPBackend.AUTO) -> _HTTPStack[
             try:
                 stack = _get_or_load_http_stack(backend)
             except ModuleNotFoundError as exc:
-                match exc.name:
-                    case missing_backend if missing_backend == backend:
-                        continue
-                    case _:
-                        raise
+                if exc.name != backend:
+                    raise
+                continue
             _AUTO_HTTP_STACK = stack
             return stack
 
         msg = (
-            "Please run `$pip install 'datamodel-code-generator[http]'` to resolve HTTP(S) URL references, "
-            "or install the experimental `datamodel-code-generator[httpx2]` extra"
+            f"Please run {install_command('http')} to resolve HTTP(S) URL references, "
+            f"or install the experimental `{extra_requirement('httpx2')}` extra"
         )
         raise Exception(msg) from None  # noqa: TRY002
 
-    match http_backend:
-        case HTTPBackend.HTTPX:
-            backend: _HTTPBackendName = "httpx"
-            extra = "http"
-        case HTTPBackend.HTTPX2:
-            backend = "httpx2"
-            extra = "httpx2"
-        case _:
-            msg = f"Unexpected HTTP backend policy: {http_backend!r}"
-            raise AssertionError(msg)
-
+    if (selected := _HTTP_POLICY_BACKENDS.get(http_backend)) is None:
+        msg = f"Unexpected HTTP backend policy: {stable_repr(http_backend)}"
+        raise AssertionError(msg)
+    backend, extra = selected
     try:
         return _get_or_load_http_stack(backend)
     except ModuleNotFoundError as exc:
         if exc.name != backend:
             raise
-        msg = (
-            f"The explicitly selected {backend} HTTP backend is not installed. "
-            f"Please run `$pip install 'datamodel-code-generator[{extra}]'`."
-        )
+        msg = f"The explicitly selected {backend} HTTP backend is not installed. Please run {install_command(extra)}."
         raise ModuleNotFoundError(msg, name=backend) from None
 
 
@@ -753,15 +780,19 @@ def _get_httpx(http_backend: HTTPBackend = HTTPBackend.AUTO) -> _HTTPXModule:
     return _get_http_stack(http_backend).httpx
 
 
-def _build_pinned_transport(
+def _new_client(
     http_stack: _HTTPStack[_HTTPTransport],
     *,
-    pinned_host: str,
+    pinned_host: str | None,
     pinned_ips: tuple[IPv4Address | IPv6Address, ...],
     verify: bool,
-) -> _HTTPTransport:
-    """Build a transport whose TCP connections use the validated address set."""
-    return http_stack.transport_type(pinned_host=pinned_host, pinned_ips=pinned_ips, verify=verify)
+    timeout: float,
+) -> _HTTPXClient:
+    """Build a client whose TCP connections use the validated address set, or a plain one without DNS pinning data."""
+    if pinned_host is None or not pinned_ips:
+        return http_stack.httpx.Client(timeout=timeout, verify=verify)
+    transport = http_stack.transport_type(pinned_host=pinned_host, pinned_ips=pinned_ips, verify=verify)
+    return http_stack.httpx.Client(transport=transport, timeout=timeout)
 
 
 class _HTTPFetchSession:
@@ -773,23 +804,16 @@ class _HTTPFetchSession:
     """
 
     def __init__(
-        self,
-        http_backend: HTTPBackend = HTTPBackend.AUTO,
-        *,
-        response_observer: Callable[
-            [str, Sequence[tuple[str, str]] | None, Sequence[tuple[str, str]] | None, bytes], None
-        ]
-        | None = None,
+        self, http_backend: HTTPBackend = HTTPBackend.AUTO, *, response_observer: ResponseObserver | None = None
     ) -> None:
         """Initialize empty size- and parser-lifetime-bounded caches."""
-        self._http_backend = http_backend
         self._response_observer = response_observer
         self.http_stack = _get_http_stack(http_backend)
-        self._dns_cache: OrderedDict[str, tuple[IPv4Address | IPv6Address, ...]] = OrderedDict()
-        self._clients: OrderedDict[
+        self._dns_cache: BoundedLru[str, tuple[IPv4Address | IPv6Address, ...]] = BoundedLru()
+        self._clients: BoundedLru[
             tuple[str | None, tuple[IPv4Address | IPv6Address, ...], bool, float],
             _HTTPXClient,
-        ] = OrderedDict()
+        ] = BoundedLru()
 
     def __enter__(self) -> Self:
         """Return this parser-scoped session."""
@@ -806,17 +830,14 @@ class _HTTPFetchSession:
 
     def get_ips_from_host(self, host: str) -> tuple[IPv4Address | IPv6Address, ...]:
         """Return a successful DNS result cached for this parser run."""
-        if (cached_ips := self._dns_cache.get(host)) is not None:
-            self._dns_cache.move_to_end(host)
+        if (cached_ips := self._dns_cache.recent(host)) is not None:
             return cached_ips
         if not (resolved_ips := _get_ips_from_host(host)):
             return resolved_ips
-        self._dns_cache[host] = resolved_ips
-        if len(self._dns_cache) > _HTTP_FETCH_DNS_CACHE_MAX_SIZE:
-            self._dns_cache.popitem(last=False)
+        self._dns_cache.put(host, resolved_ips, _HTTP_FETCH_DNS_CACHE_MAX_SIZE)
         return resolved_ips
 
-    def get_response(  # noqa: PLR0913
+    def get_response(
         self,
         http_stack: _HTTPStack[_HTTPTransport],
         url: str,
@@ -831,24 +852,13 @@ class _HTTPFetchSession:
     ) -> _HTTPResponse:
         """Fetch through a connection pool isolated by DNS pin and TLS policy."""
         key = (pinned_host, pinned_ips, verify, timeout)
-        if (client := self._clients.get(key)) is None:
-            if pinned_host is not None and pinned_ips:
-                transport = _build_pinned_transport(
-                    http_stack,
-                    pinned_host=pinned_host,
-                    pinned_ips=pinned_ips,
-                    verify=verify,
-                )
-                client = http_stack.httpx.Client(transport=transport, timeout=timeout)
-            else:
-                client = http_stack.httpx.Client(timeout=timeout, verify=verify)
-            self._clients[key] = client
-            if len(self._clients) > _HTTP_FETCH_CLIENT_CACHE_MAX_SIZE:
-                _, evicted_client = self._clients.popitem(last=False)
+        if (client := self._clients.recent(key)) is None:
+            client = _new_client(
+                http_stack, pinned_host=pinned_host, pinned_ips=pinned_ips, verify=verify, timeout=timeout
+            )
+            for _, evicted_client in self._clients.put(key, client, _HTTP_FETCH_CLIENT_CACHE_MAX_SIZE):
                 with contextlib.suppress(Exception):
                     evicted_client.close()
-        else:
-            self._clients.move_to_end(key)
         try:
             return client.get(
                 url,
@@ -867,14 +877,14 @@ class _HTTPFetchSession:
                 with contextlib.suppress(Exception):
                     client.close()
 
-    def get_body(  # noqa: PLR0913
+    def get_body(
         self,
         url: str,
         headers: Sequence[tuple[str, str]] | None = None,
-        ignore_tls: bool = False,  # noqa: FBT001, FBT002
+        *,
+        ignore_tls: bool = False,
         query_parameters: Sequence[tuple[str, str]] | None = None,
         timeout: float = DEFAULT_HTTP_TIMEOUT,
-        *,
         allow_private_network: bool = False,
         encoding: str = "utf-8",
     ) -> str:
@@ -882,11 +892,10 @@ class _HTTPFetchSession:
         return _get_body(
             url,
             headers,
-            ignore_tls,
-            query_parameters,
-            timeout,
+            ignore_tls=ignore_tls,
+            query_parameters=query_parameters,
+            timeout=timeout,
             allow_private_network=allow_private_network,
-            http_backend=self._http_backend,
             session=self,
             response_observer=self._response_observer,
             encoding=encoding,
@@ -894,14 +903,14 @@ class _HTTPFetchSession:
 
     def close(self) -> None:
         """Close cached clients and discard validated DNS results."""
-        clients, self._clients = self._clients, OrderedDict()
+        clients, self._clients = self._clients, BoundedLru()
         self._dns_cache.clear()
         for client in clients.values():
             with contextlib.suppress(Exception):
                 client.close()
 
 
-def _get_http_response(  # noqa: PLR0913
+def _get_http_response(
     http_stack: _HTTPStack[_HTTPTransport],
     url: str,
     *,
@@ -928,13 +937,9 @@ def _get_http_response(  # noqa: PLR0913
             timeout=timeout,
         )
 
-    transport = _build_pinned_transport(
-        http_stack,
-        pinned_host=pinned_host,
-        pinned_ips=pinned_ips,
-        verify=verify,
-    )
-    with http_stack.httpx.Client(transport=transport, timeout=timeout) as client:
+    with _new_client(
+        http_stack, pinned_host=pinned_host, pinned_ips=pinned_ips, verify=verify, timeout=timeout
+    ) as client:
         return client.get(
             url,
             headers=headers,
@@ -1085,10 +1090,12 @@ def _get_redirect_headers(
     redirect_origin = _get_url_origin(redirect_url)
     if not headers or (current_origin is not None and current_origin == redirect_origin):
         return headers
-    return [(name, value) for name, value in headers if name.lower() not in _SENSITIVE_REDIRECT_HEADERS]
+    from datamodel_code_generator._runtime.model_codecs.media import fields_without  # noqa: PLC0415
+
+    return fields_without(headers, _SENSITIVE_REDIRECT_HEADERS)
 
 
-def get_body(  # noqa: PLR0913
+def get_body(
     url: str,
     headers: Sequence[tuple[str, str]] | None = None,
     ignore_tls: bool = False,  # noqa: FBT001, FBT002
@@ -1119,9 +1126,9 @@ def get_body(  # noqa: PLR0913
     return _get_body(
         url,
         headers,
-        ignore_tls,
-        query_parameters,
-        timeout,
+        ignore_tls=ignore_tls,
+        query_parameters=query_parameters,
+        timeout=timeout,
         allow_private_network=allow_private_network,
         http_backend=http_backend,
         response_observer=response_observer,
@@ -1129,21 +1136,48 @@ def get_body(  # noqa: PLR0913
     )
 
 
-def _get_body(  # noqa: PLR0913, PLR0914
+def _get_configured_body(
+    url: str,
+    settings: _FetchSettings,
+    *,
+    session: _HTTPFetchSession | None = None,
+    response_observer: ResponseObserver | None = None,
+) -> str:
+    """Fetch the text of a URL with the HTTP options of a config or a parser, the default timeout where none is set.
+
+    A parser fetches through its session, whose client stack and response observer take the place of the options'
+    backend and of `response_observer`.
+    """
+    fetch = (
+        partial(get_body, http_backend=settings.http_backend, response_observer=response_observer)
+        if session is None
+        else session.get_body
+    )
+    return fetch(
+        url,
+        settings.http_headers,
+        ignore_tls=settings.http_ignore_tls,
+        query_parameters=settings.http_query_parameters,
+        timeout=DEFAULT_HTTP_TIMEOUT if settings.http_timeout is None else settings.http_timeout,
+        allow_private_network=settings.allow_private_network,
+        encoding=settings.encoding,
+    )
+
+
+def _get_body(  # noqa: PLR0914
     url: str,
     headers: Sequence[tuple[str, str]] | None,
-    ignore_tls: bool,  # noqa: FBT001
+    *,
+    ignore_tls: bool,
     query_parameters: Sequence[tuple[str, str]] | None,
     timeout: float,
-    *,
     allow_private_network: bool,
-    http_backend: HTTPBackend,
+    http_backend: HTTPBackend = HTTPBackend.AUTO,
     session: _HTTPFetchSession | None = None,
-    response_observer: Callable[[str, Sequence[tuple[str, str]] | None, Sequence[tuple[str, str]] | None, bytes], None]
-    | None = None,
+    response_observer: ResponseObserver | None = None,
     encoding: str = "utf-8",
 ) -> str:
-    """Fetch one schema body, optionally reusing parser-scoped network state."""
+    """Fetch one schema body, optionally reusing parser-scoped network state, whose stack replaces `http_backend`."""
     http_stack = session.http_stack if session is not None else _get_http_stack(http_backend)
     # Joining URLs needs only the selected client. A fetch validates the exact paired
     # core eagerly so a broken experimental installation never falls back to stable.
@@ -1202,7 +1236,7 @@ def _get_body(  # noqa: PLR0913, PLR0914
     # Decode the raw entity explicitly. HTTP client charset heuristics must not
     # change how the same locked bytes are interpreted between runs.
     body = response.content
-    if not isinstance(body, bytes):  # pragma: no cover - compatibility for text-only HTTP client test doubles
+    if not isinstance(body, bytes):
         body = response.text.encode(encoding)
     if response_observer is not None:
         # Redirects are transport details. The lock identity remains the
@@ -1230,8 +1264,6 @@ def join_url(  # noqa: PLR0912
     require their exact backend without fallback.
     """
     if url.startswith("file://"):
-        from urllib.parse import urlparse  # noqa: PLC0415
-
         parsed = urlparse(url)
 
         if ref.startswith("file://"):
@@ -1241,7 +1273,7 @@ def join_url(  # noqa: PLR0912
 
         # Fragment-only ref: keep the original path
         if not ref_path:
-            joined = url.split("#", maxsplit=1)[0]
+            joined = document_part(url)
             if frag:
                 joined += f"#{frag[0]}"
             return joined

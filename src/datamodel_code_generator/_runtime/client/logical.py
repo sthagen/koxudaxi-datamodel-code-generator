@@ -6,31 +6,24 @@ it with `run_sync`, its I/O blocking inside awaits that never suspend.
 
 from __future__ import annotations
 
-from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
-import anyio
+from typing_extensions import TypeVarTuple, Unpack
 
 from .errors import APITimeoutError, SDKError, add_secondary, kept_primary
-from .timing import Budget, ResolvedTimeoutOptions
+from .retry import Delivery
+from .timing import ResolvedTimeoutOptions, total_deadline
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Generator
 
     from .options import Settings
-    from .timing import Clock
+    from .timing import Budget, Clock
 
 ErrorT = TypeVar("ErrorT", bound=SDKError)
 T = TypeVar("T")
-
-
-class Delivery(Enum):
-    """How far a send got, which only retry and helper decisions read: never sent, possibly sent, or answered."""
-
-    NOT_SENT = "NOT_SENT"
-    MAYBE_SENT = "MAYBE_SENT"
-    RESPONSE_STARTED = "RESPONSE_STARTED"
+Ts = TypeVarTuple("Ts")
 
 
 _REACHED: Final = (Delivery.NOT_SENT, Delivery.MAYBE_SENT, Delivery.RESPONSE_STARTED)
@@ -41,14 +34,20 @@ def run_sync(flow: Coroutine[object, None, T]) -> T:
 
     No await of the synchronous client suspends, so the flow ends in its first step, without an event loop.
     """
+    results: list[T] = []
+    driver = _kept(flow, results)
     try:
-        flow.send(None)
-    except StopIteration as finished:
-        result: T = finished.value
-        return result
-    flow.close()  # pragma: no cover
+        driver.send(None)
+    except StopIteration:
+        return results[0]
+    driver.close()  # pragma: no cover
     message = "a synchronous primitive suspended"  # pragma: no cover
     raise AssertionError(message)
+
+
+async def _kept(flow: Coroutine[object, None, T], results: list[T]) -> None:
+    """Await a flow and keep its result, which `run_sync` reads once the flow ends."""
+    results.append(await flow)
 
 
 class Ready(Generic[T]):
@@ -57,6 +56,7 @@ class Ready(Generic[T]):
     __slots__ = ("_items",)
 
     def __init__(self, items: Generator[T, None, None]) -> None:
+        super().__init__()
         self._items = items
 
     def __aiter__(self) -> Ready[T]:
@@ -73,7 +73,7 @@ class Ready(Generic[T]):
         self._items.close()
 
 
-async def in_thread(function: Callable[..., T], *arguments: object) -> T:
+async def in_thread(function: Callable[[Unpack[Ts]], T], *arguments: Unpack[Ts]) -> T:
     """Run a blocking file call in a thread and return or raise only once it has finished.
 
     A cancelled caller still waits for the running call, so a file is never closed, moved or removed under it; the
@@ -87,10 +87,12 @@ async def in_thread(function: Callable[..., T], *arguments: object) -> T:
     while not work.done():
         try:
             if cancelled is None:
-                await asyncio.wait((work,))
+                _ = await asyncio.wait((work,))
             else:
+                import anyio  # noqa: PLC0415 - Only a cancelled wait for a file call shields itself.
+
                 with anyio.CancelScope(shield=True):
-                    await asyncio.wait((work,))
+                    _ = await asyncio.wait((work,))
         except asyncio.CancelledError as error:  # noqa: PERF203 - Every cancellation waits for the same call.
             cancelled = cancelled or error
     if cancelled is None:
@@ -104,8 +106,9 @@ class OperationSession:
     """The earliest absolute deadline and send count shared by a helper's calls."""
 
     def __init__(self, *, total_timeout: float | None, clock: Clock) -> None:
+        super().__init__()
         self.started = clock.monotonic()
-        self.deadline: Budget | None = None if total_timeout is None else Budget(self.started + total_timeout, clock)
+        self.deadline: Budget | None = total_deadline(total_timeout, self.started, clock)
         self.sends = 0
 
 
@@ -115,21 +118,25 @@ class LogicalCallContext:
     session: OperationSession | None = None
 
     def __init__(self, settings: Settings, operation_id: str | None = None) -> None:
+        super().__init__()
         self.settings = settings
         self.monotonic = settings.clock.monotonic
         self.started = self.monotonic()
         self.operation_id = operation_id
-        self.deadline: Budget | None = (
-            None if settings.total_timeout is None else Budget(self.started + settings.total_timeout, settings.clock)
-        )
+        self.deadline: Budget | None = total_deadline(settings.total_timeout, self.started, settings.clock)
         self.delivery_state = self.earlier = Delivery.NOT_SENT
-        self.streaming = self.retry_blocked = self.handing_off = False
+        self.retry_blocked = False
         self.attempt_count = self.sends = 0
         self.redirects_followed = 0
 
     def remaining(self) -> float | None:
         """Return seconds until the absolute deadline, or None for an unlimited call."""
         return None if self.deadline is None else self.deadline.remaining()
+
+    def cut_short(self, delay: float) -> float | None:
+        """Return the seconds left before the deadline when a wait of `delay` would not end before it, else None."""
+        remaining = self.remaining()
+        return remaining if remaining is not None and delay >= remaining else None
 
     def furthest(self) -> Delivery:
         """Return how far the call got over all its attempts and hops, never forgetting an earlier send or response."""
@@ -209,11 +216,10 @@ class LogicalCallContext:
 
     def handoff(self) -> None:
         """Leave stream I/O timeouts to the native client and retain any helper session's budget."""
-        self.streaming = True
         self.delivery_state = Delivery.RESPONSE_STARTED
         self.deadline = None if self.session is None else self.session.deadline
 
-    async def cleanup(self, operation: Callable[[], Awaitable[None]], *, error: BaseException | None = None) -> bool:
+    async def cleanup(self, operation: Callable[[], Awaitable[None]], *, error: BaseException | None = None) -> None:
         """Release a resource with ordinary cancellation, retaining an earlier failure."""
         try:
             await operation()
@@ -223,5 +229,3 @@ class LogicalCallContext:
             self.retry_blocked = True
             if kept_primary(error, failure) is failure:
                 raise
-            return False
-        return True

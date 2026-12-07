@@ -11,11 +11,11 @@ from typing import Literal, overload
 
 import models
 
-from ... import _operations
+from ..._operations import OPERATION_20, OPERATION_21, OPERATION_22, OPERATION_23
 from ..._runtime.client.client import AsyncClientCore
-from ...model_codecs import JSONValue
 from ...options import UNSET, RequestOptions
 from ...responses import AsyncRawResponse, Response
+from ...types import JSONValue
 from ...types.documents import (
     ReadDocumentResponse,
     ReplaceNoteResponse,
@@ -29,6 +29,7 @@ class AsyncDocumentsResource:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -131,26 +132,35 @@ class AsyncDocumentsResource:
         self,
         *,
         body: JSONValue | str | models.Draft,
-        media_type: Literal['application/json', 'text/plain; charset=utf-16', 'application/vnd.api+json'] | None = None,
+        media_type: (
+            Literal[
+                'application/json',
+                'text/plain; charset=utf-16',
+                'application/vnd.api+json',
+            ]
+            | None
+        ) = None,
         response_media_type: Literal['application/json', 'text/plain'] | None = None,
         options: RequestOptions | None = None,
     ) -> StoreDocumentResponse:
         """
         Call POST /documents.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_20,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_20,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def read_document(
         self,
         *,
-        id: models.FieldDocumentsIdGetPathIdParameter,
+        id: models.DocumentsIdGetPathIdParameter,
         filter: JSONValue | UNSET = UNSET,
         X_Mode: str | UNSET = UNSET,
         response_media_type: Literal['application/vnd.api+json'] | None = None,
@@ -159,12 +169,14 @@ class AsyncDocumentsResource:
         """
         Call GET /documents/{id}.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_21,
-            (id, filter, X_Mode),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_21,
+                (id, filter, X_Mode),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def store_note(
         self,
@@ -176,13 +188,15 @@ class AsyncDocumentsResource:
         """
         Call POST /notes.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_22,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_22,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
     @overload
     async def replace_note(
@@ -218,13 +232,15 @@ class AsyncDocumentsResource:
         """
         Call PUT /notes.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_23,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_23,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
 
 class AsyncDocumentsWithResponse:
@@ -232,6 +248,7 @@ class AsyncDocumentsWithResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -319,7 +336,14 @@ class AsyncDocumentsWithResponse:
         self,
         *,
         body: JSONValue | str | models.Draft,
-        media_type: Literal['application/json', 'text/plain; charset=utf-16', 'application/vnd.api+json'] | None = None,
+        media_type: (
+            Literal[
+                'application/json',
+                'text/plain; charset=utf-16',
+                'application/vnd.api+json',
+            ]
+            | None
+        ) = None,
         response_media_type: Literal['application/json', 'text/plain'] | None = None,
         options: RequestOptions | None = None,
     ) -> Response[StoreDocumentResponse]:
@@ -327,7 +351,7 @@ class AsyncDocumentsWithResponse:
         Call POST /documents.
         """
         return await self._core.execute(
-            _operations.OPERATION_20,
+            OPERATION_20,
             (),
             body=body,
             media_type=media_type,
@@ -338,7 +362,7 @@ class AsyncDocumentsWithResponse:
     async def read_document(
         self,
         *,
-        id: models.FieldDocumentsIdGetPathIdParameter,
+        id: models.DocumentsIdGetPathIdParameter,
         filter: JSONValue | UNSET = UNSET,
         X_Mode: str | UNSET = UNSET,
         response_media_type: Literal['application/vnd.api+json'] | None = None,
@@ -348,7 +372,7 @@ class AsyncDocumentsWithResponse:
         Call GET /documents/{id}.
         """
         return await self._core.execute(
-            _operations.OPERATION_21,
+            OPERATION_21,
             (id, filter, X_Mode),
             options=options,
             response_media_type=response_media_type,
@@ -365,7 +389,7 @@ class AsyncDocumentsWithResponse:
         Call POST /notes.
         """
         return await self._core.execute(
-            _operations.OPERATION_22,
+            OPERATION_22,
             (),
             body=body,
             media_type=media_type,
@@ -407,7 +431,7 @@ class AsyncDocumentsWithResponse:
         Call PUT /notes.
         """
         return await self._core.execute(
-            _operations.OPERATION_23,
+            OPERATION_23,
             (),
             body=body,
             media_type=media_type,
@@ -420,6 +444,7 @@ class AsyncDocumentsWithRawResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -453,7 +478,14 @@ class AsyncDocumentsWithRawResponse:
         self,
         *,
         body: JSONValue | str | models.Draft,
-        media_type: Literal['application/json', 'text/plain; charset=utf-16', 'application/vnd.api+json'] | None = None,
+        media_type: (
+            Literal[
+                'application/json',
+                'text/plain; charset=utf-16',
+                'application/vnd.api+json',
+            ]
+            | None
+        ) = None,
         response_media_type: Literal['application/json', 'text/plain'] | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncRawResponse:
@@ -461,7 +493,7 @@ class AsyncDocumentsWithRawResponse:
         Call POST /documents.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_20,
+            OPERATION_20,
             (),
             body=body,
             media_type=media_type,
@@ -472,7 +504,7 @@ class AsyncDocumentsWithRawResponse:
     async def read_document(
         self,
         *,
-        id: models.FieldDocumentsIdGetPathIdParameter,
+        id: models.DocumentsIdGetPathIdParameter,
         filter: JSONValue | UNSET = UNSET,
         X_Mode: str | UNSET = UNSET,
         response_media_type: Literal['application/vnd.api+json'] | None = None,
@@ -482,7 +514,7 @@ class AsyncDocumentsWithRawResponse:
         Call GET /documents/{id}.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_21,
+            OPERATION_21,
             (id, filter, X_Mode),
             options=options,
             response_media_type=response_media_type,
@@ -499,7 +531,7 @@ class AsyncDocumentsWithRawResponse:
         Call POST /notes.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_22,
+            OPERATION_22,
             (),
             body=body,
             media_type=media_type,
@@ -541,7 +573,7 @@ class AsyncDocumentsWithRawResponse:
         Call PUT /notes.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_23,
+            OPERATION_23,
             (),
             body=body,
             media_type=media_type,
@@ -554,6 +586,7 @@ class AsyncDocumentsWithStreamingResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -587,7 +620,14 @@ class AsyncDocumentsWithStreamingResponse:
         self,
         *,
         body: JSONValue | str | models.Draft,
-        media_type: Literal['application/json', 'text/plain; charset=utf-16', 'application/vnd.api+json'] | None = None,
+        media_type: (
+            Literal[
+                'application/json',
+                'text/plain; charset=utf-16',
+                'application/vnd.api+json',
+            ]
+            | None
+        ) = None,
         response_media_type: Literal['application/json', 'text/plain'] | None = None,
         options: RequestOptions | None = None,
     ) -> AbstractAsyncContextManager[AsyncRawResponse]:
@@ -595,7 +635,7 @@ class AsyncDocumentsWithStreamingResponse:
         Call POST /documents.
         """
         return self._core.stream(
-            _operations.OPERATION_20,
+            OPERATION_20,
             (),
             body=body,
             media_type=media_type,
@@ -606,7 +646,7 @@ class AsyncDocumentsWithStreamingResponse:
     def read_document(
         self,
         *,
-        id: models.FieldDocumentsIdGetPathIdParameter,
+        id: models.DocumentsIdGetPathIdParameter,
         filter: JSONValue | UNSET = UNSET,
         X_Mode: str | UNSET = UNSET,
         response_media_type: Literal['application/vnd.api+json'] | None = None,
@@ -616,7 +656,7 @@ class AsyncDocumentsWithStreamingResponse:
         Call GET /documents/{id}.
         """
         return self._core.stream(
-            _operations.OPERATION_21,
+            OPERATION_21,
             (id, filter, X_Mode),
             options=options,
             response_media_type=response_media_type,
@@ -633,7 +673,7 @@ class AsyncDocumentsWithStreamingResponse:
         Call POST /notes.
         """
         return self._core.stream(
-            _operations.OPERATION_22,
+            OPERATION_22,
             (),
             body=body,
             media_type=media_type,
@@ -675,7 +715,7 @@ class AsyncDocumentsWithStreamingResponse:
         Call PUT /notes.
         """
         return self._core.stream(
-            _operations.OPERATION_23,
+            OPERATION_23,
             (),
             body=body,
             media_type=media_type,

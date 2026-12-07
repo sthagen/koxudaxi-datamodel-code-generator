@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import ssl
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address
@@ -15,17 +17,16 @@ import trustme
 
 from datamodel_code_generator import HTTPBackend, SchemaFetchError
 from datamodel_code_generator.http import _get_http_response, _get_http_stack, get_body
-from tests.conftest import create_assert_file_content
+from tests.conftest import assert_output
 from tests.main.conftest import run_main_url_and_assert
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from _pytest.monkeypatch import MonkeyPatch
 
 HTTP_DATA_PATH = Path(__file__).parent / "data"
 PET_SCHEMA_PATH = HTTP_DATA_PATH / "jsonschema" / "pet_simple.json"
-assert_https_generated_file = create_assert_file_content(HTTP_DATA_PATH / "expected" / "http")
+needs_openssl = pytest.mark.skipif(shutil.which("openssl") is None, reason="OpenSSL is needed to hash a CA directory")
 
 
 def _selected_http_backend() -> HTTPBackend:
@@ -73,7 +74,7 @@ class _HttpsSchemaHandler(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def local_https_server(tmp_path: Path, monkeypatch: MonkeyPatch) -> Iterator[tuple[str, Path]]:
+def local_https_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, Path]]:
     """Run a local TLS server and expose its private CA certificate."""
     for environment_variable in (
         "ALL_PROXY",
@@ -127,12 +128,21 @@ def test_https_rejects_untrusted_certificate(
         )
 
 
+def test_pinned_https_rejects_untrusted_certificate(local_https_server: tuple[str, Path]) -> None:
+    """Keep certificate verification enabled on the DNS-pinned path."""
+    server_url, _ = local_https_server
+    with pytest.raises(Exception, match=r"(?i)certificate|cert_verify|trust"):
+        _get_pinned_https_body(f"{server_url}/pet.json", verify=True)
+
+
 def test_https_ignore_tls_fetches_real_schema(
     local_https_server: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """Fetch through a real TLS handshake when certificate checks are explicitly disabled."""
     server_url, _ = local_https_server
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
     output_path = tmp_path / "pet.txt"
 
     output_path.write_text(
@@ -141,7 +151,7 @@ def test_https_ignore_tls_fetches_real_schema(
         newline="",
     )
 
-    assert_https_generated_file(output_path, "pet_schema.txt")
+    assert_output(output_path.read_text(encoding="utf-8"), name="pet_schema")
 
 
 @pytest.mark.cli_doc(
@@ -154,7 +164,7 @@ and selects experimental HTTPX2 only when that module is absent. Explicit
 and paired dependency errors do not fall back.""",
     input_schema="jsonschema/pet_simple.json",
     cli_args=["--http-backend", "auto"],
-    golden_output="http/backend.py",
+    golden_output="http/cli_does_not_fall_back_to_a_subdirectory_lock_when_project_lock_is_absent.py",
 )
 def test_cli_https_ignore_tls_generates_model(
     local_https_server: tuple[str, Path],
@@ -168,8 +178,6 @@ def test_cli_https_ignore_tls_generates_model(
         url=schema_url,
         output_path=tmp_path / "output.py",
         input_file_type="jsonschema",
-        assert_func=assert_https_generated_file,
-        expected_file="backend.py",
         extra_args=[
             "--allow-private-network",
             "--http-ignore-tls",
@@ -212,8 +220,7 @@ def test_cli_https_updates_and_verifies_remote_lock(
         url=schema_url,
         output_path=tmp_path / "output.py",
         input_file_type="jsonschema",
-        assert_func=assert_https_generated_file,
-        expected_file="backend.py",
+        name="model",
         extra_args=update_args,
         transform=lambda output: output.replace(schema_url, "http://localhost/schema.json"),
     )
@@ -225,37 +232,75 @@ def test_cli_https_updates_and_verifies_remote_lock(
         url=schema_url,
         output_path=tmp_path / "verified.py",
         input_file_type="jsonschema",
-        assert_func=assert_https_generated_file,
-        expected_file="backend.py",
+        name="model",
         extra_args=verify_args,
         transform=lambda output: output.replace(schema_url, "http://localhost/schema.json"),
     )
     assert lockfile.read_text(encoding="utf-8") == lock_content
 
 
+@pytest.mark.parametrize("ca_source", ["file", pytest.param("directory", marks=needs_openssl)])
 def test_https_trusted_ca_verifies_and_generates_model(
     local_https_server: tuple[str, Path],
-    monkeypatch: MonkeyPatch,
+    ca_source: str,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    request: pytest.FixtureRequest,
 ) -> None:
     """Trust the generated CA and verify a real TLS connection without disabling checks."""
     server_url, ca_path = local_https_server
     schema_url = f"{server_url}/pet.json"
-    monkeypatch.setenv("SSL_CERT_FILE", str(ca_path))
+    match ca_source:
+        case "file":
+            monkeypatch.setenv("SSL_CERT_FILE", str(ca_path))
+        case _:
+            monkeypatch.setenv("SSL_CERT_DIR", str(request.getfixturevalue("ca_directory")))
     pinned_output_path = tmp_path / "pinned-pet.txt"
     pinned_output_path.write_text(
         _get_pinned_https_body(schema_url, verify=True),
         encoding="utf-8",
         newline="",
     )
-    assert_https_generated_file(pinned_output_path, "pet_schema.txt")
+    assert_output(pinned_output_path.read_text(encoding="utf-8"), name="pet_schema")
 
     run_main_url_and_assert(
         url=schema_url,
         output_path=tmp_path / "output.py",
         input_file_type="jsonschema",
-        assert_func=assert_https_generated_file,
-        expected_file="backend.py",
         extra_args=["--allow-private-network", "--disable-timestamp", *_selected_http_backend_cli_args()],
         transform=lambda output: output.replace(schema_url, "http://localhost/schema.json"),
     )
+
+
+@pytest.fixture
+def ca_directory(local_https_server: tuple[str, Path], tmp_path: Path) -> Path:
+    """Install the local server's CA in an OpenSSL hashed certificate directory."""
+    _, ca_path = local_https_server
+    result = subprocess.run(
+        ["openssl", "x509", "-in", str(ca_path), "-subject_hash", "-noout"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    directory = tmp_path / "ca-directory"
+    directory.mkdir()
+    shutil.copyfile(ca_path, directory / f"{result.stdout.strip()}.0")
+    return directory
+
+
+@needs_openssl
+def test_https_explicit_ca_file_excludes_ca_directory(
+    local_https_server: tuple[str, Path],
+    ca_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """An explicit CA file must replace other roots, just as it does in HTTPX."""
+    server_url, _ = local_https_server
+    unrelated_ca = tmp_path / "unrelated-ca.pem"
+    trustme.CA().cert_pem.write_to_path(unrelated_ca)
+    monkeypatch.setenv("SSL_CERT_FILE", str(unrelated_ca))
+    monkeypatch.setenv("SSL_CERT_DIR", str(ca_directory))
+
+    with pytest.raises(Exception, match="CERTIFICATE_VERIFY_FAILED"):
+        _get_pinned_https_body(f"{server_url}/pet.json", verify=True)

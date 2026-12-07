@@ -11,7 +11,7 @@ from typing import Literal, overload
 
 import models
 
-from ... import _operations
+from ..._operations import OPERATION_13, OPERATION_14
 from ..._runtime.client.client import ClientCore
 from ...bodies import SyncBinaryBody
 from ...options import UNSET, RequestOptions
@@ -24,6 +24,7 @@ class FilesResource:
 
     def __init__(self, core: ClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -117,7 +118,7 @@ class FilesResource:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: None = None,
         options: RequestOptions | None = None,
@@ -126,7 +127,7 @@ class FilesResource:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['application/json'],
         options: RequestOptions | None = None,
@@ -135,7 +136,7 @@ class FilesResource:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['image/png'],
         options: RequestOptions | None = None,
@@ -144,7 +145,7 @@ class FilesResource:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str,
         options: RequestOptions | None = None,
@@ -152,7 +153,7 @@ class FilesResource:
     def store_file(
         self,
         *,
-        body: models.Address | SyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | SyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -161,7 +162,7 @@ class FilesResource:
         Call POST /files.
         """
         return self._core.execute(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -196,7 +197,7 @@ class FilesResource:
         Call PUT /files.
         """
         return self._core.execute(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,
@@ -209,6 +210,7 @@ class FilesWithResponse:
 
     def __init__(self, core: ClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -287,7 +289,7 @@ class FilesWithResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: None = None,
         options: RequestOptions | None = None,
@@ -296,7 +298,7 @@ class FilesWithResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['application/json'],
         options: RequestOptions | None = None,
@@ -305,7 +307,7 @@ class FilesWithResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['image/png'],
         options: RequestOptions | None = None,
@@ -314,7 +316,7 @@ class FilesWithResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str,
         options: RequestOptions | None = None,
@@ -322,7 +324,7 @@ class FilesWithResponse:
     def store_file(
         self,
         *,
-        body: models.Address | SyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | SyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -331,7 +333,7 @@ class FilesWithResponse:
         Call POST /files.
         """
         return self._core.execute(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -366,7 +368,7 @@ class FilesWithResponse:
         Call PUT /files.
         """
         return self._core.execute(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,
@@ -379,6 +381,7 @@ class FilesWithRawResponse:
 
     def __init__(self, core: ClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -403,7 +406,7 @@ class FilesWithRawResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -411,7 +414,7 @@ class FilesWithRawResponse:
     def store_file(
         self,
         *,
-        body: models.Address | SyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | SyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -420,7 +423,7 @@ class FilesWithRawResponse:
         Call POST /files.
         """
         return self._core.execute_raw(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -455,7 +458,7 @@ class FilesWithRawResponse:
         Call PUT /files.
         """
         return self._core.execute_raw(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,
@@ -468,6 +471,7 @@ class FilesWithStreamingResponse:
 
     def __init__(self, core: ClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -492,7 +496,7 @@ class FilesWithStreamingResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -500,7 +504,7 @@ class FilesWithStreamingResponse:
     def store_file(
         self,
         *,
-        body: models.Address | SyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | SyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -509,7 +513,7 @@ class FilesWithStreamingResponse:
         Call POST /files.
         """
         return self._core.stream(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -544,7 +548,7 @@ class FilesWithStreamingResponse:
         Call PUT /files.
         """
         return self._core.stream(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,

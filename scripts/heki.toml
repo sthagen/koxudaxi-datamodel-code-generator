@@ -1,0 +1,80 @@
+# The heki contracts of the package, written by hand. Check:
+#   heki check --config scripts/heki.toml --baseline scripts/heki_baseline.toml src
+# The files `include` lists hold the contracts by family; heki_contracts/generated.toml holds the contracts that
+# scripts/build_heki_contracts.py writes from the records of the repository (do not edit it by hand). A table there
+# takes the keys of the defaults tables below that it does not set.
+
+include = ["heki_contracts/environment.toml", "heki_contracts/pass_when.toml", "heki_contracts/hash_split.toml", "heki_contracts/import_ledger.toml", "heki_contracts/pipeline.toml", "heki_contracts/shared_objects.toml", "heki_contracts/deep_warnings.toml", "heki_contracts/generated.toml"]
+
+# At least the heki that the heki dependency group of pyproject.toml pins (tests/test_build_heki_contracts_script.py
+# checks it), so an older heki stops with a clear error instead of failing on a key it does not know.
+required-version = ">=0.22"
+
+# No contract is about the files outside src, so a run over src covers the whole project and can tell that an allowance
+# no code uses any more (`unused-allowances`).
+extend-exclude = ["tests", "scripts", "docs"]
+
+[lint]
+select = ["EFF101", "EFF105", "EFF109", "EFF116", "EFF201", "IMP101", "IMP201", "IMP202", "MUT201", "MUT202", "MUT203", "MUT204", "MUT205", "MUT206", "MUT207"]
+# IMP101 reports a cycle as a warning; the contracts fail through `fail = true` of their defaults tables.
+fail = ["IMP101"]
+# An entry that names nothing in src is an error, so a row whose attribute or key the code no longer has fails the
+# check, in every run, also one over part of the package; so is a `Class.attr` entry whose class declares nothing named
+# `attr` where only a base class does, so that a row names the class that declares its attribute.
+unmatched-contract-entries = "error"
+inherited-contract-entries = true
+
+[imports]
+# The imports that close an IMP101 cycle: every import, those in a function and under TYPE_CHECKING too.
+cycle-edges = ["body", "lazy", "function", "type-checking"]
+
+# The defaults table of each contract kind: what most of its tables say. Every contract fails the run: heki reports
+# each finding of the package as heuristic, which fails it only where its contract sets `fail` (or `[lint] fail` names
+# its rule). A table that means another value states it, also heki's own default for a key a defaults table sets
+# (`attribution = "call-graph"`, `subclasses = true`).
+
+[write-owners-defaults]
+unresolved = "report"
+fresh-objects = "report"
+attribution = "lexical"
+unlisted-dict-keys = "report"
+fail = true
+
+[call-owners-defaults]
+references = "reads"
+attribution = "lexical"
+targets-call-each-other = "report"
+fail = true
+subclasses = false
+
+[read-owners-defaults]
+attribution = "lexical"
+fail = true
+unresolved = "report"
+
+[effect-boundaries-defaults]
+# The functions that read the call stack to place a warning, which no fact row holds. heki models no frame object
+# (`heki assumptions`: frame introspection), so a pass that warns reaches calls it cannot judge; they write no
+# attribute of the graph, so each pass boundary and the glue allow them.
+allowed-callees = [
+  # walks `f_back` from the current frame to the frame a warning names
+  "datamodel_code_generator._warning_control.frame_at",
+  # reads `f_globals` of a frame to skip the wrappers of `--debug`
+  "datamodel_code_generator._warning_control.is_tracer_frame",
+  # warns for a frame: its `f_globals` registry and `warn_explicit`
+  "datamodel_code_generator._warning_control.warn_at_frame",
+  # counts the frames above the package from the current frame
+  "datamodel_code_generator.deprecations._stacklevel_at_caller",
+  # returns the frame that called `Parser.parse()`, `sys._getframe`
+  "datamodel_code_generator.parser._pipeline.parse_caller",
+  # warns for that frame, or counts the stack for `warn()`
+  "datamodel_code_generator.parser._pipeline.warn_at_parse_caller",
+]
+# The help of each pass boundary, which the ratchet of their baseline sites prints too (scripts/check_ratchets.py).
+message = "A pass writes only the facts its declaration in scripts/pass_decls.py lists, before they are final: declare the fact, or move the write to a pass that runs before its freeze point."
+fail = true
+
+[import-boundaries-defaults]
+type-checking = "report"
+unresolved = "report"
+fail = true

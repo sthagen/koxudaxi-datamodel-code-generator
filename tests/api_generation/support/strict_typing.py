@@ -1,18 +1,81 @@
-"""Run mypy, Pyright, and ty in strict modes over a directory, and report their errors by file, line, and rule."""
+"""Run mypy, Pyright, ty, and Pyrefly in strict modes over a directory, and report their errors by file, line, and rule.
+
+The checkers resolve imports with the test interpreter, or with another interpreter a caller names.
+"""
 
 from __future__ import annotations
 
+import atexit
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import Counter
+from functools import cache
 from pathlib import Path
 from typing import Final
 
 PYTHON_VERSION = "3.11"
 MYPY: Final = ("uvx", "--quiet", "mypy@2.4.0")
+MYPY_OPTIONS: Final = (
+    "--strict",
+    "--disallow-any-decorated",
+    "--disallow-any-unimported",
+    "--strict-equality-for-none",
+    "--warn-unreachable",
+    *(
+        f"--enable-error-code={code}"
+        for code in (
+            "deprecated",
+            "exhaustive-match",
+            "explicit-override",
+            "ignore-without-code",
+            "mutable-override",
+            "possibly-undefined",
+            "redundant-expr",
+            "redundant-self",
+            "truthy-bool",
+            "truthy-iterable",
+            "unimported-reveal",
+            "unused-awaitable",
+        )
+    ),
+)
+"""The options of mypy's runs: its strict mode and the stricter flags and error codes it leaves off."""
 PYRIGHT: Final = ("uvx", "--quiet", "pyright@1.1.414")
+PYRIGHT_RULES: Final = (
+    "reportImplicitOverride",
+    "reportImplicitStringConcatenation",
+    "reportImportCycles",
+    "reportMissingModuleSource",
+    "reportPropertyTypeMismatch",
+    "reportUninitializedInstanceVariable",
+    "reportUnnecessaryTypeIgnoreComment",
+    "reportUnreachable",
+)
+"""The rules Pyright's strict mode leaves off that the runs report as errors."""
+PYREFLY: Final = ("uvx", "--quiet", "pyrefly@1.5.2")
+PYREFLY_ERRORS: Final = (
+    "implicit-any",
+    "implicit-any-attribute",
+    "implicit-any-empty-container",
+    "implicit-any-lambda",
+    "implicit-any-parameter",
+    "implicit-any-type-argument",
+    "implicitly-defined-attribute",
+    "unnecessary-type-conversion",
+    "unreachable-except-clause",
+    "uninitialized-instance-variable",
+    "unused-import",
+)
+"""The kinds Pyrefly's strict preset leaves as warnings or off that the runs report as errors, as Pyrefly exits 0 on
+warnings."""
+PYRIGHT_PACKAGE_RULES: Final = ("reportMissingSuperCall", "reportUnusedCallResult")
+PYREFLY_PACKAGE_ERRORS: Final = ("unused-call-result", "unused-parameter")
+"""The rules and kinds the runs report only in generated packages, not in the samples, whose calls made for their
+effect, unused parameters and initializers that skip `object.__init__` are code users write."""
 TIMEOUT: Final = 600
 BIN = Path(sys.executable).parent
 _MYPY = re.compile(r"^(\S+?):(\d+): error: .*\[([\w-]+)\]$", re.MULTILINE)
@@ -40,37 +103,75 @@ def _diagnostics(completed: subprocess.CompletedProcess[str], found: Found) -> F
     return found
 
 
-def _mypy(root: Path, targets: list[str]) -> Found:
-    completed = _run(
-        [
-            *MYPY,
-            "--strict",
-            "--follow-imports=silent",
-            "--no-incremental",
-            "--python-executable",
-            sys.executable,
-            "--python-version",
-            PYTHON_VERSION,
-            *targets,
-        ],
-        root,
-    )
+@cache
+def _mypy_cache_dir() -> Path:
+    """Return the cache directory of this process's mypy runs, which never run at once; it is removed at exit."""
+    path = tempfile.mkdtemp(prefix="dcg-mypy-cache-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return Path(path)
+
+
+def _forget_checked_modules(cache_dir: Path, root: Path) -> None:
+    """Drop what mypy cached of the modules in ``root``, so that every run reads them as a run without a cache does.
+
+    Only the standard library and the installed packages stay cached; mypy reads them anew when their files change.
+    """
+    names = {path.stem if path.suffix in {".py", ".pyi"} else path.name for path in root.iterdir()}
+    for entry in (entry for version in cache_dir.iterdir() if version.is_dir() for entry in version.iterdir()):
+        if entry.name.partition(".")[0] not in names:
+            continue
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
+def _mypy(root: Path, targets: list[str], python: str | Path = sys.executable) -> Found:
+    cache_dir = _mypy_cache_dir()
+    try:
+        completed = _run(
+            [
+                *MYPY,
+                *MYPY_OPTIONS,
+                "--follow-imports=silent",
+                "--cache-dir",
+                cache_dir,
+                "--no-sqlite-cache",
+                "--python-executable",
+                python,
+                "--python-version",
+                PYTHON_VERSION,
+                *targets,
+            ],
+            root,
+        )
+    finally:
+        _forget_checked_modules(cache_dir, root)
     return _diagnostics(completed, [(match[1], int(match[2]), match[3]) for match in _MYPY.finditer(completed.stdout)])
 
 
-def _pyright(root: Path, targets: list[str]) -> Found:
+def _packages(root: Path, targets: list[str]) -> list[str]:
+    """Return the generated packages among the targets' top directories: those that carry a `py.typed` marker."""
+    return sorted({top for target in targets if (root / (top := target.split("/")[0]) / "py.typed").is_file()})
+
+
+def _pyright(root: Path, targets: list[str], python: str | Path = sys.executable) -> Found:
     (root / "pyrightconfig.json").write_text(
         json.dumps({
             "typeCheckingMode": "strict",
+            "enableTypeIgnoreComments": False,
+            **dict.fromkeys(PYRIGHT_RULES, "error"),
             "pythonVersion": PYTHON_VERSION,
             "include": targets,
             "extraPaths": ["."],
+            "executionEnvironments": [
+                {"root": package, "extraPaths": ["."], **dict.fromkeys(PYRIGHT_PACKAGE_RULES, "error")}
+                for package in _packages(root, targets)
+            ],
         }),
         encoding="utf-8",
     )
-    completed = _run(
-        [*PYRIGHT, "--outputjson", "--pythonpath", sys.executable, "--project", "pyrightconfig.json"], root
-    )
+    completed = _run([*PYRIGHT, "--outputjson", "--pythonpath", python, "--project", "pyrightconfig.json"], root)
     return _diagnostics(
         completed,
         [
@@ -85,13 +186,32 @@ def _pyright(root: Path, targets: list[str]) -> Found:
     )
 
 
-def _ty(root: Path, targets: list[str]) -> Found:
+def _ty(root: Path, targets: list[str], python: str | Path = sys.executable) -> Found:
+    """Report ty's errors, the rules it leaves off that it can meet included, reading `# type: ignore` as no comment."""
     completed = _run(
         [
             BIN / "ty",
             "check",
+            "--error",
+            "missing-override-decorator",
+            "--error",
+            "redundant-condition-strict",
+            "--error",
+            "truthiness-test-of-none-union",
+            "--error",
+            "unused-ignore-comment",
+            "--error",
+            "unsound-assignment",
+            "--error",
+            "unsound-return",
+            "--error",
+            "disjoint-cast",
+            "--error",
+            "unsound-yield",
+            "--config",
+            "analysis.respect-type-ignore-comments=false",
             "--python",
-            sys.executable,
+            python,
             "--python-version",
             PYTHON_VERSION,
             "--output-format",
@@ -105,14 +225,50 @@ def _ty(root: Path, targets: list[str]) -> Found:
     return _diagnostics(completed, [(match[1], int(match[2]), match[3]) for match in _TY.finditer(completed.stdout)])
 
 
-CHECKERS = (("mypy", _mypy), ("pyright", _pyright), ("ty", _ty))
+def _pyrefly(root: Path, targets: list[str], python: str | Path = sys.executable) -> Found:
+    """Report Pyrefly's errors under its strict preset and the kinds promoted to errors, in generated modules too."""
+    (root / "pyrefly.toml").write_text(
+        "\n".join((
+            'preset = "strict"',
+            f'python-version = "{PYTHON_VERSION}"',
+            f"python-interpreter-path = {json.dumps(str(python))}",
+            'search-path = ["."]',
+            "ignore-errors-in-generated-code = false",
+            "[errors]",
+            *(f'{kind} = "error"' for kind in PYREFLY_ERRORS),
+            *(
+                line
+                for package in _packages(root, targets)
+                for line in (
+                    "[[sub-config]]",
+                    f'matches = "{package}/**"',
+                    "[sub-config.errors]",
+                    *(f'{kind} = "error"' for kind in PYREFLY_PACKAGE_ERRORS),
+                )
+            ),
+            "",
+        )),
+        encoding="utf-8",
+    )
+    completed = _run([*PYREFLY, "check", "--config", "pyrefly.toml", "--output-format", "json", *targets], root)
+    return _diagnostics(
+        completed,
+        [
+            (Path(item["path"]).as_posix(), item["line"], item["name"])
+            for item in json.loads(completed.stdout)["errors"]
+            if item["severity"] == "error"
+        ],
+    )
 
 
-def checked(root: Path, targets: list[str], label: str) -> list[str]:
-    """Report each checker's errors over the targets, or that it found none."""
+CHECKERS = (("mypy", _mypy), ("pyright", _pyright), ("ty", _ty), ("pyrefly", _pyrefly))
+
+
+def checked(root: Path, targets: list[str], label: str, python: str | Path = sys.executable) -> list[str]:
+    """Report each checker's errors over the targets, or that it found none, resolving imports with an interpreter."""
     lines: list[str] = []
     for name, check in CHECKERS:
-        found = check(root, targets)
+        found = check(root, targets, python)
         lines.append(f"{name} {label}: {'clean' if not found else ''}".rstrip())
         lines.extend(f"  {file}:{line} {rule}" for file, line, rule in sorted(found))
     return lines

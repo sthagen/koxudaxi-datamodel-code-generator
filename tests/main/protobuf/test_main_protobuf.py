@@ -8,7 +8,6 @@ from copy import deepcopy
 from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 
-import black
 import msgspec
 import pytest
 import yaml
@@ -23,7 +22,6 @@ from tests.main.conftest import (
     BACKEND_GOLDEN_CASES,
     BACKEND_GOLDEN_TARGET_ARGS,
     DATA_PATH,
-    EXPECTED_PROTOBUF_PATH,
     PROTOBUF_DATA_PATH,
     _generated_model,
     _model_json_validator,
@@ -32,7 +30,6 @@ from tests.main.conftest import (
     run_generate_file_and_assert,
     run_main_and_assert,
 )
-from tests.main.protobuf.conftest import assert_file_content
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -45,8 +42,6 @@ def test_main_protobuf_complex_proto3(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="protobuf",
         extra_args=["--use-field-description"],
-        assert_func=assert_file_content,
-        expected_file="complex_proto3.py",
         importable_module_name="generated_protobuf",
         importable_module_attribute="ExampleShopV1Order",
     )
@@ -55,16 +50,19 @@ def test_main_protobuf_complex_proto3(output_file: Path) -> None:
 @pytest.mark.parametrize(("output_model_type", "expected_name"), BACKEND_GOLDEN_CASES)
 def test_main_protobuf_output_model_types(
     output_file: Path,
+    recwarn: pytest.WarningsRecorder,
     output_model_type: str,
     expected_name: str,
 ) -> None:
-    """Generate representative Protocol Buffers models across supported output backends."""
+    """Generate representative Protocol Buffers models across supported output backends.
+
+    msgspec takes no int bound beyond the 64-bit range, so its uint64 and fixed64 fields go without their upper bound
+    and decode.
+    """
     run_main_and_assert(
         input_path=PROTOBUF_DATA_PATH / "complex_proto3.proto",
         output_path=output_file,
         input_file_type="protobuf",
-        assert_func=assert_file_content,
-        expected_file=f"output_model_types/complex_proto3_{expected_name}.py",
         extra_args=[
             *BACKEND_GOLDEN_TARGET_ARGS,
             "--output-model-type",
@@ -75,6 +73,13 @@ def test_main_protobuf_output_model_types(
         force_exec_validation=True,
         importable_module_name=f"generated_protobuf_{expected_name}",
         importable_module_attribute="ExampleShopV1Order",
+    )
+    assert_output(
+        "".join(
+            f"{message}\n"
+            for message in dict.fromkeys(str(warning.message) for warning in recwarn if warning.category is UserWarning)
+        ),
+        name="warnings",
     )
     if output_model_type not in {
         DataModelType.PydanticV2BaseModel.value,
@@ -87,15 +92,23 @@ def test_main_protobuf_output_model_types(
                 pass
             case value:  # pragma: no cover
                 pytest.fail(f"Expected enum member default, got {value!r}")
+        if output_model_type == DataModelType.MsgspecStruct.value:
+            msgspec.json.decode(
+                b'{"uint64_value": 18446744073709551615, "fixed64_value": 18446744073709551615}', type=model
+            )
 
 
-def test_main_protobuf_infer_input_file_type(output_file: Path) -> None:
-    """Infer Protocol Buffers input and generate a model."""
+def test_main_protobuf_infer_input_file_type(capsys: pytest.CaptureFixture[str], output_file: Path) -> None:
+    """Infer Protocol Buffers input and generate a model, printing protoc's warning with the file's own name."""
     run_main_and_assert(
         input_path=PROTOBUF_DATA_PATH / "proto3_optional.proto",
         output_path=output_file,
-        assert_func=assert_file_content,
-        expected_file="proto3_optional.py",
+        capsys=capsys,
+        expected_stderr=(
+            "The input file type was determined to be: protobuf\n"
+            "This can be specified explicitly with the `--input-file-type` option.\n"
+            "input_0.proto:7:1: warning: Import common.proto is unused.\n"
+        ),
     )
 
 
@@ -106,20 +119,15 @@ def test_main_protobuf_proto2_schema_version(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="protobuf",
         extra_args=["--schema-version", "proto2"],
-        assert_func=assert_file_content,
-        expected_file="proto2.py",
     )
 
 
 def test_main_protobuf_proto3_optional_schema_version(output_file: Path) -> None:
-    """Generate models from proto3 optional fields with explicit schema version."""
     run_main_and_assert(
         input_path=PROTOBUF_DATA_PATH / "proto3_optional.proto",
         output_path=output_file,
         input_file_type="protobuf",
         extra_args=["--schema-version", "proto3"],
-        assert_func=assert_file_content,
-        expected_file="proto3_optional.py",
     )
 
 
@@ -129,8 +137,6 @@ def test_main_protobuf_well_known_wrappers(output_file: Path) -> None:
         input_path=PROTOBUF_DATA_PATH / "well_known_wrappers.proto",
         output_path=output_file,
         input_file_type="protobuf",
-        assert_func=assert_file_content,
-        expected_file="well_known_wrappers.py",
     )
 
 
@@ -177,7 +183,6 @@ def test_convert_protobuf_schema_data_preserves_yaml_safe_non_finite_defaults() 
             )
             for schema in converted_schemas
         ),
-        EXPECTED_PROTOBUF_PATH / "converted_non_finite_defaults.txt",
     )
 
 
@@ -187,7 +192,7 @@ def test_protobuf_parser_renders_non_finite_defaults() -> None:
 
     assert_output(
         f"{parser.parse(format_=False)}\n",
-        DATA_PATH / "expected/parser/protobuf/non_finite_defaults.py",
+        suffix=".py",
     )
 
 
@@ -198,8 +203,6 @@ def test_main_protobuf_spec_proto3(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="protobuf",
         extra_args=["--schema-version", "proto3", "--use-field-description"],
-        assert_func=assert_file_content,
-        expected_file="spec_proto3.py",
     )
 
 
@@ -210,8 +213,6 @@ def test_main_protobuf_spec_proto2(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="protobuf",
         extra_args=["--schema-version", "proto2"],
-        assert_func=assert_file_content,
-        expected_file="spec_proto2.py",
     )
 
 
@@ -227,8 +228,6 @@ def test_main_protobuf_custom_template_non_finite_raw(output_file: Path) -> None
             "--custom-template-dir",
             str(DATA_PATH / "templates_non_finite_raw"),
         ],
-        assert_func=assert_file_content,
-        expected_file="custom_template_non_finite_raw.py",
         force_exec_validation=True,
     )
 
@@ -239,8 +238,6 @@ def test_main_protobuf_edition_2023_schema_version(output_file: Path) -> None:
         input_path=PROTOBUF_DATA_PATH / "edition_2023.proto",
         output_path=output_file,
         extra_args=["--schema-version", "2023"],
-        assert_func=assert_file_content,
-        expected_file="edition_2023.py",
     )
 
 
@@ -250,8 +247,6 @@ def test_generate_api_protobuf(output_file: Path) -> None:
         input_path=PROTOBUF_DATA_PATH / "complex_proto3.proto",
         output_path=output_file,
         input_file_type=InputFileType.Protobuf,
-        assert_func=assert_file_content,
-        expected_file="complex_proto3_generate.py",
     )
 
 
@@ -263,7 +258,7 @@ def test_generate_api_protobuf_returns_code() -> None:
         disable_timestamp=True,
     )
 
-    assert_output(result, EXPECTED_PROTOBUF_PATH / "generate_returns_code.py")
+    assert_output(result, suffix=".py")
 
 
 def test_generate_api_protobuf_from_text() -> None:
@@ -274,7 +269,7 @@ def test_generate_api_protobuf_from_text() -> None:
         disable_timestamp=True,
     )
 
-    assert_output(result, EXPECTED_PROTOBUF_PATH / "text_input.py")
+    assert_output(result, suffix=".py")
 
 
 def test_generate_api_protobuf_definition_key_collision() -> None:
@@ -285,7 +280,7 @@ def test_generate_api_protobuf_definition_key_collision() -> None:
         disable_timestamp=True,
     )
 
-    assert_output(result, EXPECTED_PROTOBUF_PATH / "collision.py")
+    assert_output(result, suffix=".py")
 
 
 def test_generate_api_protobuf_from_path_list() -> None:
@@ -294,7 +289,6 @@ def test_generate_api_protobuf_from_path_list() -> None:
         input_=cast(Any, [(PROTOBUF_DATA_PATH / "spec_proto3.proto").resolve()]),  # noqa: TC006
         input_file_type=InputFileType.Protobuf,
         disable_timestamp=True,
-        expected_file=EXPECTED_PROTOBUF_PATH / "spec_proto3_list_input.py",
         assert_input_unchanged=True,
     )
 
@@ -312,17 +306,12 @@ def test_infer_input_file_type_from_message_declaration() -> None:
 
 def test_main_protobuf_directory_output_importable(output_dir: Path) -> None:
     """Generate a package from imported .proto files and import the result."""
-    expected_directory = (
-        EXPECTED_PROTOBUF_PATH / "directory_black_lt_24"
-        if int(black.__version__.split(".")[0]) < 24
-        else EXPECTED_PROTOBUF_PATH / "directory"
-    )
     run_main_and_assert(
+        varies_with=("black-before-24",),
         input_path=PROTOBUF_DATA_PATH,
         output_path=output_dir,
         input_file_type="protobuf",
         extra_args=["--module-split-mode", "single"],
-        expected_directory=expected_directory,
         force_exec_validation=True,
         importable_module_name="generated_protobuf",
         importable_module_file="__init__.py",
@@ -340,7 +329,7 @@ def test_main_protobuf_parse_error(capsys: pytest.CaptureFixture[str], tmp_path:
         input_file_type="protobuf",
         expected_exit=Exit.ERROR,
         capsys=capsys,
-        expected_stderr_contains="Invalid Protocol Buffers schema",
+        expected_stderr_contains="Invalid Protocol Buffers schema: invalid.proto:3:1: Expected",
         output_should_not_exist=True,
     )
 
@@ -386,8 +375,6 @@ def test_generate_api_protobuf_strict_schema_version_warning(output_file: Path) 
         input_path=PROTOBUF_DATA_PATH / "proto3_optional.proto",
         output_path=output_file,
         input_file_type=InputFileType.Protobuf,
-        assert_func=assert_file_content,
-        expected_file="proto3_optional_strict_proto2.py",
         schema_version="proto2",
         schema_version_mode="strict",
         expected_warnings=["declares proto3"],
@@ -413,6 +400,7 @@ def test_main_protobuf_empty_directory_error(
 
 
 REFERENCED_STANDARD_CASES = ["nullvalue", "standard_enum", "standard_message", "unused_standard", "user_namespace"]
+REFERENCED_STANDARD_INVALID = {"unused_standard": "user_namespace"}
 REFERENCED_STANDARD_BACKENDS = [
     DataModelType.PydanticV2BaseModel,
     DataModelType.PydanticV2Dataclass,
@@ -420,21 +408,6 @@ REFERENCED_STANDARD_BACKENDS = [
     DataModelType.TypingTypedDict,
     DataModelType.MsgspecStruct,
 ]
-
-
-@pytest.fixture(scope="module")
-def standard_proto_has_editions() -> bool:
-    """Select snapshots for the standard descriptors supplied by the real compiler."""
-    path = DATA_PATH / "protobuf_referenced_standard/standard_message.proto"
-    descriptors, _ = ProtobufParser(path)._compile_descriptor_set()
-    return any(
-        field.name == "edition"
-        for descriptor in descriptors.file
-        if descriptor.name == "google/protobuf/api.proto"
-        for message in descriptor.message_type
-        if message.name == "Api"
-        for field in message.field
-    )
 
 
 @pytest.mark.parametrize("name", REFERENCED_STANDARD_CASES)
@@ -450,44 +423,36 @@ def test_native_referenced_standard_types(name: str) -> None:
     payloads = DATA_PATH / "payloads/protobuf_referenced_standard"
     value = json_format.Parse((payloads / f"{name}_valid.json").read_text(), model())
     with pytest.raises(json_format.ParseError):
-        json_format.Parse((payloads / f"{name}_invalid.json").read_text(), model())
+        json_format.Parse(
+            (payloads / f"{REFERENCED_STANDARD_INVALID.get(name, name)}_invalid.json").read_text(), model()
+        )
     if name == "nullvalue":
         json_format.Parse((payloads / "nullvalue_null.json").read_text(), model())
         assert_output(
             json.dumps(json_format.MessageToDict(value), indent=2) + "\n",
-            EXPECTED_PROTOBUF_PATH / "referenced_standard/native_nullvalue.txt",
         )
 
 
 @pytest.mark.parametrize("name", REFERENCED_STANDARD_CASES)
-def test_referenced_standard_definition_order(name: str, standard_proto_has_editions: bool) -> None:
+def test_referenced_standard_definition_order(name: str) -> None:
     """Materialize exactly the referenced closure and preserve defaults and comments."""
     path = DATA_PATH / "protobuf_referenced_standard" / f"{name}.proto"
     schema = convert_protobuf_schema_data(path.read_text(), base_path=path.parent)
-    suffix = "_pre_editions" if name in {"nullvalue", "standard_message"} and not standard_proto_has_editions else ""
-    assert_output(
-        json.dumps(schema, indent=2) + "\n", EXPECTED_PROTOBUF_PATH / "referenced_standard" / f"{name}{suffix}.txt"
-    )
+    assert_output(json.dumps(schema, indent=2) + "\n")
 
 
 @pytest.mark.parametrize("name", REFERENCED_STANDARD_CASES)
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("entrypoint", ["cli", "api"])
-def test_referenced_standard_generation(
-    name: str, strict: bool, entrypoint: str, output_file: Path, standard_proto_has_editions: bool
-) -> None:
+def test_referenced_standard_generation(name: str, strict: bool, entrypoint: str, output_file: Path) -> None:
     """Resolve real CLI/API references while preserving normal output and validation."""
     path = DATA_PATH / "protobuf_referenced_standard" / f"{name}.proto"
-    suffix = "_pre_editions" if name == "standard_message" and not standard_proto_has_editions else ""
-    expected = f"referenced_standard/{name}{suffix}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=path,
             output_path=output_file,
             input_file_type="protobuf",
             extra_args=["--disable-timestamp", "--use-field-description", *(["--strict-refs"] if strict else [])],
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     else:
         run_generate_file_and_assert(
@@ -497,8 +462,6 @@ def test_referenced_standard_generation(
             strict_refs=strict,
             disable_timestamp=True,
             use_field_description=True,
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     class_name = "GoogleProtobufPayload" if name == "user_namespace" else "Payload"
     payloads = DATA_PATH / "payloads/protobuf_referenced_standard"
@@ -506,7 +469,7 @@ def test_referenced_standard_generation(
         validate = _model_json_validator(model)
         validate((payloads / f"{name}_valid.json").read_text())
         with pytest.raises(ValidationError):
-            validate((payloads / f"{name}_invalid.json").read_text())
+            validate((payloads / f"{REFERENCED_STANDARD_INVALID.get(name, name)}_invalid.json").read_text())
 
 
 @pytest.mark.parametrize("backend", REFERENCED_STANDARD_BACKENDS)
@@ -515,7 +478,6 @@ def test_referenced_standard_generation(
 def test_nullvalue_enum_backends(backend: DataModelType, strict: bool, entrypoint: str, output_file: Path) -> None:
     """Preserve enum names and backend null handling without claiming ProtoJSON serialization."""
     path = DATA_PATH / "protobuf_referenced_standard/nullvalue.proto"
-    expected = f"referenced_standard/nullvalue_{backend.name}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=path,
@@ -527,8 +489,6 @@ def test_nullvalue_enum_backends(backend: DataModelType, strict: bool, entrypoin
                 backend.value,
                 *(["--strict-refs"] if strict else []),
             ],
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     else:
         run_generate_file_and_assert(
@@ -538,8 +498,6 @@ def test_nullvalue_enum_backends(backend: DataModelType, strict: bool, entrypoin
             strict_refs=strict,
             output_model_type=backend,
             disable_timestamp=True,
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     payloads = DATA_PATH / "payloads/protobuf_referenced_standard"
     with _generated_model(output_file, f"nullvalue_{backend.name}_{entrypoint}_{strict}", "Payload") as model:
@@ -565,5 +523,29 @@ def test_nullvalue_enum_backends(backend: DataModelType, strict: bool, entrypoin
         value = result["value"] if isinstance(result, dict) else result.value
         assert_output(
             json.dumps(value.value if isinstance(value, Enum) else value) + "\n",
-            EXPECTED_PROTOBUF_PATH / "referenced_standard/enum_value.txt",
+            name="enum_value",
         )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param(["--ignore-ref-siblings-by-schema-version"], id="ignore-ref-siblings"),
+        pytest.param(
+            ["--ignore-ref-siblings-by-schema-version", "--read-schema-version-per-document"], id="per-document"
+        ),
+    ],
+)
+def test_main_protobuf_enum_field_defaults_beside_ref(output_file: Path, extra_args: list[str]) -> None:
+    """Keep the ``[default = ...]`` of an enum field under --ignore-ref-siblings-by-schema-version (#6394).
+
+    The converter writes it beside the ``$ref`` to the enum, as a part of the field, so the option, which ignores the
+    keywords beside a draft 7 ``$ref``, keeps ``status = 'LEGACY_ACTIVE'`` as without it.
+    """
+    run_main_and_assert(
+        input_path=PROTOBUF_DATA_PATH / "proto2.proto",
+        output_path=output_file,
+        input_file_type="protobuf",
+        extra_args=["--schema-version", "proto2", *extra_args],
+        force_exec_validation=True,
+    )

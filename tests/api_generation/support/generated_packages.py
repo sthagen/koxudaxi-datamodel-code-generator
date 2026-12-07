@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from datamodel_code_generator import _runtime
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
 
 
 def import_generated(package: str, *, copied: bool = False) -> ModuleType:
@@ -58,7 +58,7 @@ def import_generated_codecs(package: str, root: Path) -> None:
     """Make a generated package's model codec modules importable without running its package module.
 
     The package and its runtime become bare packages over their directories, so `<package>._generated.model_bindings`
-    and `<package>.model_codecs` import against this checkout's model codec runtime.
+    imports against this checkout's model codec runtime.
     """
     _shell(package, root / package)
     _shell(f"{package}._runtime", Path(_runtime.__file__).parent)
@@ -80,7 +80,7 @@ def forget_generated(package: str) -> None:
 
 
 @contextmanager
-def generated_root(root: Path, *packages: str) -> Iterator[None]:
+def generated_root(root: Path, *packages: str) -> Generator[None, None, None]:
     """Put a generation root on the import path, then remove it and forget the packages imported from it."""
     sys.path.insert(0, str(root))
     try:

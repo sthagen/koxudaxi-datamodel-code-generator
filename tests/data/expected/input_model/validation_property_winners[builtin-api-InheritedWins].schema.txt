@@ -1,0 +1,46 @@
+{
+  "$defs": {
+    "ListWins": {
+      "properties": {
+        "first": {
+          "title": "First",
+          "type": "integer"
+        },
+        "shared": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Shared",
+          "type": "array"
+        },
+        "last": {
+          "title": "Last",
+          "type": "string"
+        }
+      },
+      "required": [
+        "first",
+        "shared",
+        "shared",
+        "last"
+      ],
+      "title": "ListWins",
+      "type": "object",
+      "x-is-base-class": true
+    }
+  },
+  "allOf": [
+    {
+      "$ref": "#/$defs/ListWins"
+    }
+  ],
+  "properties": {
+    "label": {
+      "default": "extra",
+      "title": "Label",
+      "type": "string"
+    }
+  },
+  "title": "InheritedWins",
+  "type": "object"
+}

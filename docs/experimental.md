@@ -6,25 +6,51 @@ This page lists features that are available but still experimental.
 
 | ID | Kind | Target | Since | Tracking |
 |----|------|--------|-------|----------|
+| `behavior.asyncapi-client` | behavior | `--generate-client httpx2 with --input-file-type asyncapi, and --client-asyncapi-perspective` | 0.92.0 | - |
+| `behavior.naming-hint` | behavior | `NamingHintWarning` | 0.86.0 | - |
 | `behavior.batch-generation-jobs` | behavior | `[tool.datamodel-codegen.jobs], --job, --all-jobs` | 0.72.3 | - |
 | `behavior.remote-reference-lock` | behavior | `datamodel-codegen.lock, --lockfile, --update-lock, and --locked` | 0.72.3 | - |
+| `cli-option.client-tools` | cli-option | `--client-tools functions and mcp (client-tools in [tool.datamodel-codegen], client_tools in generate())` | 0.103.0 | - |
 | `cli-option.generate-client` | cli-option | `--generate-client httpx2 and the --client-* options (and their [tool.datamodel-codegen] keys and generate() options)` | 0.84.0 | - |
 | `cli-option.generate-schema-validators` | cli-option | `--generate-schema-validators` | 0.66.1 | - |
 | `cli-option.generate-server` | cli-option | `--generate-server fastapi and the --server-* options (and their [tool.datamodel-codegen] keys and generate() options)` | 0.84.0 | - |
 | `cli-option.install-skill` | cli-option | `--install-skill, --skill-scope, and --overwrite-skill` | 0.76.0 | - |
+| `cli-option.recommend-options` | cli-option | `--recommend-options, its rule data, its candidate comparison, its JSON payload, and --generate-prompt --recommend-options with the prompt JSON field recommendation` | 0.86.0 | - |
 | `cli-option.schema-validator-type` | cli-option | `--schema-validator-type` | 0.66.1 | - |
+| `cli-option.untrusted-input` | cli-option | `--untrusted-input` | 0.92.0 | - |
 | `cli-option.use-missing-sentinel` | cli-option | `--use-missing-sentinel` | 0.66.1 | - |
 | `cli-option.use-type-alias` | cli-option | `--use-type-alias` | 0.36.0 | - |
-| `cli-option.use-type-alias-type` | cli-option | `--use-type-alias-type` | 0.71.1 | - |
-| `extra.httpx2` | extra | `datamodel-code-generator[httpx2]` | 0.71.1 | - |
-| `formatter.builtin` | formatter | `--formatters builtin` | 0.59.0 | - |
+| `cli-option.use-type-alias-type` | cli-option | `--use-type-alias-type` | 0.72.1 | - |
+| `cli-option.write-pyproject-config` | cli-option | `--write-pyproject-config, its report, and the written key of the recommend-options and pyproject-config JSON payloads` | 0.102.0 | - |
+| `extra.httpx2` | extra | `datamodel-code-generator[httpx2]` | 0.72.0 | - |
 | `input-format.asyncapi` | input-format | `--input-file-type asyncapi` | 0.59.0 | - |
 | `input-format.avro` | input-format | `--input-file-type avro` | 0.59.0 | - |
 | `input-format.mcp-tools` | input-format | `--input-file-type mcp-tools` | 0.60.0 | - |
 | `input-format.protobuf` | input-format | `--input-file-type protobuf` | 0.59.0 | - |
 | `input-format.xmlschema` | input-format | `--input-file-type xmlschema` | 0.59.0 | - |
+| `python-api.generate-dynamic-module` | python-api | `generate_dynamic_module(), DynamicModule, and register_module=True` | 0.92.0 | - |
 
 ## Details
+
+### `behavior.asyncapi-client`
+
+- **Kind:** behavior
+- **Target:** `--generate-client httpx2 with --input-file-type asyncapi, and --client-asyncapi-perspective`
+- **Since:** 0.92.0
+
+HTTPX2 client generation from AsyncAPI documents is experimental; the channels it opens and the generated package may change.
+
+Each channel of an AsyncAPI 2 or 3 document that a `ws` or `wss` server serves becomes an attribute of the client, `client.<channel>.connect(...)`, which opens the channel's WebSocket and sends and receives its messages through the generated models, and each server-sent event channel of an `http`, `https` or `sse` server, `client.<channel>.open(...)`, which receives its events. `--client-asyncapi-perspective` says whether the document describes the server (the default), whose sends the client receives on a WebSocket, or the client. A channel that uses a feature the client does not support is left out with a warning.
+
+### `behavior.naming-hint`
+
+- **Kind:** behavior
+- **Target:** `NamingHintWarning`
+- **Since:** 0.86.0
+
+The hint at --recommend-options that a command line generation shows when many class names are numbered collisions is experimental; when it is shown and its text may change.
+
+A command line generation warns with datamodel_code_generator.NamingHintWarning when at least 10 class names, and at least one in five, are numbered collisions: names the model resolver numbered because the name without the number was taken, such as Pet1 beside Pet. It is shown at most once per command and never by generate(). An explicit --naming-strategy, --model-name-map, or deprecated --parent-scoped-naming, on the command line or in pyproject.toml, --check, --diff-against, --output-format json, --disable-warnings, and the options --recommend-options refuses (--watch, --all-jobs, and more than one --job) leave it out; a filter that turns warnings into errors drops it. It never changes the generated files, the result of --check, or the exit code.
 
 ### `behavior.batch-generation-jobs`
 
@@ -46,6 +72,16 @@ Remote reference integrity locking is experimental: the lock document schema and
 
 The lock stores opaque SHA-256 request-identity digests and SHA-256 body digests, never response bodies or request values directly. Each saved display origin contains only the scheme, host, and explicit port—never a path, query, or request headers.
 
+### `cli-option.client-tools`
+
+- **Kind:** cli-option
+- **Target:** `--client-tools functions and mcp (client-tools in [tool.datamodel-codegen], client_tools in generate())`
+- **Since:** 0.103.0
+
+The tool table of a generated client and its MCP server are experimental; its tools, their names, schemas, annotations, search, and error values may change.
+
+`--client-tools functions` adds `tools.py` to a client package of Pydantic v2 models: `Toolset(client)` and `AsyncToolset(client)` hold a tool for each operation whose arguments and success results are JSON values, named by its client method, such as `pets_get_pet`. `search(query)` ranks the tools by their names, tags, routes, descriptions, and signatures, `schema(name)` gives the JSON schemas of a tool's arguments and result from the models, and `call(name, arguments)` validates the arguments as JSON through the models, calls the client's method, and returns the JSON result, or an error value that holds no header or URL, with each credential the client placed on the call's requests replaced in the result and in an error's request ID and body. The arguments are the operation's parameters and body, never a parameter at a credential's position or the request options; `read_only=True` leaves out the tools of unsafe methods. An operation left out of the tools keeps its method, and generation warns why. Under `--untrusted-input` a tool's description leaves out the operation's summary and description, and `schema(name)` leaves out the `description`, `title`, and `examples` of every JSON schema, while the models keep theirs, and the entries of `search`, `search_tools`, and `catalog()` leave out the tags. `--client-tools mcp` also adds `mcp_server.py`, which serves the tools of the asyncio client over MCP through the low-level server of the `mcp` SDK: `server(client)` returns the server, `serve(make_client)` and `python -m <package>.mcp_server` serve it on stdin and stdout. Each tool is listed with the JSON schemas `schema(name)` gives, without the output schema where it holds a pattern Python's `re` rejects, and with read-only and idempotent annotations from its HTTP method; a refused argument or a failed call is a result marked as an error, and an unknown tool a protocol error. The server looks up no credentials, and the printed requirements gain `mcp`.
+
 ### `cli-option.generate-client`
 
 - **Kind:** cli-option
@@ -54,7 +90,7 @@ The lock stores opaque SHA-256 request-identity digests and SHA-256 body digests
 
 HTTPX2 client generation from the CLI is experimental; its options and generated package may change.
 
-`--generate-client httpx2` generates the models at `--output` and a client package at `--client-output`; `--client-package` and `--client-model-package` name their import paths, and the other `--client-*` options configure the package. Like model options, they can be set in `[tool.datamodel-codegen]` of `pyproject.toml`, in its profiles, and in its jobs. `--check`, `--diff-against`, `--watch`, `--output-format json`, and the `uv add` notice on stderr work as with `--generate-server`. `generate()` takes them as `generate_client` and the `client_*` options. It needs Python 3.11 or later, both to run and as `--target-python-version`.
+`--generate-client httpx2` generates the models at `--output` and a client package at `--client-output`; `--client-package` and `--client-model-package` name their import paths, and the other `--client-*` options configure the package. Like model options, they can be set in `[tool.datamodel-codegen]` of `pyproject.toml`, in its profiles, and in its jobs. `--check`, `--diff-against`, `--watch`, `--output-format json`, and the `uv add` and next-step notice on stderr work as with `--generate-server`. `generate()` takes them as `generate_client` and the `client_*` options, and returns every generated file without an output. It needs Python 3.11 or later, both to run and as `--target-python-version`, `--use-missing-sentinel` for `pydantic_v2.dataclass` models, `--target-pydantic-version 2.14` with `--use-missing-sentinel`, and `--use-msgspec-tagged-unions` and `--use-msgspec-nullable-enum-alias` for `msgspec.Struct` models; one left unset takes that value, as with `--generate-server`.
 
 ### `cli-option.generate-schema-validators`
 
@@ -74,7 +110,7 @@ The option currently targets Pydantic v2 BaseModel output and covers selected ob
 
 FastAPI server generation from the CLI is experimental; its options and generated package may change.
 
-`--generate-server fastapi` generates the models at `--output` and a server package at `--server-output`; `--server-package` and `--server-model-package` name their import paths, and the other `--server-*` options configure the package. Like model options, they can be set in `[tool.datamodel-codegen]` of `pyproject.toml`, in its profiles, and in its jobs. `--check` compares without writing, `--diff-against` compares the files two inputs render, `--watch` regenerates after input changes, `--output-format json` uses the model generation, check, and input-diff payloads, and generation prints a `uv add` command to stderr. `generate()` takes them as `generate_server` and the `server_*` options, and returns every generated file without an output. It needs Python 3.11 or later, both to run and as `--target-python-version`.
+`--generate-server fastapi` generates the models at `--output` and a server package at `--server-output`, whose `main.py` serves the application with the implementations in the `services` package beside it; generation writes each missing module of `services` once, with stubs, and never overwrites one. `--server-package` and `--server-model-package` name their import paths, and the other `--server-*` options configure the package. Like model options, they can be set in `[tool.datamodel-codegen]` of `pyproject.toml`, in its profiles, and in its jobs. `--check` compares without writing, `--diff-against` compares the files two inputs render, `--watch` regenerates after input changes, `--output-format json` uses the model generation, check, and input-diff payloads, and generation prints a `uv add` command and the next steps to stderr. `generate()` takes them as `generate_server` and the `server_*` options, and returns every generated file without an output, writing no stubs. It needs Python 3.11 or later, both to run and as `--target-python-version`, `--use-missing-sentinel` for `pydantic_v2.dataclass` models, `--target-pydantic-version 2.14` with `--use-missing-sentinel`, and `--openapi-scopes` with `api`. A setting left unset, by the options, `pyproject.toml`, `generate()`, and the preset, takes that value, and the command line prints how to set it; one set otherwise is refused.
 
 ### `cli-option.install-skill`
 
@@ -86,6 +122,16 @@ Bundled Agent Skill installation is experimental; supported clients, scopes, and
 
 Use --install-skill with codex or claude-code. --skill-scope selects a project or user installation, and --overwrite-skill safely replaces an existing regular skill directory.
 
+### `cli-option.recommend-options`
+
+- **Kind:** cli-option
+- **Target:** `--recommend-options, its rule data, its candidate comparison, its JSON payload, and --generate-prompt --recommend-options with the prompt JSON field recommendation`
+- **Since:** 0.86.0
+
+Option recommendations are experimental; the rules, the schema signals they read, the class-name metrics, the report, and the JSON payload may change.
+
+--recommend-options reads the input schema, measures naming-relevant signals of OpenAPI, AsyncAPI, and JSON Schema documents, and prints the latest dated preset to start from with the options to add, as a command and a pyproject.toml block. Options set on the command line or in pyproject.toml are kept. When no option, key or preset sets the target Python version, it takes the lower bound of the project's requires-python (>=, ~= or == forms) and adds it to the command and the block. For schemas of up to 3000 estimated models, it also generates the candidate configurations in memory and recommends the one whose class names score best; nothing is written. With --generate-prompt, the prompt embeds the report, and its JSON output carries the recommend-options payload as recommendation.
+
 ### `cli-option.schema-validator-type`
 
 - **Kind:** cli-option
@@ -96,6 +142,16 @@ Schema-derived runtime validator backend selection is experimental and may chang
 
 The only currently implemented backend is 'pydantic-v2', which preserves the existing generated Pydantic v2 validator behavior.
 
+### `cli-option.untrusted-input`
+
+- **Kind:** cli-option
+- **Target:** `--untrusted-input`
+- **Since:** 0.92.0
+
+The untrusted input switch is experimental; the references and schema keywords it refuses may grow as new ways for a schema to read files or write code are found.
+
+With --untrusted-input (untrusted_input=True in generate() and in the GenerateConfig of the dynamic API), dcg reads no file or URL but the input, refuses x-python-type, x-python-import, customTypePath and customBasePath, Protocol Buffers input, --validation and a schema nested more than 100 levels deep or holding more than 2,000,000 objects and arrays, and implies --no-allow-remote-refs. It does not sandbox the generated code. In the tools of a generated client (--client-tools), no tool description holds the operation's summary or description, no JSON schema its descriptions, titles, or examples, and no search or catalog entry its tags.
+
 ### `cli-option.use-missing-sentinel`
 
 - **Kind:** cli-option
@@ -104,7 +160,7 @@ The only currently implemented backend is 'pydantic-v2', which preserves the exi
 
 Pydantic MISSING sentinel output is experimental because it depends on pydantic.experimental.missing_sentinel, or on pydantic.MISSING for a 2.14 target.
 
-The option requires Pydantic v2 BaseModel output and a target Pydantic version that supports the MISSING sentinel.
+The option requires Pydantic v2 BaseModel or dataclass output and a target Pydantic version that supports the MISSING sentinel. Server and client generation require it for Pydantic v2 dataclass output, and `--target-pydantic-version 2.14` with it.
 
 ### `cli-option.use-type-alias`
 
@@ -120,31 +176,31 @@ The option replaces root model classes with type aliases where possible. Pydanti
 
 - **Kind:** cli-option
 - **Target:** `--use-type-alias-type`
-- **Since:** 0.71.1
+- **Since:** 0.72.1
 
 Runtime TypeAliasType output is experimental and may change as Python typing support evolves.
 
 The option implies --use-type-alias and selects TypeAliasType for Python 3.10 and 3.11. Python 3.12 and newer continue to use native type statements.
 
+### `cli-option.write-pyproject-config`
+
+- **Kind:** cli-option
+- **Target:** `--write-pyproject-config, its report, and the written key of the recommend-options and pyproject-config JSON payloads`
+- **Since:** 0.102.0
+
+Writing the pyproject.toml table is experimental; the file it chooses, the edits it refuses, and its report may change.
+
+It writes the table --recommend-options prints into the pyproject.toml that gives the table, else into ./pyproject.toml, and the table of --generate-pyproject-config into ./pyproject.toml; a missing file is created with the table alone. Only the keys to add or change are set; the file keeps its other text, line endings and byte order mark. An edit that tomllib does not read back as exactly those keys set, such as one of an inline table or dotted keys, is refused: nothing is written and the block is printed as before. HTTP headers and query parameters are never written, and URLs are written without credentials, query and fragment.
+
 ### `extra.httpx2`
 
 - **Kind:** extra
 - **Target:** `datamodel-code-generator[httpx2]`
-- **Since:** 0.71.1
+- **Since:** 0.72.0
 
 The HTTPX2-backed HTTP client is experimental and may change as compatibility is validated.
 
 `datamodel-code-generator[http]` remains the stable HTTPX backend and is not deprecated; `datamodel-code-generator[httpx2]` is experimental. The default HTTP backend policy is auto: stable httpx is selected when its client module is installed, including when both pairs are installed, and experimental httpx2 is selected only when that module is absent. Use `--http-backend httpx2` or `HTTPBackend.HTTPX2` to require the experimental pair. Explicit selections and paired dependency errors do not fall back.
-
-### `formatter.builtin`
-
-- **Kind:** formatter
-- **Target:** `--formatters builtin`
-- **Since:** 0.59.0
-
-The internal formatter is experimental and may change as generated-output coverage is expanded.
-
-The formatter is designed for generated model modules and is not a general-purpose Python formatter.
 
 ### `input-format.asyncapi`
 
@@ -195,3 +251,13 @@ The parser generates Python models from .proto schemas; it does not provide prot
 XML Schema input support is experimental and may change as real-world usage is validated.
 
 The parser focuses on model generation from XSD documents, not full XML instance validation.
+
+### `python-api.generate-dynamic-module`
+
+- **Kind:** python-api
+- **Target:** `generate_dynamic_module(), DynamicModule, and register_module=True`
+- **Since:** 0.92.0
+
+Dynamic module generation is experimental; its parameters, the DynamicModule attributes, the schema locations it keys classes by, and the module registration rules may change.
+
+generate_dynamic_module() generates the classes like generate_dynamic_models() and also returns the class of the document itself, if it has one (None for an OpenAPI document or with skip_root_model), and the class of each schema location that becomes a class (a location written as a type alias or merged into another class has no entry). With register_module=True, it keeps the module of the classes registered in sys.modules, so that the classes and their instances pickle. generate_dynamic_models() is not experimental.

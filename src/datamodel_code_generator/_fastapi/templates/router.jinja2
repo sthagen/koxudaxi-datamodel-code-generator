@@ -9,6 +9,13 @@ def {{ builder.name }}(
 """{{ docstring }}"""
 
 {{ imports }}
+
+
+class {{ services_name }}({{ services_bases }}):
+    """The service of each router group, as the route adders read it."""
+{%- for field in services_fields %}
+    {{ field.name }}: {{ field.annotation }}
+{%- endfor %}
 {%- for route in routes %}
 
 
@@ -20,6 +27,7 @@ def {{ route.adder }}(
     {{ route.handler }} = {{ route.lookup.function }}(
         {{ route.service }}.{{ route.lookup.method }},
         {{ route.lookup.label }},
+        {{ route.lookup.keywords }},
 {%- if route.lookup.asynchronous %}
         asynchronous=True,
 {%- endif %}
@@ -33,12 +41,14 @@ def {{ route.adder }}(
 {%- for parameter in route.principal.parameters %}
         {{ parameter.name }}: {{ parameter.annotation }},
 {%- endfor %}
-    ) -> object:
+    ) -> {{ route.principal.returns }}:
         return await {{ route.principal.authenticate }}(
             {{ route.principal.requirements }},
             {{ route.principal.credentials }},
             {{ route.principal.authorize }},
+{%- if route.principal.challenge %}
             {{ route.principal.challenge }},
+{%- endif %}
         )
 {%- endif %}
 
@@ -53,6 +63,9 @@ def {{ route.adder }}(
 {%- else %}
 
     {% if route.endpoint.asynchronous %}async {% endif %}def {{ route.endpoint.name }}() -> object:
+{%- endif %}
+{%- if route.endpoint.accepted %}
+        {{ route.endpoint.record }} = {{ route.endpoint.accepted }}({{ route.endpoint.record }})
 {%- endif %}
         return {{ route.call.dispatch }}(
 {%- if route.call.arguments %}

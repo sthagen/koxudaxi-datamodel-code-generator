@@ -1,102 +1,105 @@
+# ruff: noqa: E402
 """Main module for datamodel-code-generator CLI."""
 
 from __future__ import annotations
 
+import os
 import sys
+import warnings
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext, redirect_stdout, suppress
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+
+from datamodel_code_generator import _lazy_exports
+from datamodel_code_generator._debug import enable_debug_message
+from datamodel_code_generator._facade import generate
+from datamodel_code_generator._generation import _validate_generation_path_conflicts, get_version
+from datamodel_code_generator._generation_timestamp import current_timestamp
+from datamodel_code_generator._shared_types import (
+    Error,
+    InvalidClassNameError,
+    NamingHintWarning,
+)
+from datamodel_code_generator._shared_types import Exit as Exit
+from datamodel_code_generator._url_redaction import is_url, redact_url
+from datamodel_code_generator._warning_control import quiet
+from datamodel_code_generator.enums import (
+    _PYDANTIC_MODEL_TYPES,
+    DataModelType,  # noqa: F401  # Preserve the established __main__ export.
+    InputFileType,
+    _ExitCode,
+)
+
+
+def _json_schema_path(name: str) -> str | None:
+    """Return where the command line prints the JSON Schema of a name, None for no such name, loading only its table."""
+    from datamodel_code_generator._json_output import json_schema_path  # noqa: PLC0415
+
+    return json_schema_path(name)
+
+
+def _skill_options_given(namespace: Namespace) -> bool:
+    """Return whether a parsed command gives ``--skill-scope`` or ``--overwrite-skill``, options of ``--install-skill``.
+
+    Without ``--install-skill`` the command line refuses them, so the fast paths of a parsed command step aside.
+    """
+    return namespace.skill_scope is not None or bool(namespace.overwrite_skill)
+
+
+def _print_json_schema(name: str) -> int:
+    """Print a JSON Schema on a fast path and return the exit code."""
+    from datamodel_code_generator._json_output import json_schema_text  # noqa: PLC0415
+
+    sys.stdout.write(f"{json_schema_text(name)}\n")
+    return _ExitCode.OK
+
 
 match sys.argv:
     # Fast path for --version (avoid importing heavy modules)
     case [_, "--version" | "-V"]:
-        from datamodel_code_generator import get_version
-
         sys.stdout.write(f"datamodel-codegen {get_version()}\n")
         sys.exit(0)
     # Fast path for --help (avoid importing heavy modules)
-    case [_, "--help" | "-h"]:  # pragma: no cover
+    case [_, "--help" | "-h"]:
         from datamodel_code_generator.arguments import arg_parser
 
         arg_parser.print_help()
         sys.exit(0)
+    # Fast paths for one exact JSON Schema request (avoid importing the argument parser)
+    case [_, "--output-format-json-schema", schema_output_name] if _json_schema_path(schema_output_name) == "argv":
+        sys.exit(_print_json_schema(schema_output_name))
+    case [_, schema_output_option] if (
+        schema_output_option.startswith("--output-format-json-schema=")
+        and _json_schema_path(schema_output_name := schema_output_option.partition("=")[2]) == "argv"
+    ):
+        sys.exit(_print_json_schema(schema_output_name))
 
-match sys.argv:
-    case [_, "--output-format-json-schema", schema_output_name] if schema_output_name in {
-        "config",
-        "generation",
-        "model-metadata",
-        "structured-output",
-    }:
-        pass
-    case [_, schema_output_option] if schema_output_option.startswith("--output-format-json-schema=") and (
-        schema_output_name := schema_output_option.partition("=")[2]
-    ) in {"config", "generation", "model-metadata", "structured-output"}:
-        pass
-    case _:
-        schema_output_name = None
-
-match schema_output_name:
-    case "config":
-        from datamodel_code_generator.json_config import json_config_json_schema
-
-        sys.stdout.write(f"{json_config_json_schema()}\n")
-        sys.exit(0)
-    case "generation":  # pragma: no cover
-        from datamodel_code_generator._structured_output import generation_output_json_schema
-
-        sys.stdout.write(f"{generation_output_json_schema()}\n")
-        sys.exit(0)
-    case "model-metadata":
-        from datamodel_code_generator.model_metadata import model_metadata_json_schema
-
-        sys.stdout.write(f"{model_metadata_json_schema()}\n")
-        sys.exit(0)
-    case "structured-output":  # pragma: no cover
-        from datamodel_code_generator._structured_output import structured_output_json_schema
-
-        sys.stdout.write(f"{structured_output_json_schema()}\n")
-        sys.exit(0)
-
-# Fast path for Agent Skill installation (avoid importing generation dependencies)
-if any(arg == "--install-skill" or arg.startswith("--install-skill=") for arg in sys.argv[1:]):  # pragma: no cover
+# Fast path for Agent Skill installation (avoid importing generation dependencies); --recommend-options (any
+# abbreviation starts with --rec) rejects --install-skill and runs --generate-prompt with its report in _main, so these
+# fast paths step aside
+if not any(arg.startswith("--rec") for arg in sys.argv[1:]) and any(
+    arg == "--install-skill" or arg.startswith("--install-skill=") for arg in sys.argv[1:]
+):
     from datamodel_code_generator._agent_skill_cli import run_agent_skill_installer
 
     sys.exit(run_agent_skill_installer(sys.argv[1:]))
 
-# Fast path for prompt helper outputs
-if any(
+# Fast path for prompt helper outputs; a command with the options of --install-skill, which _main refuses, steps aside
+if not any(arg.startswith("--rec") for arg in sys.argv[1:]) and any(
     arg.startswith(("--generate-prompt", "--output-format-json-schema=")) or arg == "--output-format-json-schema"
     for arg in sys.argv[1:]
 ):  # pragma: no cover
-    from datamodel_code_generator.arguments import arg_parser, namespace
+    from datamodel_code_generator.arguments import _reset_namespace, arg_parser, namespace
 
-    vars(namespace).clear()
-    namespace.no_color = False
+    _reset_namespace(namespace)
     arg_parser.parse_args(namespace=namespace)
-    if namespace.output_format_json_schema == "generate-prompt":
-        from datamodel_code_generator.prompt import generate_prompt_json_schema
-
-        sys.stdout.write(f"{generate_prompt_json_schema()}\n")
-        sys.exit(0)
-    if namespace.output_format_json_schema == "config":
-        from datamodel_code_generator.json_config import json_config_json_schema
-
-        sys.stdout.write(f"{json_config_json_schema()}\n")
-        sys.exit(0)
-    if namespace.output_format_json_schema == "generation":
-        from datamodel_code_generator._structured_output import generation_output_json_schema
-
-        sys.stdout.write(f"{generation_output_json_schema()}\n")
-        sys.exit(0)
-    if namespace.output_format_json_schema == "model-metadata":
-        from datamodel_code_generator.model_metadata import model_metadata_json_schema
-
-        sys.stdout.write(f"{model_metadata_json_schema()}\n")
-        sys.exit(0)
-    if namespace.output_format_json_schema == "structured-output":
-        from datamodel_code_generator._structured_output import structured_output_json_schema
-
-        sys.stdout.write(f"{structured_output_json_schema()}\n")
-        sys.exit(0)
-    if namespace.output_format_json_schema is None and namespace.generate_prompt is not None:
+    schema_output_name = namespace.output_format_json_schema
+    steps_aside = _skill_options_given(namespace) or namespace.write_pyproject_config
+    if not steps_aside and schema_output_name is not None and _json_schema_path(schema_output_name) != "main":
+        sys.exit(_print_json_schema(schema_output_name))
+    if not steps_aside and schema_output_name is None and namespace.generate_prompt is not None:
         from datamodel_code_generator.prompt import generate_prompt
 
         help_text = arg_parser.format_help()
@@ -104,69 +107,102 @@ if any(
         sys.stdout.write(f"{prompt_output}\n")
         sys.exit(0)
 
-import difflib
 import json
-import os
 import shlex
 import shutil
 import signal
 import tempfile
-import warnings
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import redirect_stdout, suppress
-from datetime import datetime, timezone
-from enum import Enum, IntEnum
-from functools import lru_cache
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
-from datamodel_code_generator import (
-    _SINGLE_MODULE_OUTPUT_DIRECTORY_ERROR,
-    DataModelType,
-    Error,
-    InputFileType,
-    InvalidClassNameError,
-    ReuseScope,
-    _validate_generation_path_conflicts,
-    enable_debug_message,
-    generate,
-)
 from datamodel_code_generator._cli_config import (
-    _apply_implicit_cli_config_values,
     _explicit_config_args,
+    _extra_template_data,
     _get_config_class,
     _prepare_cli_config_args,
     _RawConfigValue,
-    _template_data,
-    is_url,
 )
+from datamodel_code_generator._cli_messages import (
+    _first_conflict,
+    _invalid_class_name_message,
+    _recommend_options_conflict,
+)
+from datamodel_code_generator._config_export import EXCLUDED_CONFIG_OPTIONS as EXCLUDED_CONFIG_OPTIONS
+from datamodel_code_generator._config_export import (
+    _cli_config_values,
+    _format_pyproject_config,
+    _pyproject_config_data,
+    _shareable_values,
+    _write_pyproject_table,
+    _written_text,
+)
+from datamodel_code_generator._config_export import generate_cli_command as generate_cli_command
+from datamodel_code_generator._config_export import generate_pyproject_config as generate_pyproject_config
+from datamodel_code_generator._config_fields import JSON_FIELDS, TARGET_SELECTORS, names_file
 from datamodel_code_generator._format_types import Formatter, PythonVersion
+from datamodel_code_generator._json_output import OUTPUT_HEAD, json_schema_text, write_streamed_json
+from datamodel_code_generator._lock_plan import remote_lock_plan as _remote_lock_plan
+from datamodel_code_generator._option_names import (
+    CONFIG_TABLE,
+    GENERATE_FIELD_NAMES,
+    SENSITIVE_FIELDS,
+    TomlValue,
+    config_table,
+    field_name,
+    hyphenated,
+    option_arguments,  # noqa: F401  # Preserve the established __main__ export.
+    option_flag,
+    shell_command,
+    values_arguments,  # noqa: F401  # Preserve the established __main__ export.
+)
+from datamodel_code_generator._option_names import json_ready as _json_ready
+from datamodel_code_generator._option_stages import _run_option_stages
+from datamodel_code_generator._output_comparison import ComparisonDifference as ComparisonDifference
+from datamodel_code_generator._output_comparison import DirectoryChangedFile as DirectoryChangedFile
+from datamodel_code_generator._output_comparison import OutputComparison as OutputComparison
+from datamodel_code_generator._output_comparison import OutputComparisonOptions as OutputComparisonOptions
+from datamodel_code_generator._output_comparison import OutputComparisonPolicy as OutputComparisonPolicy
+from datamodel_code_generator._output_comparison import (
+    _compare_generated_outputs,
+    _OutputDecodeError,
+    _write_comparison_output,
+)
+from datamodel_code_generator._paths import (
+    layout_refusal,
+    names_directory,
+    output_files,
+    output_layout,
+    overlaps,
+    resolved,
+    same_file,
+    working_directory,
+)
 from datamodel_code_generator._project_config import (
-    _PYPROJECT_JSON_CONFIG_FIELDS,
     _find_datamodel_codegen_project_config_with_path,
     _get_pyproject_toml_config_with_path,
     _normalize_pyproject_config,
     _resolve_profile_extends,
     _resolve_pyproject_relative_paths,
+    _resolve_relative_paths_from,
+    names_profile,
+    profile_table_keys,
 )
-from datamodel_code_generator._url_redaction import redact_url
-from datamodel_code_generator.arguments import arg_parser, namespace
+from datamodel_code_generator._run_record import RunOptions
+from datamodel_code_generator.arguments import _reset_namespace, arg_parser, namespace
 from datamodel_code_generator.deprecations import render_deprecations, warn_deprecated
 
-
-def __getattr__(name: str) -> Any:
-    """Load the deferred config model without adding it to no-lock imports."""
-    if name == "Config":
-        return _get_config_class()
-    msg = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(msg)
+_LAZY_EXPORTS = {"Config": _get_config_class}
+__getattr__, __dir__ = _lazy_exports.module_hooks(__name__, _LAZY_EXPORTS)
 
 
 if TYPE_CHECKING:
     from argparse import Namespace
     from collections import defaultdict
+    from collections.abc import Callable
     from urllib.parse import ParseResult
 
+    from datamodel_code_generator._cli_config import Config
+    from datamodel_code_generator._config_export import _WrittenConfig
+    from datamodel_code_generator._lock_plan import RemoteLockPlan as _RemoteLockPlan
+    from datamodel_code_generator._naming_hint import NamingHint
     from datamodel_code_generator._publication import (
         PublicationAnchor as _PublicationAnchor,
     )
@@ -174,10 +210,13 @@ if TYPE_CHECKING:
         StagedFile as _StagedFile,
     )
     from datamodel_code_generator._publication import (
+        StagedOutputs as _StagedOutputs,
+    )
+    from datamodel_code_generator._publication import (
         StagingDirectory as _StagingDirectory,
     )
+    from datamodel_code_generator._recommend import Recommendation
     from datamodel_code_generator._structured_output import (
-        CheckDifferencePayload,
         CommandOutputKind,
         GeneratedFilePayload,
     )
@@ -185,53 +224,16 @@ if TYPE_CHECKING:
     from datamodel_code_generator.validators import ModelValidators
     from datamodel_code_generator.watch_dependencies import WatchDependencies
 
-    Config = cast("Any", object)
 
-# Options that should be excluded from pyproject.toml config generation
-EXCLUDED_CONFIG_OPTIONS: frozenset[str] = frozenset({
-    "check",
-    "diff_against",
-    "generate_pyproject_config",
-    "generate_cli_command",
-    "generate_prompt",
-    "ignore_pyproject",
-    "install_skill",
-    "skill_scope",
-    "overwrite_skill",
-    "profile",
-    "job",
-    "all_jobs",
-    "version",
-    "help",
-    "debug",
-    "no_color",
-    "output_format",
-    "output_format_json_schema",
-    "disable_warnings",
-    "list_deprecations",
-    "list_experimental",
-    "watch",
-    "watch_delay",
-})
-
-SENSITIVE_COMMAND_OPTIONS: frozenset[str] = frozenset({"--http-headers", "--http-query-parameters"})
+SENSITIVE_COMMAND_OPTIONS: frozenset[str] = frozenset(map(option_flag, SENSITIVE_FIELDS))
 REDACTED_COMMAND_ARGUMENT = "<redacted>"
 BATCH_UNSAFE_CLI_FIELDS: frozenset[str] = frozenset({"input", "input_model", "output", "url"})
 BATCH_COMMAND_ONLY_CONFIG_FIELDS: frozenset[str] = frozenset({"list_deprecations", "list_experimental"})
-BATCH_CONFIG_CONTEXT_FIELDS: frozenset[str] = frozenset({"use_annotated", "use_specialized_enum"})
 BATCH_OUTER_CONFIG_FIELDS: frozenset[str] = frozenset({"watch", "watch_delay"})
+_NAMING_FIELDS: frozenset[str] = frozenset({"model_name_map", "naming_strategy", "parent_scoped_naming"})
 
 
-class Exit(IntEnum):
-    """Exit reasons."""
-
-    OK = 0
-    DIFF = 1
-    ERROR = 2
-    KeyboardInterrupt = 3
-
-
-def sig_int_handler(_: int, __: Any) -> None:  # pragma: no cover
+def sig_int_handler(_: int, __: Any) -> None:
     """Handle SIGINT signal gracefully."""
     sys.exit(Exit.OK)
 
@@ -270,16 +272,16 @@ def _redact_command_args(args: Sequence[str]) -> list[str]:
 
 
 def _command_header(args: Sequence[str]) -> str:
-    return shlex.join(["datamodel-codegen", *_redact_command_args(args)])
+    return shell_command(_redact_command_args(args))
 
 
 signal.signal(signal.SIGINT, sig_int_handler)
 
 
-def _get_black() -> Any:
-    from datamodel_code_generator.format import _get_black as get_black  # noqa: PLC0415
+def _unsupported_black_message(python_version: PythonVersion) -> str:
+    from datamodel_code_generator.format import unsupported_black_message  # noqa: PLC0415
 
-    return get_black()
+    return unsupported_black_message(python_version)
 
 
 def is_supported_in_black(python_version: PythonVersion) -> bool:
@@ -293,10 +295,7 @@ def _create_config(
     pyproject_config: Mapping[str, Any],
     cli_config_args: Mapping[str, _RawConfigValue],
 ) -> Config:
-    """Create the final CLI config while preserving pyproject/CLI validation order.
-
-    The config keeps the text or path each JSON option was given as: a JSON file is the base of the paths it names.
-    """
+    """Create the final CLI config while preserving pyproject/CLI validation order."""
     config_class = _get_config_class()
     if pyproject_config:
         from argparse import Namespace as ArgNamespace  # noqa: PLC0415
@@ -305,68 +304,51 @@ def _create_config(
         config.merge_args(ArgNamespace(**cli_config_args))
     else:
         config = config_class.model_validate(_prepare_cli_config_args(cli_config_args))
-    config._json_sources = {  # noqa: SLF001
-        name: value
-        for name in _PYPROJECT_JSON_CONFIG_FIELDS
-        if isinstance(value := cli_config_args.get(name, pyproject_config.get(name)), str | Path)
-    }
     return config
 
 
-def _apply_preset(
+def _run_cli_option_stages(
     config: Config,
-    pyproject_config: Mapping[str, _RawConfigValue],
-    cli_config_args: Mapping[str, _RawConfigValue],
-) -> None:
-    """Apply the selected preset to the final CLI/pyproject config."""
-    preset_from_cli = "preset" in cli_config_args
-    if preset_from_cli:
-        preset_value = cli_config_args["preset"]
-        if not isinstance(preset_value, str):  # pragma: no cover
-            msg = f"--preset must be a string, got {preset_value!r}"
-            raise Error(msg)
-        preset_name = preset_value
-    else:
-        preset_name = config.preset
-    if preset_name is None:
-        return
+    record: RunOptions,
+    stages: tuple[Literal["preset", "implied-target", "implied-model"], ...],
+    checks: Mapping[Any, Callable[[Config, Mapping[str, Any]], object]] | None = None,
+) -> Config:
+    """Return a config with the values option stages of the command line give it, carrying the record of the run.
 
-    explicit_fields = set(cli_config_args) if preset_from_cli else set(pyproject_config) | set(cli_config_args)
-    explicit_fields.discard("preset")
+    The record of what the stages gave replaces the one the config carried: on the copy the stages made, or on the
+    config itself when no value changed. No record is ever written. `--disable-warnings` silences the warnings of
+    the stages, which run before the run installs its filter (`_apply_model_run_options`).
+    """
+    with quiet() if config.disable_warnings else nullcontext():
+        config, record = _run_option_stages(config, record, stages, checks)
+    config._run_options = record  # noqa: SLF001
+    return config
 
-    from datamodel_code_generator.preset import (  # noqa: PLC0415
-        PresetContext,
-        PresetError,
-        resolve_preset_config_updates,
+
+def _resolve_cli_config(record: RunOptions) -> Config:
+    """Create the config of a run with its preset and implied values, checking what only the merged values decide.
+
+    The command line's row of `_run_option_stages`, with the relation rows of stage `cli-after-preset` after its
+    implied values. The record is the arguments and the pyproject.toml values of the run, built before any of them
+    is validated; the config that comes back carries it.
+    """
+    from datamodel_code_generator._option_rules import check_option_relations  # noqa: PLC0415
+
+    return _run_cli_option_stages(
+        _create_config(record.pyproject, record.arguments),
+        record,
+        ("preset", "implied-model"),
+        {"implied-model": lambda config, _: check_option_relations("cli-after-preset", config)},
     )
 
-    try:
-        preset_config = resolve_preset_config_updates(
-            preset_name,
-            context=PresetContext(
-                input_file_type=config.input_file_type,
-                output_model_type=config.output_model_type,
-                target_python_version=config.target_python_version,
-            ),
-            use_annotated=config.use_annotated,
-            explicit_fields=explicit_fields,
-        )
-    except PresetError as e:
-        raise Error(str(e)) from e
 
-    if preset_config.target_python_version is not None:
-        config.target_python_version = preset_config.target_python_version
+def _imply_target_settings(config: Config) -> Config:
+    """Return a config with the model settings its target needs that neither a source nor a preset gave.
 
-    for item in preset_config.items:
-        setattr(config, item.field_name, item.applied_value)
-
-    if preset_config.force_field_constraints:
-        config.field_constraints = True
-
-
-def _validate_final_config(config: Config) -> None:
-    """Validate invariants that depend on CLI, pyproject, and preset merging."""
-    config.validate_original_field_name_delimiter()
+    The late stage of the command line's row of `_run_option_stages`, after the checks of the target's options; the
+    record of the config that comes back names the settings the target set.
+    """
+    return _run_cli_option_stages(config, config._run_options, ("implied-target",))  # noqa: SLF001
 
 
 class JobPlan(NamedTuple):
@@ -374,9 +356,6 @@ class JobPlan(NamedTuple):
 
     name: str
     config: Config
-    pyproject_context: dict[str, Any]
-    raw_config: dict[str, Any]
-    cli_config_args: dict[str, _RawConfigValue]
     pyproject_path: Path
     resolved_output_root: Path | None
     resolved_output_parent: Path | None
@@ -394,51 +373,18 @@ class BatchPlan(NamedTuple):
 
 
 class _StagedJobPlan(NamedTuple):
-    """One batch job with its generated artifacts redirected to staging."""
+    """One batch job with its generated artifacts redirected to staging, a check or target job with none."""
 
     plan: JobPlan
     config: Config
-    output: Path | None
-    staged_output: Path | None
-    resolved_output_root: Path | None
-    model_metadata: Path | None
-    staged_model_metadata: Path | None
-    resolved_model_metadata_root: Path | None
-    output_anchor: _PublicationAnchor | None
-    model_metadata_anchor: _PublicationAnchor | None
+    staging: _StagedOutputs | None
     staging_contexts: tuple[tempfile.TemporaryDirectory[str], ...]
     targets: list[Any] | None = None
 
-
-class _RemoteLockPlan(NamedTuple):
-    """The effective remote-lock policy for one resolved generation config."""
-
-    path: Path
-    canonical_path: Path
-    literal_path: Path
-    policy: Literal["inactive", "verify", "locked", "update"]
-
     @property
-    def active(self) -> bool:
-        return self.policy != "inactive"
-
-
-def _remote_lock_plan(config: Config, pyproject_path: Path | None) -> _RemoteLockPlan:
-    """Resolve the project-relative default lock path without importing lock machinery."""
-    default_parent = pyproject_path.parent if pyproject_path is not None else Path.cwd()
-    path = config.lockfile or default_parent / "datamodel-codegen.lock"
-    literal_path = Path(os.path.abspath(path.expanduser()))  # noqa: PTH100
-    canonical_path = literal_path.resolve(strict=False)
-    policy: Literal["inactive", "verify", "locked", "update"]
-    if config.update_lock:
-        policy = "update"
-    elif config.locked:
-        policy = "locked"
-    elif canonical_path.is_file():
-        policy = "verify"
-    else:
-        policy = "inactive"
-    return _RemoteLockPlan(canonical_path, canonical_path, literal_path, policy)
+    def output(self) -> Path | None:
+        """Return the output that the job publishes from its staging."""
+        return None if self.staging is None or self.staging.output is None else self.staging.output.target
 
 
 def _watch_remote_lock_setup(
@@ -453,20 +399,26 @@ def _watch_remote_lock_setup(
     if config.watch and watch_dependencies is not None:
         if bound_plan is None:
             (lock_plan,), intent = watch_dependencies._apply_remote_lock_plans((lock_plan,))  # noqa: SLF001
-        watch_dependencies.add_file(lock_plan.canonical_path)
-        if lock_plan.policy == "update":
-            watch_dependencies.exclude_file(lock_plan.canonical_path)
+        _watch_lock_files(watch_dependencies, (lock_plan,))
     return lock_plan, intent
 
 
-def _paths_alias_or_overlap(first: Path, second: Path) -> bool:
-    """Treat hard links and parent/child artifacts as one unsafe publication target."""
-    return _paths_overlap_or_samefile(first, second)
+def _watch_lock_files(dependencies: WatchDependencies, plans: Iterable[_RemoteLockPlan]) -> None:
+    """Watch the lock file of each plan, except one the run updates itself."""
+    for plan in plans:
+        dependencies.add_file(plan.canonical_path)
+        if plan.policy == "update":
+            dependencies.exclude_file(plan.canonical_path)
 
 
-def _is_read_only_remote_lock_policy(policy: _RemoteLockPlan) -> bool:
-    """Return whether a lock policy never replaces the lock artifact."""
-    return policy.policy in {"verify", "locked"}
+def _settle_remote_lock_intent(dependencies: WatchDependencies | None, intent: set[Path] | None, result: Exit) -> Exit:
+    """Commit the lock intent of a successful watched run, retaining failed verified candidates for recovery."""
+    if intent is not None and dependencies is not None:
+        if result is Exit.OK:
+            dependencies._commit_remote_lock_intent(intent)  # noqa: SLF001
+        else:
+            dependencies._merge_remote_lock_intent(intent)  # noqa: SLF001
+    return result
 
 
 def _validate_remote_lock_policies(
@@ -478,9 +430,7 @@ def _validate_remote_lock_policies(
             if first_plan.canonical_path == second_plan.canonical_path:
                 if not first_plan.active and not second_plan.active:
                     continue
-                both_read_only = _is_read_only_remote_lock_policy(first_plan) and _is_read_only_remote_lock_policy(
-                    second_plan
-                )
+                both_read_only = first_plan.read_only and second_plan.read_only
                 if first_plan.literal_path != second_plan.literal_path and not both_read_only:
                     msg = (
                         f"Remote lock paths for '{first_name}' and '{second_name}' are aliases with ambiguous "
@@ -494,7 +444,7 @@ def _validate_remote_lock_policies(
                     )
                     raise Error(msg)
                 continue
-            if _paths_alias_or_overlap(first_plan.canonical_path, second_plan.canonical_path):
+            if _paths_overlap_or_samefile(first_plan.canonical_path, second_plan.canonical_path):
                 msg = (
                     f"Remote lock paths for '{first_name}' and '{second_name}' overlap: "
                     f"{first_plan.canonical_path} and {second_plan.canonical_path}"
@@ -502,26 +452,38 @@ def _validate_remote_lock_policies(
                 raise Error(msg)
 
 
+def _config_artifacts(
+    config: Config, *, sources: bool = True, roots: tuple[Path | None, Path | None] | None = None
+) -> Iterator[tuple[str, Path]]:
+    """Yield the kind and resolved path of what a run of the config writes: its output, target output, model metadata.
+
+    With ``sources``, what it reads that a remote lock must not overlap comes first: its input path and diff input.
+    ``roots`` are the planned output and model metadata roots that replace the two paths resolved from the config.
+    """
+    output, metadata = roots or (config.output, config.emit_model_metadata)
+    read = (("input", config.input if isinstance(config.input, Path) else None), ("diff input", config.diff_against))
+    for kind, path in (
+        *(read if sources else ()),
+        ("output", output),
+        _target_output(config) or ("target output", None),
+        ("model metadata", metadata),
+    ):
+        if path is not None:
+            yield kind, path if roots and kind in {"output", "model metadata"} else resolved(path)
+
+
 def _validate_remote_lock_artifacts(
     planned_entries: Sequence[tuple[tuple[str, Config, Path | None], _RemoteLockPlan]],
 ) -> None:
     """Reject locks that overlap any source or generated artifact."""
-    artifacts: list[tuple[str, str, Path]] = []
-    for (name, config, _), _plan in planned_entries:
-        for kind, path in (
-            ("input", config.input if isinstance(config.input, Path) else None),
-            ("diff input", config.diff_against),
-            ("output", config.output),
-            _target_output(config) or ("target output", None),
-            ("model metadata", config.emit_model_metadata),
-        ):
-            if path is not None:
-                artifacts.append((name, kind, path.expanduser().resolve(strict=False)))
+    artifacts = [
+        (name, kind, path) for (name, config, _), _ in planned_entries for kind, path in _config_artifacts(config)
+    ]
     for (name, _, _), plan in planned_entries:
         if not plan.active:
             continue
         for artifact_name, artifact_kind, artifact_path in artifacts:
-            if not _paths_alias_or_overlap(plan.canonical_path, artifact_path):
+            if not _paths_overlap_or_samefile(plan.canonical_path, artifact_path):
                 continue
             if (
                 artifact_kind == "input"
@@ -570,13 +532,14 @@ class _RemoteLockTransaction:
     ) -> _RemoteLockTransaction | None:
         """Preflight and lazily open one collector per canonical effective lock path."""
         plans = tuple(plans)
-        if len(entries) != len(plans):  # pragma: no cover - all callers create plans from entries
-            msg = "Remote lock plan count does not match its generation entries"
-            raise Error(msg)
         if not any(plan.active for plan in plans):
             return None
         _validate_remote_lock_preflight(entries, plans)
-        from datamodel_code_generator.remote_lock import RemoteLockError, RemoteReferenceLock  # noqa: PLC0415
+        from datamodel_code_generator.remote_lock import (  # noqa: PLC0415
+            RemoteLockError,
+            RemoteReferenceLock,
+            _open_lock_staging,
+        )
 
         collectors: dict[Path, Any] = {}
         anchors: dict[Path, _PublicationAnchor] = {}
@@ -591,31 +554,16 @@ class _RemoteLockTransaction:
                 if not plan.active or plan.canonical_path in collectors:
                     continue
                 collectors[plan.canonical_path] = RemoteReferenceLock.open(
-                    plan.path,
-                    update=plan.policy == "update",
-                    locked=plan.policy in {"verify", "locked"},
+                    plan.canonical_path, update=plan.policy == "update", locked=plan.read_only
                 )
                 if plan.canonical_path in publishable_paths:
-                    from datamodel_code_generator._publication import (  # noqa: PLC0415
-                        StagingDirectory,
-                        publication_anchor,
-                    )
-
-                    anchor = publication_anchor(plan.canonical_path.parent)
-                    anchors[plan.canonical_path] = anchor
-                    staging_contexts[plan.canonical_path] = StagingDirectory.create(
-                        anchor,
-                        prefix=".datamodel-codegen-lock-",
+                    anchors[plan.canonical_path], staging_contexts[plan.canonical_path] = _open_lock_staging(
+                        plan.canonical_path.parent
                     )
         except (OSError, RemoteLockError) as exc:
-            from datamodel_code_generator._publication import close_anchor  # noqa: PLC0415
+            from datamodel_code_generator._publication import release_all  # noqa: PLC0415
 
-            for context in staging_contexts.values():
-                with suppress(OSError):
-                    context.cleanup()
-            for anchor in anchors.values():
-                with suppress(OSError):
-                    close_anchor(anchor)
+            release_all((*staging_contexts.values(), *anchors.values()))
             raise Error(str(exc)) from exc
         return cls(collectors, anchors, staging_contexts, publishable_paths)
 
@@ -625,14 +573,14 @@ class _RemoteLockTransaction:
 
     def staged_files(self) -> tuple[_StagedFile, ...]:
         """Stage each updating lock once for the common publication journal."""
+        from datamodel_code_generator.remote_lock import _staged_lock  # noqa: PLC0415
+
         files: list[_StagedFile] = []
         try:
             for path, collector in self._collectors.items():
                 if path not in self._publishable_paths:
                     continue
-                staging_context = self._staging_contexts[path]
-                staged_file = cast("_StagedFile", collector.stage(staging_context))
-                files.append(staged_file._replace(anchor=self._anchors[path]))
+                files.append(_staged_lock(collector, self._staging_contexts[path], self._anchors[path]))
         except Exception as exc:
             with suppress(OSError):
                 self.discard()
@@ -662,23 +610,14 @@ class _RemoteLockTransaction:
 
     def _close_anchors(self) -> None:
         """Release private staging and update-only destination handles exactly once."""
-        from datamodel_code_generator._publication import close_anchor  # noqa: PLC0415
+        from datamodel_code_generator._publication import release_all  # noqa: PLC0415
 
-        cleanup_error: OSError | None = None
-        for context in self._staging_contexts.values():
-            try:
-                context.cleanup()
-            except OSError as exc:  # noqa: PERF203 - every anchor must be released before reporting failure
-                cleanup_error = cleanup_error or exc
+        cleanup_errors = release_all(self._staging_contexts.values())
         self._staging_contexts.clear()
-        for anchor in self._anchors.values():
-            try:
-                close_anchor(anchor)
-            except OSError as exc:  # noqa: PERF203 - every anchor must be released before reporting failure
-                cleanup_error = cleanup_error or exc
+        cleanup_errors += release_all(self._anchors.values())
         self._anchors.clear()
-        if cleanup_error is not None:
-            raise cleanup_error
+        if cleanup_errors:
+            raise cleanup_errors[0]
 
 
 class _UnresolvedRemoteLocks:
@@ -691,7 +630,7 @@ _UNRESOLVED_REMOTE_LOCKS = _UnresolvedRemoteLocks()
 def _validate_job_watch_settings(name: str, config: Mapping[str, Any]) -> None:
     """Keep the persistent scheduler outside profile and job configs."""
     if fields := BATCH_OUTER_CONFIG_FIELDS & _normalize_pyproject_config(config).keys():
-        options = ", ".join(f"--{field.replace('_', '-')}" for field in sorted(fields))
+        options = ", ".join(option_flag(field) for field in sorted(fields))
         msg = (
             f"{options} cannot be used in Job '{name}'; define watch settings at the CLI "
             "or [tool.datamodel-codegen] base level"
@@ -699,7 +638,7 @@ def _validate_job_watch_settings(name: str, config: Mapping[str, Any]) -> None:
         raise Error(msg)
 
 
-def _get_job_config(  # noqa: PLR0913
+def _get_job_config(
     *,
     name: str,
     job: Mapping[str, Any],
@@ -718,12 +657,10 @@ def _get_job_config(  # noqa: PLR0913
         raise Error(msg)
 
     resolved_config = dict(base_config)
-    if profile_name is not None:
-        if profile_name not in profiles:
-            available = list(profiles.keys()) if profiles else "none"
-            msg = f"Profile '{profile_name}' not found for job '{name}'. Available profiles: {available}"
-            raise Error(msg)
-        resolved_profile = _resolve_profile_extends(profiles, profile_name)
+    if names_profile(profile_name):
+        resolved_profile = _resolve_profile_extends(
+            profiles, profile_name, missing=f"Profile '{profile_name}' not found for job '{name}'"
+        )
         _validate_job_watch_settings(name, resolved_profile)
         resolved_config.update(resolved_profile)
 
@@ -749,51 +686,25 @@ def _get_job_config(  # noqa: PLR0913
     ):
         msg = f"Job '{name}' contains a null path character"
         raise ValueError(msg)
-    config = _create_config(normalized_config, cli_config_args)
-    _apply_preset(config, normalized_config, cli_config_args)
-    _apply_implicit_cli_config_values(config, normalized_config, cli_config_args)
-    _validate_final_config(config)
+    config = _resolve_cli_config(RunOptions(pyproject=normalized_config, arguments=cli_config_args))
     if command_only_fields := [
         field_name for field_name in sorted(BATCH_COMMAND_ONLY_CONFIG_FIELDS) if getattr(config, field_name)
     ]:
-        options = ", ".join(f"--{field_name.replace('_', '-')}" for field_name in command_only_fields)
+        options = ", ".join(option_flag(field_name) for field_name in command_only_fields)
         msg = f"Job '{name}' cannot use {options}; jobs must generate code"
         raise Error(msg)
 
-    context = {key: normalized_config[key] for key in BATCH_CONFIG_CONTEXT_FIELDS if key in normalized_config}
-    return JobPlan(
-        name=name,
-        config=config,
-        pyproject_context=context,
-        raw_config=normalized_config,
-        cli_config_args=dict(cli_config_args),
-        pyproject_path=pyproject_path,
-        resolved_output_root=cast("Path", config.output).expanduser().resolve(strict=False),
-        resolved_output_parent=cast("Path", config.output).expanduser().parent.resolve(strict=False),
-        resolved_model_metadata_root=(
-            config.emit_model_metadata.expanduser().resolve(strict=False)
-            if config.emit_model_metadata is not None
-            else None
-        ),
-        resolved_model_metadata_parent=(
-            config.emit_model_metadata.expanduser().parent.resolve(strict=False)
-            if config.emit_model_metadata is not None
-            else None
-        ),
-    )
+    from datamodel_code_generator._publication import artifact_roots  # noqa: PLC0415
 
-
-def _paths_overlap(first: Path, second: Path) -> bool:
-    """Return whether two output artifacts share a path or ancestor."""
-    return first == second or first in second.parents or second in first.parents
+    return JobPlan(name, config, pyproject_path, *artifact_roots(config.output, config.emit_model_metadata))
 
 
 def _paths_overlap_or_samefile(first: Path, second: Path) -> bool:
     """Return whether paths overlap or existing files refer to the same inode."""
-    if _paths_overlap(first, second):
+    if overlaps(first, second):
         return True
     try:
-        return first.exists() and second.exists() and first.samefile(second)
+        return same_file(first, second)
     except OSError:  # pragma: no cover - a raced path is handled by generation or publication
         return False
 
@@ -811,22 +722,17 @@ def _preflight_job_plans(plans: Sequence[JobPlan]) -> None:
     target_jobs = {plan.name for plan in plans if _selected_target(plan.config) is not None}
     for plan in plans:
         config = plan.config
-        if config.output is None:  # pragma: no cover - guarded by the TOML validation above
-            msg = f"Job '{plan.name}' cannot write to stdout"
-            raise Error(msg)
         if not isinstance(config.input, Path) or not config.input.exists():
             msg = f"Job '{plan.name}' input does not exist: {config.input}"
             raise Error(msg)
         _validate_generation_path_conflicts(config.input, config.output, config.emit_model_metadata)
-        inputs.append((plan.name, config.input.expanduser().resolve()))
-        artifacts.append((plan.name, "output", cast("Path", plan.resolved_output_root)))
-        if (target := _target_output(config)) is not None:
-            artifacts.append((plan.name, target[0], target[1].expanduser().resolve(strict=False)))
-        if (model_metadata := config.emit_model_metadata) is not None:
-            if plan.resolved_model_metadata_root is None:  # pragma: no cover - set when metadata is configured
-                msg = f"Job '{plan.name}' cannot resolve model metadata output: {model_metadata}"
-                raise Error(msg)
-            artifacts.append((plan.name, "model metadata", plan.resolved_model_metadata_root))
+        inputs.append((plan.name, resolved(config.input)))
+        artifacts.extend(
+            (plan.name, kind, path)
+            for kind, path in _config_artifacts(
+                config, sources=False, roots=(plan.resolved_output_root, plan.resolved_model_metadata_root)
+            )
+        )
 
     for index, first_artifact in enumerate(artifacts):
         first_job, first_kind, first_path = first_artifact
@@ -883,15 +789,11 @@ def _batch_outer_settings(
 ) -> tuple[bool, float]:
     """Resolve scheduler-only settings without adding them to inner jobs."""
     values = {
-        **{
-            key.replace("-", "_"): value
-            for key, value in tool_config.items()
-            if key.replace("-", "_") in BATCH_OUTER_CONFIG_FIELDS
-        },
+        **{name: value for key, value in tool_config.items() if (name := field_name(key)) in BATCH_OUTER_CONFIG_FIELDS},
         **{key: value for key, value in cli_config_args.items() if key in BATCH_OUTER_CONFIG_FIELDS},
     }
     if not values:
-        return False, 0.5
+        return (fields := _get_config_class().model_fields)["watch"].default, fields["watch_delay"].default
     outer_config = _get_config_class().model_validate(values)
     return outer_config.watch, outer_config.watch_delay
 
@@ -912,8 +814,8 @@ def _selected_jobs(args: Namespace, jobs: Mapping[Any, Any]) -> frozenset[Any]:
 def _record_raw_batch_watch_dependencies(args: Namespace, dependencies: WatchDependencies) -> None:
     """Keep the latest invalid batch plan observable until it can be replanned."""
     try:
-        project_config = _find_datamodel_codegen_project_config_with_path(Path.cwd())
-    except (OSError, ValueError):
+        project_config = _find_datamodel_codegen_project_config_with_path(working_directory())
+    except (Error, OSError):
         return
     if project_config is None:
         return
@@ -945,7 +847,7 @@ def _record_raw_profile_dependencies(
     seen_profiles: set[str],
 ) -> None:
     """Collect one raw profile chain without reproducing validation failures."""
-    if profile_name in seen_profiles:
+    if not names_profile(profile_name) or profile_name in seen_profiles:
         return
     seen_profiles.add(profile_name)
     profile = profiles.get(profile_name)
@@ -963,16 +865,21 @@ def _record_raw_profile_dependencies(
 def _record_raw_job_config_dependencies(
     config: Mapping[Any, Any], base_path: Path, dependencies: WatchDependencies
 ) -> None:
-    """Register raw local inputs and JSON option files for failed-plan recovery."""
-    from datamodel_code_generator.watch_dependencies import _JSON_CONFIG_FIELDS  # noqa: PLC0415
+    """Register raw local inputs and JSON option files for failed-plan recovery.
 
+    Each value is read as the planned job reads it, by ``_resolve_relative_paths_from``: ``~`` expands, a path field is
+    relative to the pyproject.toml directory, the JSON files of model options stay relative to the working directory,
+    and inline JSON is a value, not a file unless a file of that name exists (``names_file``). Only lexical, as the plan
+    may have failed before it read any file; a ``~user`` that names no user is left unwatched.
+    """
     for raw_name, raw_value in config.items():
-        if not isinstance(raw_name, str) or raw_name.replace("-", "_") not in (_JSON_CONFIG_FIELDS | {"input"}):
+        if not isinstance(raw_name, str) or (name := field_name(raw_name)) not in (JSON_FIELDS | {"input"}):
             continue
-        if not isinstance(raw_value, str | Path):
+        if not names_file(name, raw_value):
             continue
-        path = Path(raw_value)
-        dependencies.add_recovery_file(path if path.is_absolute() else base_path / path)
+        with suppress(Error):
+            path = _resolve_relative_paths_from({name: raw_value}, base_path)[name]
+            dependencies.add_recovery_file(Path(path))
 
 
 def _plan_jobs_unchecked(args: Namespace) -> BatchPlan:
@@ -980,7 +887,7 @@ def _plan_jobs_unchecked(args: Namespace) -> BatchPlan:
     if args.ignore_pyproject:
         msg = "--ignore-pyproject cannot be used with --job or --all-jobs"
         raise Error(msg)
-    if args.profile:
+    if names_profile(args.profile):
         msg = "--profile cannot be used with --job or --all-jobs; set profile in each job instead"
         raise Error(msg)
     if args.generate_cli_command:
@@ -993,17 +900,17 @@ def _plan_jobs_unchecked(args: Namespace) -> BatchPlan:
         if getattr(args, field_name, None) is not None
     ]
     if command_only_cli_options:
-        options = ", ".join(f"--{field_name.replace('_', '-')}" for field_name in command_only_cli_options)
+        options = ", ".join(option_flag(field_name) for field_name in command_only_cli_options)
         msg = f"{options} cannot be used with --job or --all-jobs; jobs must generate code"
         raise Error(msg)
 
     cli_config_args = _explicit_config_args(args)
     if unsafe_fields := BATCH_UNSAFE_CLI_FIELDS & cli_config_args.keys():
-        options = ", ".join(f"--{field.replace('_', '-')}" for field in sorted(unsafe_fields))
+        options = ", ".join(option_flag(field) for field in sorted(unsafe_fields))
         msg = f"{options} cannot be used with --job or --all-jobs; define it in each job"
         raise Error(msg)
 
-    project_config = _find_datamodel_codegen_project_config_with_path(Path.cwd())
+    project_config = _find_datamodel_codegen_project_config_with_path(working_directory())
     if project_config is None:
         msg = "No [tool.datamodel-codegen] section found in pyproject.toml"
         raise Error(msg)
@@ -1021,11 +928,11 @@ def _plan_jobs_unchecked(args: Namespace) -> BatchPlan:
     base_config = {
         key: value
         for key, value in tool_config.items()
-        if key not in {"jobs", "profiles"} and key.replace("-", "_") not in BATCH_OUTER_CONFIG_FIELDS
+        if key not in {"jobs", "profiles"} and field_name(key) not in BATCH_OUTER_CONFIG_FIELDS
     }
     watch, watch_delay = _batch_outer_settings(tool_config, cli_config_args)
-    for field_name in BATCH_OUTER_CONFIG_FIELDS:
-        cli_config_args.pop(field_name, None)
+    for field in BATCH_OUTER_CONFIG_FIELDS:
+        cli_config_args.pop(field, None)
 
     plans: list[JobPlan] = []
     for name, job in jobs.items():
@@ -1049,389 +956,8 @@ def _plan_jobs_unchecked(args: Namespace) -> BatchPlan:
     return BatchPlan(tuple(plans), watch, watch_delay, pyproject_path)
 
 
-TomlValue: TypeAlias = str | bool | int | float | list["TomlValue"] | tuple["TomlValue", ...]
-
-
-def _json_ready(value: Any) -> Any:
-    from pydantic import BaseModel  # noqa: PLC0415
-
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, Path):
-        return value.as_posix()
-    if isinstance(value, BaseModel):
-        return value.model_dump(mode="json", exclude_none=True)
-    if isinstance(value, tuple | list):
-        return [_json_ready(item) for item in value]
-    if isinstance(value, Mapping):
-        return {str(key): _json_ready(item) for key, item in value.items()}
-    return value
-
-
-def _pyproject_toml_value(key: str, value: object) -> TomlValue:
-    from datamodel_code_generator.json_config import JsonConfigSpecs  # noqa: PLC0415
-
-    if key not in JsonConfigSpecs.by_field_name or not isinstance(value, Mapping):
-        return cast("TomlValue", value)
-    return _compact_json(value)
-
-
-def _compact_json(value: Mapping[str, Any]) -> str:
-    """Serialize a mapping option as the compact JSON text its CLI option accepts."""
-    return json.dumps(_json_ready(value), ensure_ascii=False, separators=(",", ":"))
-
-
-def _format_toml_value(value: TomlValue) -> str:
-    """Format a Python value as a TOML value string."""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, int | float):
-        return str(value)
-    formatted_items = [_format_toml_value(item) for item in value]
-    return f"[{', '.join(formatted_items)}]"
-
-
-def _pyproject_config_data(args: Namespace) -> dict[str, TomlValue]:
-    """Return pyproject.toml configuration data from CLI arguments."""
-    config_data: dict[str, TomlValue] = {}
-    args_dict: dict[str, object] = vars(args)
-    for key, value in sorted(args_dict.items()):
-        if value is None:
-            continue
-        if key in EXCLUDED_CONFIG_OPTIONS:
-            continue
-
-        config_data[key.replace("_", "-")] = _pyproject_toml_value(key, value)
-    return config_data
-
-
-def _format_pyproject_config(config_data: Mapping[str, TomlValue]) -> str:
-    lines: list[str] = ["[tool.datamodel-codegen]"]
-    for key, value in config_data.items():
-        lines.append(f"{key} = {_format_toml_value(value)}")
-    return "\n".join(lines) + "\n"
-
-
-def generate_pyproject_config(args: Namespace) -> str:
-    """Generate pyproject.toml [tool.datamodel-codegen] section from CLI arguments."""
-    return _format_pyproject_config(_pyproject_config_data(args))
-
-
-def _normalize_line_endings(text: str) -> str:
-    """Normalize line endings to LF for cross-platform comparison."""
-    return text.replace("\r\n", "\n")
-
-
-class _OutputDecodeError(UnicodeError):
-    """An existing output file that the configured encoding cannot decode."""
-
-    def __init__(self, path: Path, error: UnicodeError) -> None:
-        super().__init__(str(error))
-        self.path = path
-
-
-def _read_existing_output(path: Path, encoding: str) -> str:
-    """Read an existing output file with LF line endings, naming it when the encoding cannot decode it."""
-    try:
-        return _normalize_line_endings(path.read_text(encoding=encoding))
-    except UnicodeError as e:
-        raise _OutputDecodeError(path, e) from e
-
-
-class OutputComparisonOptions(NamedTuple):
-    """Formatting context for a generated-output comparison."""
-
-    is_directory_output: bool
-    input_diff: bool = False
-    single_file_display_path: str | None = None
-    directory_display_path: str | None = None
-
-    def directory_file_path(self, path: Path) -> str:
-        """Qualify a directory entry when comparing several output roots; a single-module output keeps its own name."""
-        if not path.parts and self.single_file_display_path is not None:
-            return self.single_file_display_path
-        return (path if self.directory_display_path is None else Path(self.directory_display_path) / path).as_posix()
-
-    @property
-    def fromfile_suffix(self) -> str:
-        """Return the unified-diff label suffix for the baseline output."""
-        return " (baseline input)" if self.input_diff else ""
-
-    @property
-    def tofile_suffix(self) -> str:
-        """Return the unified-diff label suffix for the current output."""
-        return " (current input)" if self.input_diff else " (expected)"
-
-
-OutputComparisonPolicy: TypeAlias = tuple[
-    Literal["added", "missing"],
-    str,
-    str,
-    Literal["extra", "removed"],
-    str,
-]
-
-
-def _output_comparison_policy(*, input_diff: bool) -> OutputComparisonPolicy:
-    """Return shared missing and extra reporting values for one comparison."""
-    if input_diff:
-        missing_message_suffix = "generated only from current input"
-        return (
-            "added",
-            missing_message_suffix,
-            missing_message_suffix,
-            "removed",
-            "generated only from baseline input",
-        )
-    return (
-        "missing",
-        "should be generated",
-        "file does not exist but should be generated",
-        "extra",
-        "no longer generated",
-    )
-
-
-def _compare_single_file(
-    generated_path: Path,
-    actual_path: Path,
-    encoding: str,
-    comparison: OutputComparisonOptions,
-) -> tuple[bool, list[str]]:
-    """Compare generated file content with existing file.
-
-    Returns:
-        Tuple of (has_differences, diff_lines)
-        - has_differences: True if files differ
-        - diff_lines: List of diff lines for output
-    """
-    generated_content = _normalize_line_endings(generated_path.read_text(encoding=encoding))
-
-    display_path = comparison.single_file_display_path or actual_path.as_posix()
-    actual_content = _read_existing_output(actual_path, encoding)
-
-    if generated_content == actual_content:
-        return False, []
-
-    diff_lines = list(
-        difflib.unified_diff(
-            actual_content.splitlines(keepends=True),
-            generated_content.splitlines(keepends=True),
-            fromfile=f"{display_path}{comparison.fromfile_suffix}",
-            tofile=f"{display_path}{comparison.tofile_suffix}",
-        )
-    )
-    return True, diff_lines
-
-
-class DirectoryChangedFile(NamedTuple):
-    """One changed file found while comparing generated and existing directories."""
-
-    path: str
-    diff_lines: list[str]
-
-
-def _compare_directories(
-    generated_dir: Path,
-    actual_dir: Path,
-    encoding: str,
-    comparison: OutputComparisonOptions,
-) -> tuple[list[DirectoryChangedFile], list[str], list[str]]:
-    """Compare generated directory with existing directory.
-
-    Two inputs can generate a single-module file at the directory path: it is compared as the file at that path.
-    """
-    changed_files: list[DirectoryChangedFile] = []
-
-    generated_files = {path.relative_to(generated_dir) for path in generated_dir.rglob("*.py")}
-
-    actual_files: set[Path] = set()
-    if actual_dir.exists():
-        for path in actual_dir.rglob("*.py"):
-            if "__pycache__" not in path.parts:
-                actual_files.add(path.relative_to(actual_dir))
-
-    if comparison.input_diff:
-        for files, output in ((generated_files, generated_dir), (actual_files, actual_dir)):
-            if not files and output.is_file():
-                files.add(Path())
-
-    missing_files = [comparison.directory_file_path(rel_path) for rel_path in sorted(generated_files - actual_files)]
-    extra_files = [comparison.directory_file_path(rel_path) for rel_path in sorted(actual_files - generated_files)]
-
-    for rel_path in sorted(generated_files & actual_files):
-        generated_content = _normalize_line_endings((generated_dir / rel_path).read_text(encoding=encoding))
-        actual_content = _read_existing_output(actual_dir / rel_path, encoding)
-        if generated_content != actual_content:
-            changed_files.append(
-                DirectoryChangedFile(
-                    path=(display_path := comparison.directory_file_path(rel_path)),
-                    diff_lines=list(
-                        difflib.unified_diff(
-                            actual_content.splitlines(keepends=True),
-                            generated_content.splitlines(keepends=True),
-                            fromfile=f"{display_path}{comparison.fromfile_suffix}",
-                            tofile=f"{display_path}{comparison.tofile_suffix}",
-                        )
-                    ),
-                )
-            )
-
-    return changed_files, missing_files, extra_files
-
-
-class OutputComparison(NamedTuple):
-    """Generated-file differences shared by --check and --diff-against."""
-
-    differences: list[CheckDifferencePayload]
-    content: str
-
-
-def _compare_generated_single_file(
-    generated_output: Path,
-    actual_output: Path,
-    encoding: str,
-    comparison: OutputComparisonOptions,
-) -> OutputComparison:
-    """Build one single-file comparison report."""
-    from datamodel_code_generator._structured_output import CheckDifferencePayload  # noqa: PLC0415
-
-    path = comparison.single_file_display_path or actual_output.as_posix()
-    if (actual_exists := actual_output.exists()) != generated_output.exists():
-        missing_kind, _, single_file_missing_message_suffix, extra_kind, extra_message_suffix = (
-            _output_comparison_policy(input_diff=comparison.input_diff)
-        )
-        kind, message_suffix = (
-            (extra_kind, extra_message_suffix) if actual_exists else (missing_kind, single_file_missing_message_suffix)
-        )
-        message = f"{kind.upper()}: {path} ({message_suffix})"
-        return OutputComparison(
-            differences=[CheckDifferencePayload(kind=kind, path=path, message=message)],
-            content=f"{message}\n" if comparison.input_diff else message,
-        )
-
-    diff_found, diff_lines = (
-        _compare_single_file(generated_output, actual_output, encoding, comparison) if actual_exists else (False, [])
-    )
-    if not diff_found:
-        return OutputComparison(differences=[], content="")
-
-    diff_text = "".join(diff_lines)
-    return OutputComparison(
-        differences=[CheckDifferencePayload(kind="changed", path=path, diff=diff_text)], content=diff_text
-    )
-
-
-def _compare_generated_directories(
-    generated_output: Path,
-    actual_output: Path,
-    encoding: str,
-    comparison: OutputComparisonOptions,
-) -> OutputComparison:
-    """Build one directory manifest comparison report."""
-    from datamodel_code_generator._structured_output import CheckDifferencePayload  # noqa: PLC0415
-
-    differences: list[CheckDifferencePayload] = []
-    content_parts: list[str] = []
-    changed_files, missing_files, extra_files = _compare_directories(
-        generated_output,
-        actual_output,
-        encoding,
-        comparison,
-    )
-    missing_kind, missing_message_suffix, _, extra_kind, extra_message_suffix = _output_comparison_policy(
-        input_diff=comparison.input_diff
-    )
-    for changed_file in changed_files:
-        diff_text = "".join(changed_file.diff_lines)
-        differences.append(CheckDifferencePayload(kind="changed", path=changed_file.path, diff=diff_text))
-        content_parts.append(diff_text)
-    for missing in missing_files:
-        message = f"{missing_kind.upper()}: {missing} ({missing_message_suffix})"
-        differences.append(CheckDifferencePayload(kind=missing_kind, path=missing, message=message))
-        content_parts.append(f"{message}\n")
-    for extra in extra_files:
-        message = f"{extra_kind.upper()}: {extra} ({extra_message_suffix})"
-        differences.append(CheckDifferencePayload(kind=extra_kind, path=extra, message=message))
-        content_parts.append(f"{message}\n")
-    return OutputComparison(differences=differences, content="".join(content_parts))
-
-
-def _compare_generated_outputs(
-    generated_output: Path,
-    actual_output: Path,
-    encoding: str,
-    comparison: OutputComparisonOptions,
-) -> OutputComparison:
-    """Compare formatted generated output without retaining full file manifests in memory."""
-    if comparison.is_directory_output:
-        return _compare_generated_directories(generated_output, actual_output, encoding, comparison)
-    return _compare_generated_single_file(generated_output, actual_output, encoding, comparison)
-
-
-def _format_cli_value(value: str | list[str]) -> str:
-    """Format a value for CLI argument."""
-    if isinstance(value, list):
-        return " ".join(f'"{v}"' if " " in v else v for v in value)
-    return f'"{value}"' if " " in value else value
-
-
-def _format_cli_mapping(key: str, value: Mapping[str, Any]) -> str:
-    """Format a pyproject table as the argument its CLI option accepts."""
-    if key == "external_ref_mapping":
-        return " ".join(shlex.quote(f"{path}={package}") for path, package in value.items())
-    return shlex.quote(_compact_json(value))
-
-
-@lru_cache(maxsize=1)
-def _negative_boolean_options() -> dict[str, str]:
-    """Index parser-defined negative flags only when command generation needs them."""
-    from argparse import BooleanOptionalAction  # noqa: PLC0415
-
-    negative_options: dict[str, str] = {}
-    for action in arg_parser._actions:  # noqa: SLF001
-        if not isinstance(action, BooleanOptionalAction):
-            continue
-        for option in action.option_strings:
-            if option.startswith("--no-"):
-                negative_options[action.dest] = option
-    return negative_options
-
-
-def generate_cli_command(config: dict[str, TomlValue]) -> str:
-    """Generate CLI command from pyproject.toml configuration."""
-    parts: list[str] = ["datamodel-codegen"]
-
-    for key, value in sorted(config.items()):
-        if key in EXCLUDED_CONFIG_OPTIONS:
-            continue
-
-        cli_key = key.replace("_", "-")
-
-        if isinstance(value, bool):
-            if value:
-                parts.append(f"--{cli_key}")
-            elif negative_option := _negative_boolean_options().get(key):
-                parts.append(negative_option)
-        elif isinstance(value, list):
-            parts.extend((f"--{cli_key}", _format_cli_value(cast("list[str]", value))))
-        elif isinstance(value, Mapping):
-            if argument := _format_cli_mapping(key, value):
-                parts.extend((f"--{cli_key}", argument))
-        else:
-            parts.extend((f"--{cli_key}", _format_cli_value(str(value))))
-
-    return " ".join(parts)
-
-
 def _hyphenated_config_data(config: Mapping[str, Any]) -> dict[str, Any]:
-    return {key.replace("_", "-"): _json_ready(value) for key, value in sorted(config.items())}
-
-
-def _generated_module_path(module: tuple[str, ...]) -> str:
-    return Path(*module).as_posix()
+    return {key: _json_ready(value) for key, value in hyphenated(config, ordered=True).items()}
 
 
 def _generated_files_from_result(result: str | Mapping[tuple[str, ...], str]) -> list[GeneratedFilePayload]:
@@ -1440,7 +966,7 @@ def _generated_files_from_result(result: str | Mapping[tuple[str, ...], str]) ->
     if isinstance(result, str):
         return [GeneratedFilePayload(path=None, content=result)]
     return [
-        GeneratedFilePayload(path=_generated_module_path(module), content=content)
+        GeneratedFilePayload(path=Path(*module).as_posix(), content=content)
         for module, content in sorted(result.items())
     ]
 
@@ -1450,108 +976,186 @@ def _generated_files_from_output(
 ) -> list[GeneratedFilePayload]:
     from datamodel_code_generator._structured_output import GeneratedFilePayload  # noqa: PLC0415
 
-    if output.is_file():
-        return [
-            GeneratedFilePayload(
-                path=(display_output or output).name,
-                content=output.read_text(encoding=encoding),
-            )
-        ]
     return [
-        GeneratedFilePayload(path=path.relative_to(output).as_posix(), content=path.read_text(encoding=encoding))
-        for path in sorted(output.rglob("*.py"))
-        if path.is_file()
+        GeneratedFilePayload(
+            path=Path(*parts).as_posix() if parts else (display_output or output).name,
+            content=path.read_text(encoding=encoding),
+        )
+        for parts, path in output_files(output, "*.py")
     ]
-
-
-def _structured_output_path(output: Path | str | None) -> str | None:
-    if isinstance(output, Path):
-        return output.as_posix()
-    return output
 
 
 def _generation_output_json(files: list[GeneratedFilePayload], output: Path | str | None = None) -> str:
     from datamodel_code_generator._structured_output import generation_output_json  # noqa: PLC0415
 
-    return generation_output_json(files, output=_structured_output_path(output))
+    return generation_output_json(files, output=output.as_posix() if isinstance(output, Path) else output)
 
 
-def _command_output_json(
-    kind: CommandOutputKind,
-    content: str,
-    *,
-    config: dict[str, Any] | None = None,
-    items: list[dict[str, Any]] | None = None,
-    arguments: list[str] | None = None,
-) -> str:
-    from datamodel_code_generator._structured_output import command_output_json  # noqa: PLC0415
+def _cli_arguments(config: Mapping[str, TomlValue]) -> list[str]:
+    """Return the CLI arguments for configuration values keyed by field name, as an argument list."""
+    from datamodel_code_generator.cli_options import _values_arguments  # noqa: PLC0415
 
-    return command_output_json(kind, content, config=config, items=items, arguments=arguments)
+    return [str(argument) for argument in _values_arguments(sorted(config.items()))]
 
 
-def _check_output_json(
-    *,
-    success: bool,
-    content: str,
-    differences: list[CheckDifferencePayload],
-    kind: Literal["check", "input-diff"] = "check",
-) -> str:
-    from datamodel_code_generator._structured_output import check_output_json  # noqa: PLC0415
+def _recommend_lock_observer(config: Config, pyproject_path: Path | None) -> Any:
+    """Return the remote lock check for a URL input, as generation applies it; the lock is never written."""
+    plan = _remote_lock_plan(config, pyproject_path)
+    if config.url is None or not plan.active:
+        return None
+    from datamodel_code_generator.remote_lock import RemoteReferenceLock  # noqa: PLC0415
 
-    return check_output_json(success=success, content=content, differences=differences, kind=kind)
+    return RemoteReferenceLock.open(
+        plan.canonical_path, update=plan.policy == "update", locked=plan.policy == "locked"
+    ).record_response
 
 
-def _write_comparison_output(
-    comparison: OutputComparison,
-    output_format: str | None,
-    *,
-    kind: Literal["check", "input-diff"] = "check",
-) -> None:
-    """Write a common comparison report in text or structured JSON."""
-    if output_format == "json":
-        sys.stdout.write(
-            _check_output_json(
-                success=not comparison.differences,
-                content=comparison.content,
-                differences=comparison.differences,
-                kind=kind,
-            )
-            + "\n"
+def _imply_remote_refs(config: Config) -> None:
+    """Allow the remote references of a ``--url`` input unless ``--allow-remote-refs`` is given either way."""
+    if config.url and config.allow_remote_refs is None:
+        config.allow_remote_refs = True
+
+
+def _recommend_generation_config(config: Config, namespace: Namespace) -> Callable[[Mapping[str, Any]], Config]:
+    """Return a function giving the config a generation run takes for the command's config with updates applied.
+
+    The updates are applied like ``--preset`` applies its values; the rest is prepared as the command's own run with
+    its output format prepares it, to stdout or to ``--output``, which stays a virtual path that selects the layout.
+    """
+    import copy  # noqa: PLC0415
+
+    prepared: list[tuple[Config, defaultdict[str, dict[str, Any]] | None]] = []
+
+    def generation_config(updates: Mapping[str, Any]) -> Config:
+        if not prepared:
+            base = config.model_copy()
+            _imply_remote_refs(base)
+            prepared.append((base, _extra_template_data(base)))
+        base, extra_template_data = prepared[0]
+        run_config = base.model_copy()
+        for name, value in updates.items():
+            setattr(run_config, name, value)
+        run_config.repair_invalid_dotted_stdout = _repairs_invalid_dotted_stdout(
+            run_config, namespace, run_config.output
         )
-        return
-    sys.stdout.write(comparison.content)
+        return _generation_config(
+            run_config,
+            output=run_config.output,
+            extra_template_data=copy.deepcopy(extra_template_data),
+            settings_path=run_config.output,
+            **_run_values(run_config),
+        )
+
+    return generation_config
 
 
-def _generation_output_json_schema() -> str:
-    from datamodel_code_generator._structured_output import generation_output_json_schema  # noqa: PLC0415
+def _run_recommend_options(
+    args: Namespace,
+    config: Config,
+    pyproject_path: Path | None,
+    *,
+    table: tuple[str, ...] = CONFIG_TABLE,
+    selector: tuple[str, ...] = (),
+) -> Exit:
+    """Print option recommendations for the resolved configuration (experimental).
 
-    return generation_output_json_schema()
+    A server or client target is checked and its implied settings applied as for generation, so the recommendation
+    starts from the preset the target can use. With --generate-prompt, the prompt embeds the recommendation instead.
+    The project file is the pyproject.toml that gives the table, else the one in the working directory.
+    """
+    from datamodel_code_generator._recommend import RecommendRequest, recommend_options  # noqa: PLC0415
+    from datamodel_code_generator._recommend._report import (  # noqa: PLC0415
+        recommendation_payload,
+        render_json,
+        render_text,
+    )
+    from datamodel_code_generator.base_config import _selected_target, _target_options_error  # noqa: PLC0415
+    from datamodel_code_generator.remote_lock import RemoteLockError  # noqa: PLC0415
+
+    if (target := _selected_target(config)) is not None:
+        if (error := _target_options_error(config)) is not None:
+            print(f"Error: {error}", file=sys.stderr)
+            return Exit.ERROR
+        config = _imply_target_settings(config)
+
+    record: RunOptions = config._run_options  # noqa: SLF001
+    project_file = None if args.ignore_pyproject else pyproject_path or working_directory() / "pyproject.toml"
+    try:
+        recommendation = recommend_options(
+            RecommendRequest(
+                config=config,
+                explicit_fields=record.preset_explicit,
+                cli_values=_cli_config_values(args),
+                has_project_config=bool(record.pyproject),
+                preset_on_command_line="preset" in record.arguments,
+                read_stdin=sys.stdin.read,
+                generation_config=_recommend_generation_config(config, args),
+                table=table,
+                selector=selector,
+                mode=args.recommend_options if isinstance(args.recommend_options, str) else None,
+                response_observer=_recommend_lock_observer(config, pyproject_path),
+                target=None if target is None else option_flag(target[0]),
+                project_file=project_file,
+            )
+        )
+    except (Error, RemoteLockError) as e:
+        print(str(e), file=sys.stderr)
+        return Exit.ERROR
+    arguments = (
+        [*recommendation.command_selector, *_cli_arguments(recommendation.command_values)]
+        if recommendation.runnable
+        else []
+    )
+    command = shell_command(arguments) if recommendation.runnable else None
+    config_values = recommendation.config_values
+    values = None if config_values is None else hyphenated(config_values, ordered=True)
+    pyproject = None if values is None else _format_pyproject_config(values, recommendation.table)
+    content = render_text(recommendation, command=command, pyproject=pyproject)
+    written = (
+        _write_pyproject_table(project_file, recommendation.table, values)
+        if args.write_pyproject_config and project_file is not None
+        else None
+    )
+    written_payload = None if written is None else written.payload()
+    if args.generate_prompt is not None:
+        from datamodel_code_generator.prompt import generate_prompt  # noqa: PLC0415
+
+        payload = recommendation_payload(recommendation, content=content, arguments=arguments, written=written_payload)
+        print(generate_prompt(args, arg_parser.format_help(), arg_parser, recommendation=payload))
+    elif args.output_format == "json":
+        print(render_json(recommendation, content=content, arguments=arguments, written=written_payload))
+    else:
+        print(content if written is None or written.refused else _summary(recommendation, written, values), end="")
+    return _written_exit(written)
 
 
-def _model_metadata_json_schema() -> str:
-    from datamodel_code_generator.model_metadata import model_metadata_json_schema  # noqa: PLC0415
+def _summary(recommendation: Recommendation, written: _WrittenConfig, values: Mapping[str, Any] | None) -> str:
+    """Return what --write-pyproject-config wrote for a recommendation, with the command that generates next."""
+    rest = {
+        name: value
+        for name, value in recommendation.command_values.items()
+        if name not in (recommendation.config_values or {})
+    }
+    command = shell_command([*recommendation.command_selector, *_cli_arguments(rest)])
+    return f"{_written_text(written, values or {}, recommendation.notes, command)}\n"
 
-    return model_metadata_json_schema()
 
-
-def _structured_output_json_schema() -> str:
-    from datamodel_code_generator._structured_output import structured_output_json_schema  # noqa: PLC0415
-
-    return structured_output_json_schema()
+def _written_exit(written: _WrittenConfig | None) -> Exit:
+    """Return the exit of a command that may write pyproject.toml: an error, said on stderr, when it wrote nothing."""
+    if written is None or written.refused is None:
+        return Exit.OK
+    print(f"Error: nothing was written to {written.path}: {written.refused}", file=sys.stderr)
+    return Exit.ERROR
 
 
 def _copy_generated_output(generated_output: Path, actual_output: Path, *, is_directory_output: bool) -> None:
     from datamodel_code_generator._shadowed_modules import warn_shadowed_modules  # noqa: PLC0415
 
-    targets: dict[Path, Path] = {}
-    if is_directory_output:
-        targets = {
-            generated_file: actual_output / generated_file.relative_to(generated_output)
-            for generated_file in sorted(generated_output.rglob("*"))
-            if generated_file.is_file()
-        }
-    if not targets and generated_output.is_file():
-        targets = {generated_output: actual_output}
+    targets = {
+        generated_file: actual_output.joinpath(*parts)
+        for parts, generated_file in output_files(generated_output)
+        if is_directory_output or not parts
+    }
     warn_shadowed_modules(targets.values())
     for generated_file, target in targets.items():
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1585,7 +1189,7 @@ def _write_generated_result(
     return None
 
 
-def run_generate_from_config(  # noqa: PLR0913, PLR0917
+def run_generate_from_config(  # noqa: PLR0917
     config: Config,
     input_: Path | str | ParseResult | Mapping[str, Any],
     output: Path | None,
@@ -1623,7 +1227,23 @@ def run_generate_from_config(  # noqa: PLR0913, PLR0917
     )
 
 
-def _generation_config(  # noqa: PLR0913
+def _run_values(config: Config, args: Sequence[str] | None = None) -> dict[str, Any]:
+    """Return the run values a generation of the config takes from it, by keyword of ``_generation_config``.
+
+    The command header comes from the command's arguments ``args`` where the config enables it; a run without them,
+    such as a trial of ``--recommend-options``, writes none.
+    """
+    return {
+        "aliases": config.aliases,
+        "serialization_aliases": config.serialization_aliases,
+        "command_line": _command_header(args) if args is not None and config.enable_command_header else None,
+        "custom_formatters_kwargs": config.custom_formatters_kwargs,
+        "validators": config.validators,
+        "default_value_overrides": config.default_values,
+    }
+
+
+def _generation_config(
     config: Config,
     *,
     output: Path | None,
@@ -1639,9 +1259,14 @@ def _generation_config(  # noqa: PLR0913
     generation_timestamp: str | None = None,
     logical_output: Path | None = None,
 ) -> Config:
-    """Return the settings one generation runs with: the CLI config with its run values and no preset."""
+    """Return the settings one generation runs with: the CLI config with its run values and no preset.
+
+    The options ``generate()`` names differently carry their values under those names, and the run's
+    ``default_value_overrides`` replaces the one the ``default_values`` option gives.
+    """
     generation_config = config.model_copy(
         update={
+            **{GENERATE_FIELD_NAMES[option]: getattr(config, option) for option in GENERATE_FIELD_NAMES},
             "input_filename": input_filename,
             "output": output,
             "preset": None,
@@ -1649,8 +1274,6 @@ def _generation_config(  # noqa: PLR0913
             "aliases": aliases,
             "serialization_aliases": serialization_aliases,
             "command_line": command_line,
-            "apply_default_values_for_required_fields": config.use_default,
-            "force_optional_for_required_fields": config.force_optional,
             "custom_formatters_kwargs": custom_formatters_kwargs,
             "settings_path": settings_path,
             "validators": validators,
@@ -1673,46 +1296,36 @@ def _target_output(config: Config) -> tuple[str, Path] | None:
     return f"{selected[1].removesuffix('_')} output", output
 
 
-def _target_usage_errors(config: Config, namespace: Namespace) -> list[str]:
+def _target_usage_errors(config: Config) -> list[str]:
     """Return why the target options of a run cannot apply.
 
     Target keys of pyproject.toml are validated like model keys but have no effect while their target is not selected.
     """
-    from datamodel_code_generator.base_config import (  # noqa: PLC0415
-        _TARGET_SELECTORS,
-        _flag,
-        _missing_target_options,
-        _option_list,
-    )
+    from datamodel_code_generator._message_text import english_list, for_count  # noqa: PLC0415
+    from datamodel_code_generator.base_config import _selected_target, _target_options_error  # noqa: PLC0415
 
-    explicit = _explicit_config_args(namespace)
-    unselected = [(selector, prefix) for selector, prefix in _TARGET_SELECTORS if getattr(config, selector) is None]
+    arguments: Mapping[str, Any] = config._run_options.arguments  # noqa: SLF001
+    unselected = [(selector, prefix) for selector, prefix in TARGET_SELECTORS if getattr(config, selector) is None]
     given = [
         (
-            _flag(selector),
-            [_flag(field, negative=value is False) for field, value in explicit.items() if field.startswith(prefix)],
+            option_flag(selector),
+            [
+                option_flag(field, negative=value is False)
+                for field, value in arguments.items()
+                if field.startswith(prefix)
+            ],
         )
         for selector, prefix in unselected
     ]
     if errors := [
-        f"{_option_list(flags)} {'requires' if len(flags) == 1 else 'require'} {selector}"
+        f"{english_list(flags, 'and')} {for_count(len(flags), 'requires', 'require')} {selector}"
         for selector, flags in given
         if flags
     ]:
         return errors
-    return [] if (missing := _missing_target_options(config)) is None else [missing]
-
-
-def _target_lockfile(config: Config, pyproject_path: Path | None) -> Path | None:
-    """Return the remote lock file a generation target's models read or update, or None while no lock applies.
-
-    The default lock file sits next to pyproject.toml or in the working directory, so it reaches the target only
-    while a policy uses it: an update, a locked run, or an existing file to verify.
-    """
-    if config.lockfile is not None:
-        return config.lockfile
-    plan = _remote_lock_plan(config, pyproject_path)
-    return None if plan.policy == "inactive" else plan.literal_path
+    if config.input_model and (selected := _selected_target(config)) is not None:
+        return [f"{option_flag(selected[0])} cannot be used with --input-model"]
+    return [] if (problem := _target_options_error(config)) is None else [problem]
 
 
 def _target_settings(config: Config, args: Sequence[str], lockfile: Path | None) -> GenerateConfig:
@@ -1722,14 +1335,9 @@ def _target_settings(config: Config, args: Sequence[str], lockfile: Path | None)
     settings = _generation_config(
         config,
         output=config.output,
-        extra_template_data=_template_data(config),
-        aliases=config.aliases,
-        serialization_aliases=config.serialization_aliases,
-        command_line=_command_header(args) if config.enable_command_header else None,
-        custom_formatters_kwargs=config.custom_formatters_kwargs,
+        extra_template_data=_extra_template_data(config),
         settings_path=config.output,
-        validators=config.validators,
-        default_value_overrides=config.default_values,
+        **_run_values(config, args),
     )
     values = vars(settings) | {"lockfile": lockfile}
     return GenerateConfig.model_construct(**{
@@ -1737,29 +1345,28 @@ def _target_settings(config: Config, args: Sequence[str], lockfile: Path | None)
     })
 
 
-def _apply_model_run_options(config: Config, namespace: Namespace, pyproject_config: Mapping[str, Any]) -> Exit | None:
-    """Apply the checks, warnings and debug settings every generation run shares; return the exit code of a refusal."""
+def _apply_model_run_options(config: Config) -> Exit | None:
+    """Apply the checks, warnings and debug settings every generation run shares; return the exit code of a refusal.
+
+    The deprecation of the `--use-annotated` default shows where no source of the run gave the option. The relation
+    rows of stage `run-options` follow, with the record of the run.
+    """
+    record: RunOptions = config._run_options  # noqa: SLF001
     uses_black_formatter = config.formatters is None or Formatter.BLACK in config.formatters
-    if uses_black_formatter and not is_supported_in_black(config.target_python_version):  # pragma: no cover
-        print(  # noqa: T201
-            f"Installed black doesn't support Python version {config.target_python_version.value}.\n"
-            f"You have to install a newer black.\n"
-            f"Installed black version: {_get_black().__version__}",
-            file=sys.stderr,
-        )
+    if uses_black_formatter and not is_supported_in_black(config.target_python_version):
+        print(_unsupported_black_message(config.target_python_version), file=sys.stderr)
         return Exit.ERROR
 
-    if config.debug:  # pragma: no cover
+    if config.debug:
         enable_debug_message()
 
     if config.disable_warnings:
         warnings.simplefilter("ignore")
 
     if (
-        config.output_model_type in {DataModelType.PydanticV2BaseModel, DataModelType.PydanticV2Dataclass}
+        config.output_model_type in _PYDANTIC_MODEL_TYPES
         and not config.use_annotated
-        and namespace.use_annotated is None
-        and pyproject_config.get("use_annotated") is None
+        and "use_annotated" not in record.given
     ):
         warn_deprecated(
             "behavior.pydantic-v2-use-annotated-default",
@@ -1767,39 +1374,45 @@ def _apply_model_run_options(config: Config, namespace: Namespace, pyproject_con
                 "The current default (use_annotated=False) generates constrained types like "
                 "'conint(ge=1, le=365)' which are discouraged in Pydantic v2."
             ),
-            stacklevel=1,
         )
 
-    if config.reuse_scope == ReuseScope.Tree and not config.reuse_model:
-        print(  # noqa: T201
-            "Warning: --reuse-scope=tree has no effect without --reuse-model",
-            file=sys.stderr,
+    from datamodel_code_generator._option_rules import check_option_relations  # noqa: PLC0415
+
+    return Exit.ERROR if check_option_relations("run-options", config, record) else None
+
+
+def _collect_naming_hint(config: Config, namespace: Namespace) -> NamingHint | None:
+    """Collect the class names of the generation run that follows for the naming hint, unless the run silences it.
+
+    An explicit naming strategy or model name map, a check, an input diff, JSON output, and disabled warnings silence
+    the hint, and so does a command that --recommend-options refuses, such as one with --watch or --all-jobs; the
+    invocation shows it at most once.
+    """
+    from datamodel_code_generator._naming_hint import collect_class_names  # noqa: PLC0415
+
+    return collect_class_names(
+        wanted=not (
+            not _NAMING_FIELDS.isdisjoint(config._run_options.given)  # noqa: SLF001
+            or config.check
+            or config.diff_against is not None
+            or namespace.output_format == "json"
+            or config.disable_warnings
+            or _recommend_options_conflict(namespace) is not None
         )
-
-    if config.collapse_root_models_name_strategy and not config.collapse_root_models:
-        print(  # noqa: T201
-            "Error: --collapse-root-models-name-strategy requires --collapse-root-models",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-
-    if (
-        config.use_specialized_enum
-        and namespace.use_specialized_enum is not False  # CLI didn't disable it
-        and (namespace.use_specialized_enum is True or pyproject_config.get("use_specialized_enum") is True)
-        and not config.target_python_version.has_strenum
-    ):
-        print(  # noqa: T201
-            f"Error: --use-specialized-enum requires --target-python-version 3.11 or later.\n"
-            f"Current target version: {config.target_python_version.value}\n"
-            f"StrEnum is only available in Python 3.11+.",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-    return None
+    )
 
 
-def _run_target(  # noqa: PLR0913, PLR0917
+def _warn_naming_hint(hint: NamingHint | None) -> None:
+    """Point to --recommend-options when many class names of a successful generation are numbered collisions.
+
+    A filter that turns warnings into errors drops the hint instead of failing a run that succeeded.
+    """
+    if hint is not None and (message := hint.message()) is not None:
+        with suppress(NamingHintWarning):
+            warnings.warn(message, NamingHintWarning, stacklevel=2)
+
+
+def _run_target(  # noqa: PLR0917
     args: Sequence[str],
     namespace: Namespace,
     config: Config,
@@ -1807,22 +1420,35 @@ def _run_target(  # noqa: PLR0913, PLR0917
     batch: list[Any] | None = None,
     lock: Any = None,
     job: str = "",
+    *,
+    announce: bool = False,
 ) -> Exit:
     """Hand the selected generation target to its runner, which reports every diagnostic.
 
     A batch `job` plans the target into `batch` for publication with the batch, recording into the batch's lock.
+    `announce` says whether the run's notice names the settings the target set: a watch names them on its first run
+    only.
     """
     from datamodel_code_generator._target_cli import run_target  # noqa: PLC0415
 
-    return Exit(run_target(args, namespace, config, pyproject_path, batch, lock, job))
-
-
-def _staging_directory_for(target: Path) -> tempfile.TemporaryDirectory[str]:
-    """Create an on-disk staging directory on the target artifact's filesystem."""
-    staging_parent = Path(os.path.abspath(target.expanduser())).parent  # noqa: PTH100
-    while not staging_parent.exists():
-        staging_parent = staging_parent.parent
-    return tempfile.TemporaryDirectory(prefix=".datamodel-codegen-", dir=staging_parent)
+    hint = _collect_naming_hint(config, namespace)
+    result = Exit(
+        run_target(
+            args,
+            namespace,
+            config,
+            pyproject_path,
+            batch,
+            lock,
+            job,
+            announce=announce,
+            settings=_target_settings,
+            publish=_publish_target,
+        )
+    )
+    if result is Exit.OK:
+        _warn_naming_hint(hint)
+    return result
 
 
 def _stage_job_plan(plan: JobPlan) -> _StagedJobPlan:
@@ -1834,57 +1460,32 @@ def _stage_job_plan(plan: JobPlan) -> _StagedJobPlan:
     from datamodel_code_generator.base_config import _selected_target  # noqa: PLC0415
 
     if plan.config.check or _selected_target(plan.config) is not None:
-        return _StagedJobPlan(plan, plan.config, None, None, None, None, None, None, None, None, ())
+        return _StagedJobPlan(plan, plan.config, None, ())
 
-    output = plan.config.output
-    from datamodel_code_generator._publication import publication_anchor  # noqa: PLC0415
+    from datamodel_code_generator._publication import stage_outputs  # noqa: PLC0415
 
     contexts: list[tempfile.TemporaryDirectory[str]] = []
     anchors: list[_PublicationAnchor] = []
     try:
-        staged_output: Path | None = None
-        output_anchor: _PublicationAnchor | None = None
-        updates: dict[str, Path] = {}
-        if output is not None:
-            output_context = _staging_directory_for(output)
-            contexts.append(output_context)
-            staged_output = Path(output_context.name) / (output.name or "output")
-            updates["output"] = staged_output
-            output_anchor = publication_anchor(
-                cast("Path", plan.resolved_output_root)
-                if output.is_dir()
-                else cast("Path", plan.resolved_output_parent)
-            )
-            anchors.append(output_anchor)
-        model_metadata = plan.config.emit_model_metadata
-        staged_model_metadata: Path | None = None
-        model_metadata_anchor: _PublicationAnchor | None = None
-        if model_metadata is not None:
-            metadata_context = _staging_directory_for(model_metadata)
-            contexts.append(metadata_context)
-            staged_model_metadata = Path(metadata_context.name) / (model_metadata.name or "model-metadata.json")
-            updates["emit_model_metadata"] = staged_model_metadata
-            model_metadata_anchor = publication_anchor(cast("Path", plan.resolved_model_metadata_parent))
-            anchors.append(model_metadata_anchor)
-
-        staged_config = plan.config.model_copy(update=updates)
-        staged_config._logical_model_metadata = model_metadata  # noqa: SLF001
-        return _StagedJobPlan(
-            plan,
-            staged_config,
-            output,
-            staged_output,
-            plan.resolved_output_root,
-            model_metadata,
-            staged_model_metadata,
-            plan.resolved_model_metadata_root,
-            output_anchor,
-            model_metadata_anchor,
-            tuple(contexts),
+        staging = stage_outputs(
+            plan.config.output,
+            plan.config.emit_model_metadata,
+            (
+                plan.resolved_output_root,
+                plan.resolved_output_parent,
+                plan.resolved_model_metadata_root,
+                plan.resolved_model_metadata_parent,
+            ),
+            contexts,
+            anchors,
         )
+        staged_config = plan.config.model_copy(update=staging.updates)
+        staged_config._logical_model_metadata = plan.config.emit_model_metadata  # noqa: SLF001
+        return _StagedJobPlan(plan, staged_config, staging, tuple(contexts))
     except OSError as exc:
-        cleanup_errors = _cleanup_staging_resources(contexts, anchors)
-        if cleanup_error := _staging_cleanup_error(exc, cleanup_errors):
+        from datamodel_code_generator._publication import release_all  # noqa: PLC0415
+
+        if cleanup_error := _staging_cleanup_error(exc, release_all((*contexts, *anchors))):
             raise cleanup_error from exc
         raise
 
@@ -1907,42 +1508,6 @@ def _stage_job_plans(plans: Sequence[JobPlan]) -> tuple[_StagedJobPlan, ...]:
     return tuple(staged_plans)
 
 
-def _cleanup_staging_resources(
-    staging_contexts: Iterable[tempfile.TemporaryDirectory[str]],
-    anchors: Iterable[_PublicationAnchor | None],
-) -> tuple[OSError, ...]:
-    """Attempt every private staging cleanup and retain each cleanup failure."""
-    cleanup_errors = [
-        cleanup_error
-        for context in staging_contexts
-        if (cleanup_error := _cleanup_staging_context(context)) is not None
-    ]
-    cleanup_errors.extend(
-        cleanup_error for anchor in anchors if (cleanup_error := _close_staging_anchor(anchor)) is not None
-    )
-    return tuple(cleanup_errors)
-
-
-def _cleanup_staging_context(context: tempfile.TemporaryDirectory[str]) -> OSError | None:
-    """Clean one temporary directory while retaining its cleanup failure."""
-    try:
-        context.cleanup()
-    except OSError as exc:
-        return exc
-    return None
-
-
-def _close_staging_anchor(anchor: _PublicationAnchor | None) -> OSError | None:
-    """Release one directory descriptor while retaining its cleanup failure."""
-    if anchor is None or anchor.directory_fd is None:
-        return None
-    try:
-        os.close(anchor.directory_fd)
-    except OSError as exc:
-        return exc
-    return None
-
-
 def _staging_cleanup_error(primary: OSError | None, cleanup_errors: Sequence[OSError]) -> OSError | None:
     """Combine cleanup diagnostics without discarding the original staging failure."""
     if not cleanup_errors:
@@ -1955,13 +1520,19 @@ def _staging_cleanup_error(primary: OSError | None, cleanup_errors: Sequence[OSE
 
 def _cleanup_staged_job_plans(staged_plans: Sequence[_StagedJobPlan]) -> tuple[OSError, ...]:
     """Remove every private batch staging resource after a batch result is known."""
-    return _cleanup_staging_resources(
-        (context for staged_plan in staged_plans for context in staged_plan.staging_contexts),
-        (
-            anchor
-            for staged_plan in staged_plans
-            for anchor in (staged_plan.output_anchor, staged_plan.model_metadata_anchor)
-        ),
+    from datamodel_code_generator._publication import release_all  # noqa: PLC0415
+
+    return tuple(
+        release_all((
+            *(context for staged_plan in staged_plans for context in staged_plan.staging_contexts),
+            *(
+                artifact.anchor
+                for staged_plan in staged_plans
+                if staged_plan.staging is not None
+                for artifact in staged_plan.staging
+                if artifact is not None
+            ),
+        ))
     )
 
 
@@ -1981,33 +1552,7 @@ def _cleanup_job_transaction(
 
 def _staged_files(staged_plan: _StagedJobPlan) -> Iterator[_StagedFile]:
     """Return staged files paired with their final targets without removing directory extras."""
-    from datamodel_code_generator._publication import StagedFile  # noqa: PLC0415
-
-    if staged_plan.staged_output is not None and staged_plan.output is not None:
-        if staged_plan.staged_output.is_file():
-            yield StagedFile(
-                staged_plan.staged_output,
-                staged_plan.output,
-                cast("Path", staged_plan.plan.resolved_output_parent) / staged_plan.output.name,
-                staged_plan.output_anchor,
-            )
-        else:
-            for generated_file in sorted(staged_plan.staged_output.rglob("*")):
-                if generated_file.is_file():
-                    relative_path = generated_file.relative_to(staged_plan.staged_output)
-                    yield StagedFile(
-                        generated_file,
-                        staged_plan.output / relative_path,
-                        cast("Path", staged_plan.resolved_output_root) / relative_path,
-                        staged_plan.output_anchor,
-                    )
-    if staged_plan.staged_model_metadata is not None and staged_plan.model_metadata is not None:
-        yield StagedFile(
-            staged_plan.staged_model_metadata,
-            staged_plan.model_metadata,
-            cast("Path", staged_plan.plan.resolved_model_metadata_parent) / staged_plan.model_metadata.name,
-            staged_plan.model_metadata_anchor,
-        )
+    return iter(()) if staged_plan.staging is None else staged_plan.staging.files()
 
 
 def _publish_staged_files(files: Iterable[tuple[Path, Path] | _StagedFile], targets: Sequence[Any] = ()) -> None:
@@ -2037,16 +1582,16 @@ def _publish_staged_job_plans(staged_plans: Sequence[_StagedJobPlan]) -> None:
 def _validate_staged_job_plans(staged_plans: Sequence[_StagedJobPlan]) -> None:
     """Reject generated files whose concrete paths escape their preflighted output roots."""
     for staged_plan in staged_plans:
+        metadata = None if staged_plan.staging is None else staged_plan.staging.metadata
         for file in _staged_files(staged_plan):
-            concrete_target = file.target.expanduser().resolve(strict=False)
-            artifact_root = (
-                staged_plan.resolved_model_metadata_root
-                if file.staged_file == staged_plan.staged_model_metadata
-                else staged_plan.resolved_output_root
+            concrete_target = resolved(file.target)
+            artifact_root = cast(
+                "Path",
+                staged_plan.plan.resolved_model_metadata_root
+                if metadata is not None and file.staged_file == metadata.staged
+                else staged_plan.plan.resolved_output_root,
             )
-            if artifact_root is None:  # pragma: no cover - staging always records metadata roots
-                continue
-            if concrete_target != artifact_root and artifact_root not in concrete_target.parents:
+            if not concrete_target.is_relative_to(artifact_root):
                 msg = (
                     f"Job '{staged_plan.plan.name}' generated file escapes its output path: "
                     f"{file.target} resolves outside {artifact_root}"
@@ -2070,7 +1615,7 @@ def _run_jobs(
         )
         remote_locks = _RemoteLockTransaction.open(entries, remote_lock_plans)
     except Error as exc:
-        print(str(exc), file=sys.stderr)  # noqa: T201
+        print(str(exc), file=sys.stderr)
         return Exit.ERROR
     try:
         staged_plans = _stage_job_plans(plans)
@@ -2078,7 +1623,7 @@ def _run_jobs(
         if remote_locks is not None:
             with suppress(OSError):
                 remote_locks.discard()
-        print(f"Error: could not prepare batch output staging: {exc}", file=sys.stderr)  # noqa: T201
+        print(f"Error: could not prepare batch output staging: {exc}", file=sys.stderr)
         return Exit.ERROR
 
     try:
@@ -2089,11 +1634,11 @@ def _run_jobs(
                 result = _run_jobs_text(args, staged_plans, remote_locks, remote_lock_plans)
     except BaseException:
         if cleanup_error := _staging_cleanup_error(None, _cleanup_job_transaction(staged_plans, remote_locks)):
-            print(f"Error: {cleanup_error}", file=sys.stderr)  # noqa: T201
+            print(f"Error: {cleanup_error}", file=sys.stderr)
         raise
 
     if cleanup_error := _staging_cleanup_error(None, _cleanup_job_transaction(staged_plans, remote_locks)):
-        print(f"Error: {cleanup_error}", file=sys.stderr)  # noqa: T201
+        print(f"Error: {cleanup_error}", file=sys.stderr)
         return Exit.ERROR
     return result
 
@@ -2105,35 +1650,35 @@ def _run_watched_jobs(
 ) -> Exit:
     """Collect one full batch graph and publish it only with a successful cycle."""
     dependencies.configure_many(
-        (
-            plan.config,
-            {**plan.raw_config, **plan.cli_config_args},
-            plan.pyproject_path,
-        )
+        (plan.config, plan.config._run_options.merged, plan.pyproject_path)  # noqa: SLF001
         for plan in batch_plan.jobs
     )
     remote_lock_plans, remote_lock_intent = dependencies._apply_remote_lock_plans(  # noqa: SLF001
         _remote_lock_plan(job.config, job.pyproject_path) for job in batch_plan.jobs
     )
-    for plan in remote_lock_plans:
-        dependencies.add_file(plan.canonical_path)
-        if plan.policy == "update":
-            dependencies.exclude_file(plan.canonical_path)
+    _watch_lock_files(dependencies, remote_lock_plans)
     with dependencies.generation() as generation:
         result = _run_jobs(args, batch_plan.jobs, remote_lock_plans=remote_lock_plans)
         generation.failed = result is not Exit.OK
-    if result is Exit.OK:
-        dependencies._commit_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-    else:
-        dependencies._merge_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-    return result
+    return _settle_remote_lock_intent(dependencies, remote_lock_intent, result)
+
+
+def _error_with_traceback() -> Exit:
+    """Print the traceback of the exception being handled, which ends a run with the error exit."""
+    import traceback  # noqa: PLC0415
+
+    print(traceback.format_exc(), file=sys.stderr)
+    return Exit.ERROR
 
 
 def _publish_or_error(
     staged_plans: Sequence[_StagedJobPlan],
     remote_locks: _RemoteLockTransaction | None = None,
 ) -> Exit | None:
-    """Publish staged batch output, reporting an unrecoverable filesystem failure."""
+    """Publish staged batch output, reporting an unrecoverable filesystem failure.
+
+    A warning turned into an error ends the run with its traceback, as in a generation.
+    """
     try:
         _validate_staged_job_plans(staged_plans)
         if remote_locks is None:
@@ -2147,8 +1692,10 @@ def _publish_or_error(
             else:
                 _publish_staged_job_plans(staged_plans)
     except (Error, OSError) as exc:
-        print(f"Error: could not publish batch output: {exc}", file=sys.stderr)  # noqa: T201
+        print(f"Error: could not publish batch output: {exc}", file=sys.stderr)
         return Exit.ERROR
+    except Warning:
+        return _error_with_traceback()
     return None
 
 
@@ -2161,19 +1708,7 @@ def _run_jobs_text(
     """Run text-mode jobs without buffering their regular CLI output."""
     exit_code = Exit.OK
     for staged_plan, remote_lock_plan in zip(staged_plans, remote_lock_plans, strict=True):
-        result = _main(
-            args,
-            start_watch=False,
-            _batch_config=staged_plan.config,
-            _batch_pyproject_context=staged_plan.plan.pyproject_context,
-            _batch_pyproject_path=staged_plan.plan.pyproject_path,
-            _batch_original_output=staged_plan.output,
-            _batch_output_is_staged=staged_plan.staged_output is not None,
-            _batch_targets=staged_plan.targets,
-            _batch_job=staged_plan.plan.name,
-            _remote_locks=remote_locks,
-            _bound_remote_lock_plan=remote_lock_plan,
-        )
+        result = _run_staged_job(args, staged_plan, remote_locks, remote_lock_plan)
         if result is Exit.ERROR:
             return result
         if result is Exit.DIFF:
@@ -2183,16 +1718,32 @@ def _run_jobs_text(
     return exit_code
 
 
+def _run_staged_job(
+    args: Sequence[str],
+    staged_plan: _StagedJobPlan,
+    remote_locks: _RemoteLockTransaction | None,
+    remote_lock_plan: _RemoteLockPlan,
+) -> Exit:
+    """Run one batch job through the command with its staged config, recording into the batch's locks."""
+    config, watch_dependencies = _rerun_copy(staged_plan.config, None)
+    return _run_config(
+        args,
+        config,
+        staged_plan.plan.pyproject_path,
+        watch_dependencies,
+        start_watch=False,
+        _batch_original_output=staged_plan.output,
+        _batch_output_is_staged=staged_plan.output is not None,
+        _batch_targets=staged_plan.targets,
+        _batch_job=staged_plan.plan.name,
+        _remote_locks=remote_locks,
+        _bound_remote_lock_plan=remote_lock_plan,
+    )
+
+
 def _write_batch_json_spool(spool: Any) -> None:
-    """Write a batch JSON document from validated, line-delimited job payloads."""
-    sys.stdout.write('{\n  "version": 1,\n  "format": "json",\n  "kind": "batch",\n  "jobs": [')
-    for index, line in enumerate(spool):
-        if index:
-            sys.stdout.write(",")
-        sys.stdout.write("\n")
-        rendered = json.dumps(json.loads(line), indent=2, ensure_ascii=False)
-        sys.stdout.write("\n".join(f"    {rendered_line}" for rendered_line in rendered.splitlines()))
-    sys.stdout.write("\n  ]\n}\n")
+    """Write a batch JSON document from validated, line-delimited job payloads, streaming its jobs array."""
+    write_streamed_json(sys.stdout.write, {**OUTPUT_HEAD, "kind": "batch"}, "jobs", map(json.loads, spool), "ordered")
 
 
 def _run_jobs_json(
@@ -2204,7 +1755,7 @@ def _run_jobs_json(
     """Spool validated job payloads until generation and publication both succeed."""
     from pydantic import ValidationError  # noqa: PLC0415
 
-    from datamodel_code_generator._structured_output import BatchJobPayload  # noqa: PLC0415
+    from datamodel_code_generator._structured_output import BatchJobPayload, batch_job_json  # noqa: PLC0415
 
     try:
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as batch_spool:
@@ -2212,19 +1763,7 @@ def _run_jobs_json(
             for staged_plan, remote_lock_plan in zip(staged_plans, remote_lock_plans, strict=True):
                 with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
                     with redirect_stdout(output):
-                        result = _main(
-                            args,
-                            start_watch=False,
-                            _batch_config=staged_plan.config,
-                            _batch_pyproject_context=staged_plan.plan.pyproject_context,
-                            _batch_pyproject_path=staged_plan.plan.pyproject_path,
-                            _batch_original_output=staged_plan.output,
-                            _batch_output_is_staged=staged_plan.staged_output is not None,
-                            _batch_targets=staged_plan.targets,
-                            _batch_job=staged_plan.plan.name,
-                            _remote_locks=remote_locks,
-                            _bound_remote_lock_plan=remote_lock_plan,
-                        )
+                        result = _run_staged_job(args, staged_plan, remote_locks, remote_lock_plan)
                     if result is Exit.ERROR:
                         return result
                     if result is Exit.DIFF:
@@ -2233,7 +1772,7 @@ def _run_jobs_json(
                     try:
                         payload = json.load(output)
                     except json.JSONDecodeError:
-                        print(  # noqa: T201
+                        print(
                             f"Error: Job '{staged_plan.plan.name}' returned invalid JSON batch output.",
                             file=sys.stderr,
                         )
@@ -2243,19 +1782,24 @@ def _run_jobs_json(
                     except ValidationError:
                         output.seek(0)
                         raw_output = output.read().strip()
+                        from datamodel_code_generator.python_literal import stable_repr  # noqa: PLC0415
+
                         context = (
-                            f"kind {payload['kind']!r}"
+                            f"kind {stable_repr(payload['kind'])}"
                             if isinstance(payload, Mapping) and "kind" in payload
-                            else f"raw JSON {raw_output!r}"
+                            else f"raw JSON {stable_repr(raw_output)}"
                         )
-                        print(  # noqa: T201
+                        print(
                             f"Error: Job '{staged_plan.plan.name}' returned unsupported JSON batch output ({context}); "
                             "expected a generation or check payload.",
                             file=sys.stderr,
                         )
                         return Exit.ERROR
                     json.dump(
-                        job_payload.model_dump(mode="json"), batch_spool, ensure_ascii=False, separators=(",", ":")
+                        batch_job_json(job_payload),
+                        batch_spool,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
                     )
                     batch_spool.write("\n")
 
@@ -2265,39 +1809,34 @@ def _run_jobs_json(
             _write_batch_json_spool(batch_spool)
             return exit_code
     except OSError as exc:
-        print(f"Error: could not spool batch JSON output: {exc}", file=sys.stderr)  # noqa: T201
+        print(f"Error: could not spool batch JSON output: {exc}", file=sys.stderr)
         return Exit.ERROR
+
+
+def _publish_target(
+    config: Config, pyproject_path: Path | None, planned: tuple[str, object, str | None]
+) -> Exit | None:
+    """Publish the target a single run planned, with its notice, as a batch of one through the batch journal."""
+    (staged,) = _stage_job_plans((_single_job_plan(config, pyproject_path),))
+    cast("list[Any]", staged.targets).append(planned)
+    return _publish_or_error((staged,))
 
 
 def _single_job_plan(config: Config, pyproject_path: Path | None) -> JobPlan:
     """Adapt one command config to the existing staged-publication machinery."""
-    output = config.output
+    from datamodel_code_generator._publication import artifact_roots  # noqa: PLC0415
+
     return JobPlan(
-        name="command",
-        config=config,
-        pyproject_context={},
-        raw_config={},
-        cli_config_args={},
-        pyproject_path=pyproject_path or Path.cwd() / "pyproject.toml",
-        resolved_output_root=output.expanduser().resolve(strict=False) if output is not None else None,
-        resolved_output_parent=output.expanduser().parent.resolve(strict=False) if output is not None else None,
-        resolved_model_metadata_root=(
-            config.emit_model_metadata.expanduser().resolve(strict=False)
-            if config.emit_model_metadata is not None
-            else None
-        ),
-        resolved_model_metadata_parent=(
-            config.emit_model_metadata.expanduser().parent.resolve(strict=False)
-            if config.emit_model_metadata is not None
-            else None
-        ),
+        "command",
+        config,
+        pyproject_path or working_directory() / "pyproject.toml",
+        *artifact_roots(config.output, config.emit_model_metadata),
     )
 
 
-def _run_single_remote_transaction(  # noqa: PLR0913, PLR0917
+def _run_single_remote_transaction(
     args: Sequence[str],
     config: Config,
-    pyproject_config: Mapping[str, Any],
     pyproject_path: Path | None,
     remote_locks: _RemoteLockTransaction,
     remote_lock_plan: _RemoteLockPlan,
@@ -2312,60 +1851,43 @@ def _run_single_remote_transaction(  # noqa: PLR0913, PLR0917
             with redirect_stdout(stdout_spool):
                 if config.output is not None or config.emit_model_metadata is not None:
                     staged_plans = _stage_job_plans((_single_job_plan(config, pyproject_path),))
-                    staged_plan = staged_plans[0]
-                    result = _main(
-                        args,
-                        start_watch=False,
-                        dependencies=dependencies,
-                        _batch_config=staged_plan.config,
-                        _batch_pyproject_context=pyproject_config,
-                        _batch_pyproject_path=pyproject_path,
-                        _batch_original_output=staged_plan.output,
-                        _batch_output_is_staged=staged_plan.staged_output is not None,
-                        _remote_locks=remote_locks,
-                        _bound_remote_lock_plan=remote_lock_plan,
-                    )
-                else:
-                    result = _main(
-                        args,
-                        start_watch=False,
-                        dependencies=dependencies,
-                        _batch_config=config,
-                        _batch_pyproject_context=pyproject_config,
-                        _batch_pyproject_path=pyproject_path,
-                        _remote_locks=remote_locks,
-                        _bound_remote_lock_plan=remote_lock_plan,
-                    )
+                run_config, original_output, output_is_staged = (
+                    (staged_plans[0].config, staged_plans[0].output, staged_plans[0].output is not None)
+                    if staged_plans
+                    else (config, None, False)
+                )
+                rerun_config, watch_dependencies = _rerun_copy(run_config, dependencies)
+                result = _run_config(
+                    args,
+                    rerun_config,
+                    pyproject_path,
+                    watch_dependencies,
+                    start_watch=False,
+                    _batch_original_output=original_output,
+                    _batch_output_is_staged=output_is_staged,
+                    _remote_locks=remote_locks,
+                    _bound_remote_lock_plan=remote_lock_plan,
+                )
             match result:
                 case Exit.ERROR:
                     exit_code = result
-                case Exit.DIFF:
-                    stdout_spool.seek(0)
-                    shutil.copyfileobj(stdout_spool, sys.stdout)
-                    exit_code = result
-                case _ if config.check:
-                    stdout_spool.seek(0)
-                    shutil.copyfileobj(stdout_spool, sys.stdout)
-                    exit_code = Exit.OK
+                case _ if (
+                    result is not Exit.DIFF
+                    and not config.check
+                    and (publish_error := _publish_or_error(staged_plans, remote_locks)) is not None
+                ):
+                    exit_code = publish_error
                 case _:
-                    if (publish_error := _publish_or_error(staged_plans, remote_locks)) is not None:
-                        exit_code = publish_error
-                    else:
-                        stdout_spool.seek(0)
-                        shutil.copyfileobj(stdout_spool, sys.stdout)
-                        exit_code = Exit.OK
+                    stdout_spool.seek(0)
+                    shutil.copyfileobj(stdout_spool, sys.stdout)
+                    exit_code = result if result is Exit.DIFF else Exit.OK
     except OSError as exc:
-        print(f"Error: could not prepare command output staging: {exc}", file=sys.stderr)  # noqa: T201
+        print(f"Error: could not prepare command output staging: {exc}", file=sys.stderr)
         exit_code = Exit.ERROR
     finally:
-        cleanup_errors = _cleanup_staged_job_plans(staged_plans)
-        try:
-            remote_locks.discard()
-        except OSError as exc:
-            cleanup_errors += (exc,)
-        if cleanup_errors:
+        if cleanup_errors := _cleanup_job_transaction(staged_plans, remote_locks):
             cleanup_message = "; ".join(str(error) for error in cleanup_errors)
-            print(  # noqa: T201
+            print(
                 f"Error: could not clean up command transaction: {cleanup_message}",
                 file=sys.stderr,
             )
@@ -2439,7 +1961,68 @@ def _diff_against_validation_error(config: Config, namespace: Namespace) -> str 
             "Error: --diff-against cannot be used with --fail-on-multi-module-stdout",
         ),
     )
-    return next((message for is_incompatible, message in incompatible_options if is_incompatible), None)
+    return _first_conflict(incompatible_options)
+
+
+_WATCH_CHECK_CONFLICT = "--watch and --check cannot be used together"
+_WATCH_JSON_CONFLICT = "--output-format json cannot be used with --watch"
+
+
+def _generation_option_errors(config: Config, namespace: Namespace) -> list[str]:
+    """Return why the options of a generation run cannot be combined, in the order the command reports them."""
+    if check_conflict := _first_conflict((
+        (config.check and config.output is None, "--check cannot be used with stdout output (no --output specified)"),
+        (config.check and config.emit_model_metadata is not None, "--check cannot be used with --emit-model-metadata"),
+    )):
+        return [check_conflict]
+    if (target_usage := _target_usage_errors(config)) or not config.watch:
+        return target_usage
+    watch_conflict = _first_conflict((
+        (config.check, _WATCH_CHECK_CONFLICT),
+        (namespace.output_format == "json", _WATCH_JSON_CONFLICT),
+        (config.input_model, "--watch cannot be used with --input-model"),
+        (config.input is None or is_url(str(config.input)), "--watch requires --input file path (not URL or stdin)"),
+    ))
+    return [] if watch_conflict is None else [watch_conflict]
+
+
+def _print_command_output(
+    kind: CommandOutputKind, content: str, payload: Callable[[], dict[str, Any]], *, end: str = "\n"
+) -> Exit:
+    """Print the text of a command that only reports, or its structured payload with ``--output-format json``."""
+    if namespace.output_format == "json":
+        from datamodel_code_generator._structured_output import command_output_json  # noqa: PLC0415
+
+        print(command_output_json(kind, content, **payload()))
+    else:
+        print(content, end=end)
+    return Exit.OK
+
+
+def _print_registry(kind: CommandOutputKind, render: Callable[[Any], str], format_: str) -> Exit:
+    """Print a registry in the listing format, or with ``--output-format json`` its JSON entries as the items."""
+    return _print_command_output(kind, render(format_), lambda: {"items": json.loads(render("json"))}, end="")
+
+
+def _repairs_invalid_dotted_stdout(config: Config, namespace: Namespace, output: Path | None) -> bool:
+    """Return whether a run printing text to stdout repairs dotted module names it cannot print as modules."""
+    return (
+        output is None
+        and namespace.output_format != "json"
+        and namespace.fail_on_multi_module_stdout is not True
+        and config.treat_dot_as_module is None
+        and not config.strict_dotted_module_names
+        and config.module_split_mode is None
+        and not config.generate_schema_validators
+        and not config.use_generic_base_class
+        and getattr(config, "custom_class_name_generator", None) is None
+        and config.custom_template_dir is None
+        and not config.custom_formatters
+        and config.custom_file_header is None
+        and config.custom_file_header_path is None
+        and config.extra_template_data is None
+        and not config.additional_imports
+    )
 
 
 def _watch_and_regenerate(
@@ -2462,39 +2045,88 @@ def _watch_and_regenerate(
             watch_delay=watch_delay,
         )
     except Exception as e:  # noqa: BLE001
-        print(str(e), file=sys.stderr)  # noqa: T201
+        print(str(e), file=sys.stderr)
         return Exit.ERROR
 
 
-def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
-    args: Sequence[str] | None = None,
-    *,
-    start_watch: bool,
-    dependencies: WatchDependencies | None = None,
-    _batch_config: Config | None = None,
-    _batch_pyproject_context: Mapping[str, Any] | None = None,
-    _batch_pyproject_path: Path | None = None,
-    _batch_original_output: Path | None = None,
-    _batch_output_is_staged: bool = False,
-    _batch_targets: list[Any] | None = None,
-    _batch_job: str = "",
-    _remote_locks: _RemoteLockTransaction | _UnresolvedRemoteLocks | None = _UNRESOLVED_REMOTE_LOCKS,
-    _bound_remote_lock_plan: _RemoteLockPlan | None = None,
+def _main(
+    args: Sequence[str] | None = None, *, start_watch: bool, dependencies: WatchDependencies | None = None
 ) -> Exit:
-    """Execute datamodel code generation from command-line arguments."""
-    vars(namespace).clear()
-    namespace.no_color = False
+    """Execute datamodel code generation from command-line arguments.
+
+    A command that only prints (``--version``, ``--generate-prompt``, ...) and a batch of jobs end before the config of
+    the command is resolved; otherwise the config is run with the pyproject.toml it was read with and the dependencies
+    ``--watch`` watches.
+    """
+    _reset_namespace(namespace)
 
     if "_ARGCOMPLETE" in os.environ:  # pragma: no cover
         import argcomplete  # noqa: PLC0415
 
         argcomplete.autocomplete(arg_parser)
 
-    if args is None:  # pragma: no cover
+    if args is None:
         args = sys.argv[1:]
 
     arg_parser.parse_args(args, namespace=namespace)
 
+    if namespace.output_format == "json":
+        from importlib import import_module  # ruff: ignore[import-outside-top-level]
+
+        import_module("datamodel_code_generator._structured_output")
+
+    if (printed := _command_output(namespace)) is not None:
+        return printed
+    if namespace.job or namespace.all_jobs:
+        return _run_batch_command(args, start_watch=start_watch, dependencies=dependencies)
+    if isinstance(project := _command_pyproject(namespace), Exit):
+        return project
+    pyproject_config, pyproject_path = project
+
+    record = RunOptions(pyproject=pyproject_config, arguments=_explicit_config_args(namespace))
+    watch_values = record.merged
+    if dependencies is not None:
+        dependencies.stage_raw_config(watch_values)
+    try:
+        config = _resolve_cli_config(record)
+    except Exception as e:
+        from pydantic import ValidationError  # noqa: PLC0415
+
+        if not isinstance(e, Error | ValidationError):
+            raise
+        print(e if isinstance(e, Error) else f"Invalid configuration: {e}", file=sys.stderr)
+        return Exit.ERROR
+    return _run_config(
+        args, config, pyproject_path, _watch_dependencies(config, dependencies, watch_values), start_watch=start_watch
+    )
+
+
+def _command_output(namespace: Namespace) -> Exit | None:
+    """Run a command that installs a skill or prints and exits, or None for a command that generates.
+
+    Such a command installs the agent skill, prints the version, a JSON Schema, the pyproject.toml configuration of
+    the arguments or a prompt. Options it cannot take are refused first: those --recommend-options refuses, the
+    options of ``--install-skill`` without it, and ``--write-pyproject-config`` without a command that prints a table.
+    """
+    writes = namespace.write_pyproject_config
+    recommends = namespace.recommend_options is not None
+    if conflict := _first_conflict((
+        (
+            recommend_conflict := recommends and _recommend_options_conflict(namespace),
+            f"--recommend-options cannot be used with {recommend_conflict}",
+        ),
+        (
+            _skill_options_given(namespace) and namespace.install_skill is None,
+            "--skill-scope and --overwrite-skill require --install-skill",
+        ),
+        (writes and namespace.ignore_pyproject, "--write-pyproject-config cannot be used with --ignore-pyproject"),
+        (
+            writes and not namespace.generate_pyproject_config and not recommends,
+            "--write-pyproject-config requires --recommend-options or --generate-pyproject-config",
+        ),
+    )):
+        print(f"Error: {conflict}", file=sys.stderr)
+        return Exit.ERROR
     if (agent := namespace.install_skill) is not None:
         from datamodel_code_generator._agent_skill_cli import install_agent_skill_command  # noqa: PLC0415
 
@@ -2505,202 +2137,186 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
                 overwrite=namespace.overwrite_skill,
             )
         )
-    if namespace.skill_scope is not None or namespace.overwrite_skill:
-        print("Error: --skill-scope and --overwrite-skill require --install-skill", file=sys.stderr)  # noqa: T201
-        return Exit.ERROR
 
     if namespace.version:
-        from datamodel_code_generator import get_version  # noqa: PLC0415
+        print(f"datamodel-codegen {get_version()}")
+        sys.exit(Exit.OK)
 
-        print(get_version())  # noqa: T201
-        sys.exit(0)
-
-    if namespace.output_format_json_schema == "generate-prompt":
-        from datamodel_code_generator.prompt import generate_prompt_json_schema  # noqa: PLC0415
-
-        print(generate_prompt_json_schema())  # noqa: T201
-        return Exit.OK
-    if namespace.output_format_json_schema == "config":
-        from datamodel_code_generator.json_config import json_config_json_schema  # noqa: PLC0415
-
-        print(json_config_json_schema())  # noqa: T201
-        return Exit.OK
-    if namespace.output_format_json_schema == "generation":
-        print(_generation_output_json_schema())  # noqa: T201
-        return Exit.OK
-    if namespace.output_format_json_schema == "model-metadata":
-        print(_model_metadata_json_schema())  # noqa: T201
-        return Exit.OK
-    if namespace.output_format_json_schema == "structured-output":
-        print(_structured_output_json_schema())  # noqa: T201
+    if namespace.output_format_json_schema is not None:
+        print(json_schema_text(namespace.output_format_json_schema))
         return Exit.OK
 
     if namespace.generate_pyproject_config:
-        config_data = _pyproject_config_data(namespace)
-        config_output = _format_pyproject_config(config_data)
-        if namespace.output_format == "json":
-            print(  # noqa: T201
-                _command_output_json(
-                    "pyproject-config",
-                    config_output,
-                    config={"tool": {"datamodel-codegen": _json_ready(config_data)}},
-                )
-            )
-        else:
-            print(config_output)  # noqa: T201
-        return Exit.OK
+        return _print_pyproject_config(namespace)
 
-    if namespace.generate_prompt is not None:
+    if namespace.generate_prompt is not None and namespace.recommend_options is None:
         from datamodel_code_generator.prompt import generate_prompt  # noqa: PLC0415
 
         help_text = arg_parser.format_help()
         prompt_output = generate_prompt(namespace, help_text, arg_parser)
-        print(prompt_output)  # noqa: T201
+        print(prompt_output)
         return Exit.OK
+    return None
 
-    if _batch_config is None and (namespace.job or namespace.all_jobs):
-        try:
-            batch_plan = _plan_jobs(namespace)
-        except Error as e:
-            if dependencies is not None:
-                _record_raw_batch_watch_dependencies(namespace, dependencies)
-            print(str(e), file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
-        if not batch_plan.watch:
-            return _run_jobs(args, batch_plan.jobs)
-        if any(plan.config.check for plan in batch_plan.jobs):
-            print("Error: --watch and --check cannot be used together", file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
-        if namespace.output_format == "json":
-            print("Error: --output-format json cannot be used with --watch", file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
 
-        from datamodel_code_generator.watch_dependencies import WatchDependencies  # noqa: PLC0415
+def _print_pyproject_config(namespace: Namespace) -> Exit:
+    """Print the pyproject.toml table of the arguments; with --write-pyproject-config, write it to ./pyproject.toml.
 
-        watch_dependencies = dependencies or WatchDependencies()
-        result = _run_watched_jobs(args, batch_plan, watch_dependencies)
-        if result is not Exit.OK or not start_watch:
-            return result
-        return _watch_and_regenerate(
-            args,
-            batch_plan.jobs[0].config,
-            watch_dependencies,
-            watch_path=batch_plan.pyproject_path,
-            watch_delay=batch_plan.watch_delay,
-        )
+    The file is written without credentials and with URLs redacted; the report then shows what was written.
+    """
+    config_data = _pyproject_config_data(namespace)
+    content = _format_pyproject_config(config_data)
+    written = None
+    if namespace.write_pyproject_config:
+        shared, notes = _shareable_values(_cli_config_values(namespace))
+        values = hyphenated(shared)
+        written = _write_pyproject_table(working_directory() / "pyproject.toml", CONFIG_TABLE, values)
+        if written.refused is None and namespace.output_format != "json":
+            content = _written_text(written, values, notes, shell_command(()))
+    _print_command_output(
+        "pyproject-config",
+        content,
+        lambda: {
+            "config": {"tool": {"datamodel-codegen": _json_ready(config_data)}},
+            "written": None if written is None else written.payload(),
+        },
+    )
+    return _written_exit(written)
 
-    # Handle --ignore-pyproject and --profile options
-    if _batch_config is not None:
-        pyproject_config = dict(_batch_pyproject_context or {})
-        pyproject_path = _batch_pyproject_path
-    elif namespace.ignore_pyproject:
+
+def _command_pyproject(namespace: Namespace) -> Exit | tuple[Mapping[str, object], Path | None]:
+    """Return the pyproject.toml values of the command, their paths resolved, and the file that gives them.
+
+    Or the exit of ``--generate-cli-command``, which prints them as a command, or of a file that cannot be read.
+    """
+    if namespace.ignore_pyproject:
         pyproject_config: dict[str, Any] = {}
         pyproject_path = None
     else:
         try:
             pyproject_config, pyproject_path = _get_pyproject_toml_config_with_path(
-                Path.cwd(), profile=namespace.profile
+                working_directory(), profile=namespace.profile
             )
         except Error as e:
-            print(e.message, file=sys.stderr)  # noqa: T201
+            print(e.message, file=sys.stderr)
             return Exit.ERROR
 
     if namespace.generate_cli_command:
         if not pyproject_config:
-            print(  # noqa: T201
+            print(
                 "No [tool.datamodel-codegen] section found in pyproject.toml",
                 file=sys.stderr,
             )
             return Exit.ERROR
         command_output = generate_cli_command(pyproject_config)
-        if namespace.output_format == "json":
-            print(  # noqa: T201
-                _command_output_json(
-                    "cli-command",
-                    command_output,
-                    config=_hyphenated_config_data(pyproject_config),
-                    arguments=shlex.split(command_output),
-                )
-            )
-        else:
-            print(command_output)  # noqa: T201
-        return Exit.OK
-
-    pyproject_config = _resolve_pyproject_relative_paths(pyproject_config, pyproject_path)
-
-    cli_config_args: dict[str, _RawConfigValue] = {}
-    if _batch_config is not None:
-        # Generation adjusts a few Config fields while resolving templates and
-        # stdout behaviour. Each batch job therefore receives a fresh copy.
-        config = _batch_config.model_copy(deep=True)
-        merged_config_values = dict(pyproject_config)
-    else:
-        cli_config_args = _explicit_config_args(namespace)
-        merged_config_values = {**pyproject_config, **cli_config_args}
-        if dependencies is not None:
-            dependencies.stage_raw_config(merged_config_values)
-        try:
-            config = _create_config(pyproject_config, cli_config_args)
-            _apply_preset(config, pyproject_config, cli_config_args)
-            _apply_implicit_cli_config_values(config, pyproject_config, cli_config_args)
-            _validate_final_config(config)
-        except Error as e:
-            print(str(e), file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
-        except Exception as e:
-            from pydantic import ValidationError  # noqa: PLC0415
-
-            if not isinstance(e, ValidationError):
-                raise
-            print(f"Invalid configuration: {e}", file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
-
-    watch_dependencies = dependencies
-    if config.watch:
-        from datamodel_code_generator.watch_dependencies import WatchDependencies  # noqa: PLC0415
-
-        watch_dependencies = watch_dependencies or WatchDependencies()
-        watch_dependencies.configure(
-            config,
-            config_values=merged_config_values,
+        return _print_command_output(
+            "cli-command",
+            command_output,
+            lambda: {"config": _hyphenated_config_data(pyproject_config), "arguments": shlex.split(command_output)},
         )
 
-    if config.list_deprecations:
-        content = render_deprecations(cast("Any", config.list_deprecations))
-        if namespace.output_format == "json":
-            print(  # noqa: T201
-                _command_output_json(
-                    "deprecations",
-                    content,
-                    items=json.loads(render_deprecations("json")),
-                )
-            )
-        else:
-            print(content, end="")  # noqa: T201
-        return Exit.OK
+    try:
+        pyproject_config = _resolve_pyproject_relative_paths(pyproject_config, pyproject_path)
+    except Error as e:
+        print(e.message, file=sys.stderr)
+        return Exit.ERROR
+    return pyproject_config, pyproject_path
 
+
+def _run_batch_command(args: Sequence[str], *, start_watch: bool, dependencies: WatchDependencies | None) -> Exit:
+    """Run the jobs ``--job`` or ``--all-jobs`` selects, watching them where the batch sets ``watch``."""
+    try:
+        batch_plan = _plan_jobs(namespace)
+    except Error as e:
+        if dependencies is not None:
+            _record_raw_batch_watch_dependencies(namespace, dependencies)
+        print(str(e), file=sys.stderr)
+        return Exit.ERROR
+    if namespace.recommend_options is not None:
+        (job_plan,) = batch_plan.jobs
+        return _run_recommend_options(
+            namespace,
+            job_plan.config,
+            job_plan.pyproject_path,
+            table=config_table("jobs", job_plan.name),
+            selector=("--job", job_plan.name),
+        )
+    if not batch_plan.watch:
+        return _run_jobs(args, batch_plan.jobs)
+    if conflict := _first_conflict((
+        (any(plan.config.check for plan in batch_plan.jobs), _WATCH_CHECK_CONFLICT),
+        (namespace.output_format == "json", _WATCH_JSON_CONFLICT),
+    )):
+        print(f"Error: {conflict}", file=sys.stderr)
+        return Exit.ERROR
+
+    from datamodel_code_generator.watch_dependencies import WatchDependencies  # noqa: PLC0415
+
+    watch_dependencies = dependencies or WatchDependencies()
+    result = _run_watched_jobs(args, batch_plan, watch_dependencies)
+    if result is not Exit.OK or not start_watch:
+        return result
+    return _watch_and_regenerate(
+        args,
+        batch_plan.jobs[0].config,
+        watch_dependencies,
+        watch_path=batch_plan.pyproject_path,
+        watch_delay=batch_plan.watch_delay,
+    )
+
+
+def _watch_dependencies(
+    config: Config, dependencies: WatchDependencies | None, watch_values: Mapping[str, Any]
+) -> WatchDependencies | None:
+    """Return the dependencies ``--watch`` watches for the config, configured from the values it reads paths from."""
+    if not config.watch:
+        return dependencies
+    from datamodel_code_generator.watch_dependencies import WatchDependencies  # noqa: PLC0415
+
+    watch_dependencies = dependencies or WatchDependencies()
+    watch_dependencies.configure(config, config_values=watch_values)
+    return watch_dependencies
+
+
+def _rerun_copy(config: Config, dependencies: WatchDependencies | None) -> tuple[Config, WatchDependencies | None]:
+    """Return the copy of a resolved config that runs once more, as a batch job or in the transaction of a remote lock.
+
+    Generation adjusts a few fields while it resolves templates and stdout behaviour, so each run takes a copy.
+    ``--watch`` is configured again from the values the command read paths from (``RunOptions.merged``), so a path an
+    argument gives is watched, not the one pyproject.toml names.
+    """
+    copy = config.model_copy(deep=True)
+    return copy, _watch_dependencies(copy, dependencies, config._run_options.merged)  # noqa: SLF001
+
+
+def _run_config(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
+    args: Sequence[str],
+    config: Config,
+    pyproject_path: Path | None,
+    watch_dependencies: WatchDependencies | None,
+    *,
+    start_watch: bool,
+    _batch_original_output: Path | None = None,
+    _batch_output_is_staged: bool = False,
+    _batch_targets: list[Any] | None = None,
+    _batch_job: str = "",
+    _remote_locks: _RemoteLockTransaction | _UnresolvedRemoteLocks | None = _UNRESOLVED_REMOTE_LOCKS,
+    _bound_remote_lock_plan: _RemoteLockPlan | None = None,
+) -> Exit:
+    """Run a resolved config: generate, check or compare its output, then watch it where it says so."""
+    if config.list_deprecations:
+        return _print_registry("deprecations", render_deprecations, config.list_deprecations)
     if config.list_experimental:
         from datamodel_code_generator.experimental import render_experimental_features  # noqa: PLC0415
 
-        content = render_experimental_features(cast("Any", config.list_experimental))
-        if namespace.output_format == "json":
-            print(  # noqa: T201
-                _command_output_json(
-                    "experimental",
-                    content,
-                    items=json.loads(render_experimental_features("json")),
-                )
-            )
-        else:
-            print(content, end="")  # noqa: T201
-        return Exit.OK
+        return _print_registry("experimental", render_experimental_features, config.list_experimental)
 
     if diff_error := _diff_against_validation_error(config, namespace):
-        print(diff_error, file=sys.stderr)  # noqa: T201
+        print(diff_error, file=sys.stderr)
         return Exit.ERROR
 
     if not config.input and not config.url and not config.input_model and sys.stdin.isatty():
-        print(  # noqa: T201
+        print(
             "Not Found Input: require `stdin` or arguments `--input`, `--url`, or `--input-model`",
             file=sys.stderr,
         )
@@ -2708,65 +2324,35 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         return Exit.ERROR
 
     if config.input_model and (config.input or config.url):
-        print(  # noqa: T201
+        print(
             "Error: --input-model cannot be used with --input or --url",
             file=sys.stderr,
         )
         return Exit.ERROR
 
-    if config.url and config.allow_remote_refs is None:
-        config.allow_remote_refs = True
+    if namespace.recommend_options is not None:
+        return _run_recommend_options(
+            namespace,
+            config,
+            pyproject_path,
+            selector=("--profile", namespace.profile) if names_profile(namespace.profile) else (),
+            table=config_table(*profile_table_keys(namespace.profile)),
+        )
 
-    if config.check and config.output is None:
-        print(  # noqa: T201
-            "Error: --check cannot be used with stdout output (no --output specified)",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-    if config.check and config.emit_model_metadata is not None:
-        print(  # noqa: T201
-            "Error: --check cannot be used with --emit-model-metadata",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
+    _imply_remote_refs(config)
 
-    if target_usage := _target_usage_errors(config, namespace):
-        for error in target_usage:
-            print(f"Error: {error}", file=sys.stderr)  # noqa: T201
-        return Exit.ERROR
-    if config.watch and config.check:
-        print(  # noqa: T201
-            "Error: --watch and --check cannot be used together",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-
-    if config.watch and namespace.output_format == "json":
-        print(  # noqa: T201
-            "Error: --output-format json cannot be used with --watch",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-
-    if config.watch and config.input_model:
-        print(  # noqa: T201
-            "Error: --watch cannot be used with --input-model",
-            file=sys.stderr,
-        )
-        return Exit.ERROR
-
-    if config.watch and (config.input is None or is_url(str(config.input))):
-        print(  # noqa: T201
-            "Error: --watch requires --input file path (not URL or stdin)",
-            file=sys.stderr,
-        )
+    if option_errors := _generation_option_errors(config, namespace):
+        for error in option_errors:
+            print(f"Error: {error}", file=sys.stderr)
         return Exit.ERROR
 
     from datamodel_code_generator.base_config import _selected_target  # noqa: PLC0415
 
     if _selected_target(config) is not None:
-        if (refusal := _apply_model_run_options(config, namespace, pyproject_config)) is not None:
+        config = _imply_target_settings(config)
+        if (refusal := _apply_model_run_options(config)) is not None:
             return refusal
+        announce = start_watch or not config.watch
         lock = None
         if _batch_targets is None:
             try:
@@ -2774,50 +2360,39 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
                     (("command", config, pyproject_path),), (_remote_lock_plan(config, pyproject_path),)
                 )
             except Error as e:
-                print(str(e), file=sys.stderr)  # noqa: T201
+                print(str(e), file=sys.stderr)
                 return Exit.ERROR
         elif (job_locks := cast("_RemoteLockTransaction | None", _remote_locks)) is not None:
             lock = job_locks.collector_for(cast("_RemoteLockPlan", _bound_remote_lock_plan))
         if not config.watch or watch_dependencies is None:
-            return _run_target(args, namespace, config, pyproject_path, _batch_targets, lock, _batch_job)
+            return _run_target(
+                args, namespace, config, pyproject_path, _batch_targets, lock, _batch_job, announce=announce
+            )
         # A batch job never watches (watch is an outer setting), so this run owns its lock plan and its intent.
         _, remote_lock_intent = _watch_remote_lock_setup(config, pyproject_path, watch_dependencies, None)
         with watch_dependencies.generation() as generation:
-            result = _run_target(args, namespace, config, pyproject_path, _batch_targets, lock, _batch_job)
+            result = _run_target(
+                args, namespace, config, pyproject_path, _batch_targets, lock, _batch_job, announce=announce
+            )
             generation.failed = result is not Exit.OK
-        if result is Exit.OK:
-            watch_dependencies._commit_remote_lock_intent(cast("set[Path]", remote_lock_intent))  # noqa: SLF001
-        else:
-            watch_dependencies._merge_remote_lock_intent(cast("set[Path]", remote_lock_intent))  # noqa: SLF001
-        if result is not Exit.OK or not start_watch:
+        if _settle_remote_lock_intent(watch_dependencies, remote_lock_intent, result) is not Exit.OK or not start_watch:
             return result
         return _watch_and_regenerate(args, config, watch_dependencies)
 
     lock_plan, remote_lock_intent = _watch_remote_lock_setup(
         config, pyproject_path, watch_dependencies, _bound_remote_lock_plan
     )
+    finish_watch_remote_lock_intent = partial(_settle_remote_lock_intent, watch_dependencies, remote_lock_intent)
     active_lockfile = lock_plan.canonical_path if lock_plan.active else None
     remote_transaction_owner = False
     if _remote_locks is _UNRESOLVED_REMOTE_LOCKS:
         try:
             _remote_locks = _RemoteLockTransaction.open((("command", config, pyproject_path),), (lock_plan,))
         except Error as e:
-            if remote_lock_intent is not None and watch_dependencies is not None:
-                watch_dependencies._merge_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-            print(str(e), file=sys.stderr)  # noqa: T201
-            return Exit.ERROR
+            print(str(e), file=sys.stderr)
+            return finish_watch_remote_lock_intent(Exit.ERROR)
         remote_transaction_owner = _remote_locks is not None
     remote_locks = cast("_RemoteLockTransaction | None", _remote_locks)
-
-    def finish_watch_remote_lock_intent(result: Exit) -> Exit:
-        """Commit successful lock intent, retaining failed verified candidates for recovery."""
-        if remote_lock_intent is None or watch_dependencies is None:
-            return result
-        if result is Exit.OK:
-            watch_dependencies._commit_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-        else:
-            watch_dependencies._merge_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-        return result
 
     try:
         _validate_generation_path_conflicts(
@@ -2830,50 +2405,22 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         if remote_transaction_owner and remote_locks is not None:
             with suppress(OSError):
                 remote_locks.discard()
-        if remote_lock_intent is not None and watch_dependencies is not None:
-            watch_dependencies._merge_remote_lock_intent(remote_lock_intent)  # noqa: SLF001
-        print(str(e), file=sys.stderr)  # noqa: T201
-        return Exit.ERROR
+        print(str(e), file=sys.stderr)
+        return finish_watch_remote_lock_intent(Exit.ERROR)
     if remote_transaction_owner and remote_locks is not None:
-        if config.watch and start_watch:
-            result = _run_single_remote_transaction(
-                args,
-                config,
-                pyproject_config,
-                pyproject_path,
-                remote_locks,
-                lock_plan,
-                dependencies=watch_dependencies,
+        result = finish_watch_remote_lock_intent(
+            _run_single_remote_transaction(
+                args, config, pyproject_path, remote_locks, lock_plan, dependencies=watch_dependencies
             )
-            if result is not Exit.OK:
-                return finish_watch_remote_lock_intent(result)
-            finish_watch_remote_lock_intent(result)
-            return _watch_and_regenerate(args, config, watch_dependencies)
-        result = _run_single_remote_transaction(
-            args,
-            config,
-            pyproject_config,
-            pyproject_path,
-            remote_locks,
-            lock_plan,
-            dependencies=watch_dependencies,
         )
-        return finish_watch_remote_lock_intent(result)
+        if result is not Exit.OK or not (config.watch and start_watch):
+            return result
+        return _watch_and_regenerate(args, config, watch_dependencies)
     config.resolve_remote_lock(None if remote_locks is None else remote_locks.collector_for(lock_plan))
-    if (refusal := _apply_model_run_options(config, namespace, pyproject_config)) is not None:
+    if (refusal := _apply_model_run_options(config)) is not None:
         return refusal
 
-    try:
-        extra_template_data = _template_data(config)
-    except Error as e:
-        print(str(e), file=sys.stderr)  # noqa: T201
-        return finish_watch_remote_lock_intent(Exit.ERROR)
-
-    aliases = config.aliases
-    serialization_aliases = config.serialization_aliases
-    default_value_overrides = config.default_values
-    custom_formatters_kwargs = config.custom_formatters_kwargs
-    validators_config = config.validators
+    extra_template_data = _extra_template_data(config)
 
     writes_json_output_file = (
         namespace.output_format == "json"
@@ -2884,7 +2431,7 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     )
     if config.check or writes_json_output_file or config.diff_against is not None:
         config_output = cast("Path", config.output)
-        is_directory_output = not config_output.suffix
+        is_directory_output = names_directory(config_output)
         temp_context: tempfile.TemporaryDirectory[str] | None = tempfile.TemporaryDirectory()
         temp_dir = Path(temp_context.name)
         if is_directory_output:
@@ -2900,24 +2447,10 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
         is_directory_output = False
         compare_output = None
 
-    repair_invalid_dotted_stdout = (
-        generate_output is None
-        and namespace.output_format != "json"
-        and namespace.fail_on_multi_module_stdout is not True
-        and config.treat_dot_as_module is None
-        and not config.strict_dotted_module_names
-        and config.module_split_mode is None
-        and not config.generate_schema_validators
-        and not config.use_generic_base_class
-        and getattr(config, "custom_class_name_generator", None) is None
-        and config.custom_template_dir is None
-        and not config.custom_formatters
-        and config.custom_file_header is None
-        and config.custom_file_header_path is None
-        and config.extra_template_data is None
-        and not config.additional_imports
-    )
-    config.repair_invalid_dotted_stdout = repair_invalid_dotted_stdout
+    real_output = _batch_original_output or config.output
+    logical_output = None if generate_output == real_output else real_output
+    config.repair_invalid_dotted_stdout = _repairs_invalid_dotted_stdout(config, namespace, generate_output)
+    naming_hint = _collect_naming_hint(config, namespace)
 
     def cleanup_and_return(exit_code: Exit) -> Exit:
         if temp_context is not None:
@@ -2927,113 +2460,66 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
     try:
         input_: Path | str | ParseResult | Mapping[str, Any]
         if config.input_model:
-            from datamodel_code_generator.input_model import Error as InputModelError  # noqa: PLC0415
-            from datamodel_code_generator.input_model import (  # noqa: PLC0415
-                _load_model_schema_with_python_type_expressions,
-            )
+            from datamodel_code_generator.input_model import _load_config_input_model  # noqa: PLC0415
 
-            try:
-                input_ = _load_model_schema_with_python_type_expressions(
-                    config.input_model,
-                    config.input_file_type,
-                    config.input_model_ref_strategy,
-                    config.output_model_type,
-                )
-            except InputModelError as e:
-                raise Error(str(e)) from e
+            input_ = _load_config_input_model(config)
             if config.input_file_type == InputFileType.Auto:
                 config.input_file_type = InputFileType.JsonSchema
         else:
             input_ = config.url or config.input or sys.stdin.read()
 
-        if writes_json_output_file:
-            _validate_generation_path_conflicts(
-                input_,
-                config.output,
-                config.emit_model_metadata,
-                active_lockfile,
-            )
-
+        run_options: dict[str, Any] = {
+            "config": config,
+            "extra_template_data": extra_template_data,
+            "settings_path": _batch_original_output or config.output,
+            **_run_values(config, args),
+        }
         if compare_output is not None:
-            comparison_context = GenerationRunContext(
-                generation_timestamp=datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
-                config=config,
-                extra_template_data=extra_template_data,
-                aliases=aliases,
-                serialization_aliases=serialization_aliases,
-                command_line=_command_header(args) if config.enable_command_header else None,
-                custom_formatters_kwargs=custom_formatters_kwargs,
-                settings_path=_batch_original_output or config.output,
-                validators=validators_config,
-                default_value_overrides=default_value_overrides,
-            )
-            comparison_context.run(cast("Path", config.diff_against), compare_output, input_filename="<input>")
+            from datamodel_code_generator.reference import unmatched_model_name_keys_unreported  # ruff: ignore[import-outside-top-level]
+
+            comparison_context = GenerationRunContext(generation_timestamp=current_timestamp(), **run_options)
+            with unmatched_model_name_keys_unreported():
+                comparison_context.run(cast("Path", config.diff_against), compare_output, input_filename="<input>")
             result = comparison_context.run(input_, generate_output, input_filename="<input>")
-        elif watch_dependencies is None:
-            result = run_generate_from_config(
-                config=config,
-                input_=input_,
-                output=generate_output,
-                extra_template_data=extra_template_data,
-                aliases=aliases,
-                serialization_aliases=serialization_aliases,
-                command_line=_command_header(args) if config.enable_command_header else None,
-                custom_formatters_kwargs=custom_formatters_kwargs,
-                settings_path=_batch_original_output or config.output,
-                validators=validators_config,
-                default_value_overrides=default_value_overrides,
-                logical_output=_batch_original_output,
-            )
         else:
-            with watch_dependencies.generation():
+            with nullcontext() if watch_dependencies is None else watch_dependencies.generation():
                 result = run_generate_from_config(
-                    config=config,
-                    input_=input_,
-                    output=generate_output,
-                    extra_template_data=extra_template_data,
-                    aliases=aliases,
-                    serialization_aliases=serialization_aliases,
-                    command_line=_command_header(args) if config.enable_command_header else None,
-                    custom_formatters_kwargs=custom_formatters_kwargs,
-                    settings_path=_batch_original_output or config.output,
-                    validators=validators_config,
-                    default_value_overrides=default_value_overrides,
-                    logical_output=_batch_original_output,
+                    **run_options, input_=input_, output=generate_output, logical_output=logical_output
                 )
     except InvalidClassNameError as e:
-        print(f"{e} You have to set `--class-name` option", file=sys.stderr)  # noqa: T201
+        print(_invalid_class_name_message(e, namespace, config.class_name), file=sys.stderr)
         return cleanup_and_return(Exit.ERROR)
     except UnicodeDecodeError as e:
-        print(f"Unable to decode input using encoding {config.encoding!r}: {e}", file=sys.stderr)  # noqa: T201
+        from datamodel_code_generator.python_literal import stable_repr  # noqa: PLC0415
+
+        print(f"Unable to decode input using encoding {stable_repr(config.encoding)}: {e}", file=sys.stderr)
         return cleanup_and_return(Exit.ERROR)
     except Error as e:
-        print(str(e), file=sys.stderr)  # noqa: T201
+        print(str(e), file=sys.stderr)
         return cleanup_and_return(Exit.ERROR)
     except Exception as e:  # noqa: BLE001
         from datamodel_code_generator.remote_lock import RemoteLockError  # noqa: PLC0415
 
         if isinstance(e, RemoteLockError):
-            print(str(e), file=sys.stderr)  # noqa: T201
+            print(str(e), file=sys.stderr)
             return cleanup_and_return(Exit.ERROR)
-        import traceback  # noqa: PLC0415
-
-        print(traceback.format_exc(), file=sys.stderr)  # noqa: T201
-        return cleanup_and_return(Exit.ERROR)
+        return cleanup_and_return(_error_with_traceback())
 
     if config.output is not None and generate_output is not None:
-        if config.output.is_dir():
-            if generate_output.is_file():
-                print(_SINGLE_MODULE_OUTPUT_DIRECTORY_ERROR, file=sys.stderr)  # noqa: T201
-                return cleanup_and_return(Exit.ERROR)
-        elif (
-            config.check
-            and is_directory_output
-            and (generate_output.is_file() or (config.output.is_file() and not generate_output.exists()))
+        layout = output_layout(generate_output)
+        if refusal := layout_refusal(
+            layout, _batch_original_output or config.output, compares=config.diff_against is not None
         ):
+            print(refusal, file=sys.stderr)
+            return cleanup_and_return(Exit.ERROR)
+        if config.check and is_directory_output and (layout or output_layout(config.output)) == "module":
             is_directory_output = False
 
     if writes_json_output_file and generate_output is not None and config.output is not None:
-        _copy_generated_output(generate_output, config.output, is_directory_output=is_directory_output)
+        try:
+            _copy_generated_output(generate_output, config.output, is_directory_output=is_directory_output)
+        except Warning:
+            return cleanup_and_return(_error_with_traceback())
 
     if generate_output is None and (result is not None or namespace.output_format == "json"):
         if (
@@ -3082,14 +2568,17 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
                 OutputComparisonOptions(is_directory_output=is_directory_output),
             )
         except _OutputDecodeError as e:
-            print(  # noqa: T201
-                f"Unable to decode output {e.path.as_posix()} using encoding {config.encoding!r}: {e}",
+            from datamodel_code_generator.python_literal import stable_repr  # noqa: PLC0415
+
+            print(
+                f"Unable to decode output {e.path.as_posix()} using encoding {stable_repr(config.encoding)}: {e}",
                 file=sys.stderr,
             )
             return cleanup_and_return(Exit.ERROR)
         _write_comparison_output(comparison, namespace.output_format)
         return cleanup_and_return(Exit.DIFF if comparison.differences else Exit.OK)
 
+    _warn_naming_hint(naming_hint)
     if config.watch and start_watch:
         return cleanup_and_return(_watch_and_regenerate(args, config, watch_dependencies))
 
@@ -3097,13 +2586,28 @@ def _main(  # noqa: PLR0911, PLR0912, PLR0914, PLR0915
 
 
 def main(args: Sequence[str] | None = None) -> Exit:
-    """Execute datamodel code generation from command-line arguments."""
+    """Execute datamodel code generation from command-line arguments.
+
+    A warning turned into an error that no step reports, such as one raised while the options are processed, ends
+    the run with its traceback, as in a generation. A run that reads ``sys.argv``, the command line, first raises the
+    soft limit on open files to the hard limit (``raise_open_file_limit``).
+    """
+    from datamodel_code_generator._naming_hint import naming_hint_scope  # ruff: ignore[import-outside-top-level]
     from datamodel_code_generator.deprecations import (  # ruff: ignore[import-outside-top-level]
         cli_migration_warning_scope,
     )
 
-    with cli_migration_warning_scope():
-        return _main(args, start_watch=True)
+    if args is None:
+        from datamodel_code_generator._open_file_limit import (  # ruff: ignore[import-outside-top-level]
+            raise_open_file_limit,
+        )
+
+        raise_open_file_limit()
+    try:
+        with cli_migration_warning_scope(), naming_hint_scope():
+            return _main(args, start_watch=True)
+    except Warning:
+        return _error_with_traceback()
 
 
 if __name__ == "__main__":

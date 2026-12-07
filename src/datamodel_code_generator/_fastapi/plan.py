@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import starmap
@@ -12,8 +13,8 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
 
 from typing_extensions import TypeIs
 
-from datamodel_code_generator._api_types import Diagnostic, OperationRef
-from datamodel_code_generator._fastapi.naming import file_stem_conflict
+from datamodel_code_generator._all_or_none import all_or_none
+from datamodel_code_generator._document_reader import as_mapping
 from datamodel_code_generator._fastapi.routes import (
     BUILDER_NAMES,
     EXPORTED_NAMES,
@@ -24,9 +25,35 @@ from datamodel_code_generator._fastapi.routes import (
     placeholders,
     route_path,
 )
-from datamodel_code_generator._openapi_wire_plan import parameter_plans
-from datamodel_code_generator._runtime.model_codecs.media import FieldPlan, media_kind, normalize_media_type
+from datamodel_code_generator._openapi_codec_plan import extras_symbols, named_symbols
+from datamodel_code_generator._openapi_wire_plan import (
+    FORMS,
+    NO_SCALAR_KIND,
+    body_kind,
+    content_types,
+    form_extras,
+    form_members,
+    form_styled,
+    media_encodings,
+    parameter_plans,
+    part_json,
+    plan_styles,
+    single_media,
+)
+from datamodel_code_generator._runtime.model_codecs.media import (
+    JSON_MEDIA_TYPE,
+    OK,
+    SUCCESS_STATUSES,
+    FieldPlan,
+    charset,
+    declaring,
+    media_kind,
+    media_range,
+    most_specific,
+    normalized,
+)
 from datamodel_code_generator._target_contract import (
+    OAUTH_SCHEMES,
     BuiltinType,
     ConstructorType,
     GeneratedSymbolType,
@@ -36,28 +63,69 @@ from datamodel_code_generator._target_contract import (
     LiteralScalar,
     LiteralSequence,
     LiteralType,
-    NoneType,
-    SourceLocation,
+    PartSchema,
+    Requirement,
     UnionType,
+    api_key_place,
+    children_of,
+    exact_status,
+    fact,
+    http_scheme,
+    is_required,
+    label,
+    literal_text,
+    operation_schemes,
+    parameter_place,
+    range_start,
+    scope_problem,
+    security_requirements,
+    type_uses,
+    unresolved_reference,
+    wrapped_facts,
 )
-from datamodel_code_generator._target_naming import NameScope, explicit_name, operation_basis
+from datamodel_code_generator._target_naming import NameScope, fold_key, windows_device
+from datamodel_code_generator._target_operations import (
+    SERVER,
+    UNSPELLABLE,
+    Refusal,
+    alias,
+    argument_names,
+    binding_problem,
+    claim,
+    declared_by,
+    declared_in,
+    declared_media_type,
+    derived_name,
+    first_use,
+    json_null,
+    local,
+    native_type,
+    placeholder_problems,
+    raise_planned,
+    resolve_settings,
+    response_bodyless,
+    type_names,
+)
+from datamodel_code_generator._target_types import is_alias, present, sole_present
 from datamodel_code_generator._url_redaction import redact_reference
-from datamodel_code_generator.enums import DataModelType
+from datamodel_code_generator.enums import DataModelType, OpenAPIVersion
 from datamodel_code_generator.imports import Import
+from datamodel_code_generator.python_literal import stable_repr
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
 
     from datamodel_code_generator._api_generation import TargetRequest
-    from datamodel_code_generator._api_types import OperationSelector
+    from datamodel_code_generator._api_types import Diagnostic, OperationSelector
     from datamodel_code_generator._fastapi.config import FastAPIConfig, HandlerMode, ResponseChoice
-    from datamodel_code_generator._openapi_wire_plan import WirePlan
+    from datamodel_code_generator._format_types import PythonVersion
+    from datamodel_code_generator._openapi_wire_plan import FormMember, LexicalKinds, WirePlan
     from datamodel_code_generator._runtime.model_codecs.media import JSONValue, MediaKind
     from datamodel_code_generator._runtime.model_codecs.parameters import ParameterLocation, ParameterPlan
     from datamodel_code_generator._target_contract import (
-        FieldUseBinding,
         FrozenLiteral,
         ModelFieldFacts,
+        OpenAPIVersions,
         OperationContract,
         SymbolId,
         TypeArgument,
@@ -68,27 +136,20 @@ if TYPE_CHECKING:
     )
     from datamodel_code_generator._target_module import TypeNames
 
+_problem: Final = SERVER.problem
 ArgumentLocation: TypeAlias = Literal[
     "path", "query", "querystring", "header", "cookie", "body", "request", "principal", "media_type"
 ]
 Transport: TypeAlias = Literal["fastapi_native", "adapter", "raw_request"]
 ArgumentKind: TypeAlias = Literal["request", "principal", "native", "adapter", "body", "media_type"]
 SchemeKind: TypeAlias = Literal["api_key", "basic", "bearer", "digest", "oauth2", "openid", "custom"]
-Requirement: TypeAlias = tuple[tuple[str, tuple[str, ...]], ...]
 NativeApi: TypeAlias = Literal["Path", "Query", "Header", "Cookie"]
 ValueKind: TypeAlias = Literal["scalar", "sequence"]
 SettingT = TypeVar("SettingT")
 
 RESERVED: Final = frozenset({"self", "request", "principal", "body", "media_type"})
-BODYLESS_STATUSES: Final = frozenset({204, 205, 304})
-_JSON: Final = "application/json"
-_LOCATIONS: Final[dict[object, ParameterLocation]] = {
-    "path": "path",
-    "query": "query",
-    "querystring": "querystring",
-    "header": "header",
-    "cookie": "cookie",
-}
+_PART_CHARSETS: Final = frozenset({"utf-8", "us-ascii"})
+_TEXT: Final = FieldPlan("")
 _STYLES: Final[dict[str, frozenset[str]]] = {
     "path": frozenset({"simple"}),
     "query": frozenset({"form"}),
@@ -131,10 +192,7 @@ _CONSTRUCTORS: Final[dict[tuple[str | None, str], tuple[str, BuiltinType | None]
 }
 _PLAIN_KEYWORDS: Final = _CONSTRAINTS | _DOCUMENTATION | {"default_factory"}
 _CONSTRAINED: Final = frozenset({"conbytes", "condecimal", "confloat", "conint", "constr"})
-_WRAPPERS: Final = frozenset({"root", "alias"})
 _HTTP_SCHEMES: Final[dict[str, SchemeKind]] = {"basic": "basic", "bearer": "bearer", "digest": "digest"}
-_FLOWS: Final[dict[object, SchemeKind]] = {"oauth2": "oauth2", "openIdConnect": "openid"}
-_API_KEY_LOCATIONS: Final = frozenset({"header", "query", "cookie"})
 _INFO: Final = (
     ("info", "title", "title", "text"),
     ("info", "summary", "summary", "text"),
@@ -146,9 +204,7 @@ _INFO: Final = (
     ("info", "contact", "contact", "object"),
     ("info", "license", "license_info", "object"),
 )
-_MIN_CONTENT_STATUS: Final = 200
-_MAX_SUCCESS_STATUS: Final = 299
-_DEFAULT_STATUS: Final = 200
+_DEFAULT_STATUS: Final = OK
 
 
 class Default(Enum):
@@ -197,12 +253,31 @@ class NativeField:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MediaSpec:
-    """One declared media type of a body or response, with its type use when the content has a schema."""
+    """One declared media type of a body or response, with its type use when the content has a schema.
+
+    A form an adapter reads comes with the plans of its members: a member is read as text in its field's kind, or,
+    as a multipart member without one, as JSON, and a multipart member holding files the models keep as bytes as its
+    parts' octets. A URL-encoded member whose encoding gives it a style or content is
+    read by its query parameter plan in `encoded`, and its JSON content then as a JSON part. `additional` reads the
+    properties the form's schema types without declaring them, when that is not as the text they come as, which any
+    other member is, and `checked` is their type when they are text that the model keeps without one, as a dataclass
+    does. `extras` says JSON whose type reaches a Pydantic dataclass that allows extra members, which a response writes
+    through the runtime's serializer, as Pydantic's own writes none. `encodings` are those the media declares for the
+    members its model has in the request (`media_encodings`).
+    """
 
     media_type: str
     kind: MediaKind
     use: TypeUseBinding | None
     declaration: WireDeclaration
+    fields: tuple[FieldPlan, ...] = ()
+    json_parts: tuple[JsonPartSpec, ...] = ()
+    file_parts: tuple[FilePartSpec, ...] = ()
+    additional: FieldPlan | JsonPartSpec | FilePartSpec | None = None
+    checked: TypeView | None = None
+    encoded: tuple[ParameterPlan, ...] = ()
+    extras: bool = False
+    encodings: tuple[WireDeclaration, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -215,23 +290,53 @@ class ParameterSpec:
     location: ParameterLocation
     wire_name: str
     required: bool
-    use: TypeUseBinding | None
     plan: ParameterPlan | None
-    decision: Decision
     type: TypeView | None = None
     native: NativeField | None = None
     default: ParameterDefault = Default.ABSENT
     local: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class JsonPartSpec:
+    """One multipart member whose parts carry JSON: its wire name, the type of its value or items, and its repeats.
+
+    A single-valued property names its model and its field there, which read its part as the model reads the field,
+    by the field's own discriminator and constraints too. The one that reads a form's other properties has no name.
+    An untyped one keeps a part that is not JSON as it comes.
+    """
+
+    name: str
+    type: TypeView
+    repeated: bool = False
+    field: tuple[GeneratedSymbolType, str] | None = None
+    untyped: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FilePartSpec:
+    """One multipart member holding files the models keep as bytes: its wire name and its repeats.
+
+    Its parts are read as their octets, whether or not they name a filename. The one that reads a form's other
+    properties has no name.
+    """
+
+    name: str
+    repeated: bool = False
+
+
+def _octets(schema: PartSchema | str | None) -> TypeIs[PartSchema]:
+    """Return whether a multipart member holds files the models keep as bytes rather than as text (`PartSchema`)."""
+    return isinstance(schema, PartSchema) and schema.file and not schema.text
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BodySpec:
-    """A request body: its media, requiredness, decision, and the plans a URL-encoded form adapter reads."""
+    """A request body: its media, each form with the plans an adapter reads it by, requiredness, and decision."""
 
     required: bool
     media: tuple[MediaSpec, ...]
     decision: Decision
-    form_fields: tuple[FieldPlan, ...] = ()
 
     @property
     def form(self) -> bool:
@@ -241,21 +346,28 @@ class BodySpec:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResponseSpec:
-    """One declared response with its media."""
+    """One declared response with its media, and whether it sends None as the JSON null its default media accepts."""
 
     status: str
     declaration: WireDeclaration
     media: tuple[MediaSpec, ...]
+    bodyless: bool
+    null: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PrimarySpec:
-    """The response a bare return value takes, and how FastAPI sends it."""
+    """The response a bare return value takes, its media, and how FastAPI sends it.
+
+    `null` says the media is JSON of a type that accepts null, so a bare None is sent as `null`.
+    """
 
     status: int
     response: ResponseSpec
     media: MediaSpec | None
     decision: Decision
+    bodyless: bool
+    null: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -290,7 +402,6 @@ class Argument:
     kind: ArgumentKind
     location: ArgumentLocation
     wire_name: str | None = None
-    required: bool = True
     native: NativeField | None = None
     parameter: ParameterSpec | None = None
 
@@ -304,7 +415,6 @@ class OperationSpec:
     pascal: str
     group: str
     route: RoutePath
-    parameters: tuple[ParameterSpec, ...]
     body: BodySpec | None
     responses: tuple[ResponseSpec, ...]
     primary: PrimarySpec | None
@@ -325,15 +435,18 @@ class OperationSpec:
 
     @property
     def native_primary(self) -> bool:
-        """Return whether FastAPI's response_model sends bare primary values."""
-        return self.primary is not None and self.primary.decision.transport == "fastapi_native"
+        """Return whether FastAPI's response_model sends bare primary values, which would leave out extra members."""
+        return (
+            (primary := self.primary) is not None
+            and primary.decision.transport == "fastapi_native"
+            and not (primary.media is not None and primary.media.extras)
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class GroupSpec:
-    """One router group: its key, name, service Protocol name, and operations in declaration order."""
+    """One router group: its name, service Protocol name, and operations in declaration order."""
 
-    key: str
     stem: str
     service: str
     operations: tuple[OperationSpec, ...]
@@ -354,43 +467,22 @@ class ServerPlan:
     info: tuple[tuple[str, JSONValue], ...]
 
 
-class PlanError(Exception):
-    """Report every failure of one planning phase."""
-
-    def __init__(self, diagnostics: list[Diagnostic]) -> None:
-        """Keep the ordered diagnostics."""
-        super().__init__(diagnostics[0].message)
-        self.diagnostics = tuple(diagnostics)
-
-
-def fact(declaration: WireDeclaration, name: str) -> object:
-    """Return one scalar wire fact of a declaration."""
-    return next(
-        (value.value for key, value in declaration.facts if key == name and isinstance(value, LiteralScalar)), None
-    )
-
-
-def _problem(
-    code: str, message: str, source: SourceLocation | None = None, option_path: str | None = None
-) -> Diagnostic:
-    return Diagnostic(
-        code=code,
-        severity="error",
-        stage="config" if code.startswith("E_") else "target",
-        message=message,
-        source_pointer=None if source is None else source.pointer,
-        option_path=option_path,
-    )
+def _file_stem_conflict(stem: str, target_python_version: PythonVersion) -> bool:
+    """Return whether a file stem is reserved by the package layout or by Windows device names, folded as the target."""
+    return fold_key(stem, target_python_version) == "__init__" or windows_device(stem, target_python_version)
 
 
 def _unresolved(code: str, kind: str, declaration: WireDeclaration) -> Diagnostic | None:
     """Return the problem of a declaration whose reference reaches no object, or whose document does not load."""
-    if (item := next((item for item in declaration.references if item.state != "resolved"), None)) is None:
+    if (item := unresolved_reference(declaration)) is None:
         return None
     reason = (
         "whose document could not be loaded" if item.state == "document_not_observed" else f"which reaches no {kind}"
     )
-    message = f"The {kind} {declaration.name!r} references {redact_reference(item.reference)!r}, {reason}"
+    message = (
+        f"The {kind} {stable_repr(declaration.name)} references {stable_repr(redact_reference(item.reference))}, "
+        f"{reason}"
+    )
     return _problem(code, message, declaration.use_site)
 
 
@@ -398,20 +490,20 @@ def _link_operation_problem(link: WireDeclaration) -> str | None:
     """Return why a link does not name its operation with exactly one string operationRef or operationId."""
     named = [(key, value) for key, value in link.facts if key in {"operationRef", "operationId"}]
     if not named:
-        return f"The link {link.name!r} names no operation with operationRef or operationId"
+        return f"The link {stable_repr(link.name)} names no operation with operationRef or operationId"
     if len(named) > 1:
-        return f"The link {link.name!r} names its operation with both operationRef and operationId"
+        return f"The link {stable_repr(link.name)} names its operation with both operationRef and operationId"
     key, value = named[0]
-    if isinstance(value, LiteralScalar) and isinstance(value.value, str):
+    if literal_text(value) is not None:
         return None
-    return f"The link {link.name!r} has an {key} that is not a string"
+    return f"The link {stable_repr(link.name)} has an {key} that is not a string"
 
 
 def invalid_links(operations: Iterable[OperationContract]) -> tuple[Diagnostic, ...]:
     """Return the problems of the operations' response links that reach no link naming an operation."""
     problems: list[Diagnostic] = []
     for operation in operations:
-        for link in (child for response in operation.responses for child in response.children if child.kind == "link"):
+        for link in (child for response in operation.responses for child in children_of(response, "link")):
             if (unresolved := _unresolved("F_LINK_INVALID", "link", link)) is not None:
                 problems.append(unresolved)
             elif (message := _link_operation_problem(link)) is not None:
@@ -419,31 +511,113 @@ def invalid_links(operations: Iterable[OperationContract]) -> tuple[Diagnostic, 
     return tuple(problems)
 
 
-def _label(operation: OperationContract) -> str:
-    return f"{operation.method.upper()} {operation.path}"
+def _json_type(encoding: WireDeclaration) -> bool:
+    """Return whether an encoding's contentType names one JSON media type, rather than several or a range."""
+    return (single := single_media(encoding)) is not None and media_kind(single) == "json"
 
 
-def _uses(declaration: WireDeclaration) -> tuple[TypeUseId, ...]:
-    return (*declaration.schemas, *(use for child in declaration.children for use in child.schemas))
+def _part_text(encoding: WireDeclaration) -> bool:
+    """Return whether an encoding's contentType names one text media type in UTF-8 or US-ASCII, or in no charset.
+
+    Starlette reads a field part as UTF-8, whatever media type the part names.
+    """
+    return (
+        (single := single_media(encoding)) is not None
+        and media_kind(single) == "text"
+        and charset(single, as_written=True).lower() in _PART_CHARSETS
+    )
 
 
-def _encoded(media: MediaSpec) -> WireDeclaration | None:
-    """Return the first form encoding that neither FastAPI's Form nor the form adapter reads."""
+def _files(media: MediaSpec) -> frozenset[str]:
+    parts = None if media.use is None else media.use.parts
+    return frozenset(() if parts is None else (name for name, part in parts.members if part.file))
+
+
+def _json_members(media: MediaSpec, versions: OpenAPIVersions) -> frozenset[str | None]:
+    """Return the multipart members whose encodings send them as JSON: one JSON media type and no style.
+
+    A style that the document's version applies leaves the media type unused, and a member holding files keeps its
+    bytes.
+    """
+    parts = None if media.kind != "multipart" or media.use is None else media.use.parts
+    if parts is None:
+        return frozenset()
+    texts = {name for name, part in parts.members if not part.file}
+    return frozenset(
+        child.name
+        for child in media.encodings
+        if child.name in texts and _json_type(child) and not form_styled(child, versions, multipart=True)
+    )
+
+
+def _typed_members(media: MediaSpec, kinds: LexicalKinds, versions: OpenAPIVersions) -> frozenset[str | None]:
+    """Return the multipart members whose encodings name media types the adapters read their parts in.
+
+    A member is read as JSON in a JSON media type; one of a single scalar kind, whose field parts Starlette reads as
+    UTF-8 text, in a text media type of that charset; and one holding files, whose bytes are kept, in any.
+    """
+    assert media.use is not None
+    files = _files(media)
+    scalars = {member.name for member in form_members(kinds, media.use) if member.kind is not None}
+    return _json_members(media, versions) | {
+        child.name
+        for child in media.encodings
+        if (
+            (child.name in files and content_types(child) is not None)
+            or (child.name in scalars and child.name not in files and _part_text(child))
+        )
+    }
+
+
+def _encoded(media: MediaSpec, kinds: LexicalKinds, versions: OpenAPIVersions) -> WireDeclaration | None:
+    """Return the first multipart encoding that the form adapter does not read.
+
+    No adapter reads part headers, nor a style for a member holding files, which the client refuses too. A style that
+    the document's version applies is read by its query parameter plan and leaves the media type unused; without one,
+    a member is read in the media types `_typed_members` says. A URL-encoded member's encoding, which carries no
+    headers, is read by its query parameter plan.
+    """
+    typed = _typed_members(media, kinds, versions)
+    files = _files(media)
     return next(
         (
             child
-            for child in media.declaration.children
-            if child.kind == "encoding"
-            and (
-                bool(child.children)
-                or fact(child, "contentType") is not None
-                or fact(child, "style") not in {None, "form"}
-                or fact(child, "explode") is False
-                or fact(child, "allowReserved") is True
-            )
+            for child in media.encodings
+            if child.children
+            or (child.name in files if form_styled(child, versions, multipart=True) else _untyped(child, typed))
         ),
         None,
     )
+
+
+def _untyped(encoding: WireDeclaration, typed: frozenset[str | None]) -> bool:
+    return fact(encoding, "contentType") is not None and encoding.name not in typed
+
+
+def _planned(
+    encoding: WireDeclaration, versions: OpenAPIVersions, textless: frozenset[str], *, multipart: bool
+) -> bool:
+    """Return whether a form member's encoding is read by its query parameter plan rather than as plain text.
+
+    A form's own text reads the default `form` style with explode of a member of one scalar kind; a URL-encoded
+    member's content and allowReserved need the plan too, while a part is never percent-encoded.
+    """
+    styled = form_styled(encoding, versions, multipart=multipart)
+    if multipart and not styled:
+        return False
+    return (
+        fact(encoding, "style") not in {None, "form"}
+        or fact(encoding, "explode") is False
+        or (not multipart and (fact(encoding, "contentType") is not None or fact(encoding, "allowReserved") is True))
+        or (styled and encoding.name in textless)
+    )
+
+
+def _content_part(member: FormMember, plan: ParameterPlan | None) -> JsonPartSpec | None:
+    """Return the JSON part that parses a URL-encoded member's JSON content, as its whole value."""
+    if plan is None or media_kind(plan.content_media_type or "") != "json":
+        return None
+    return JsonPartSpec(member.name, member.type)
 
 
 class Planner:  # noqa: PLR0904
@@ -465,21 +639,13 @@ class Planner:  # noqa: PLR0904
         self.wire = wire
         self.types = types
         self.unspelled: set[TypeUseId] = set()
-        self.uses = {use.id: use for use in request.batch.type_uses}
-        self.symbols = {symbol.id: symbol for symbol in request.batch.symbols}
-        self.members: dict[SymbolId, list[FieldUseBinding]] = {}
-        for member in request.batch.fields:
-            self.members.setdefault(member.consumer, []).append(member)
-        self.facts: dict[SymbolId, ModelFieldFacts] = {
-            member.consumer: member.model_facts
-            for member in reversed(request.batch.fields)
-            if member.model_facts is not None
-        }
+        self.uses = wire.tables.uses
+        self.tables = wire.kinds.tables
+        self.symbols = self.tables.symbols
+        self.members = self.tables.members
+        self.extras = extras_symbols(self.symbols, self.members)
         self.parameter_plans = parameter_plans(wire)
-        self.scheme_declarations = {
-            (declaration.use_site.document, declaration.name): declaration
-            for declaration in request.batch.security_schemes
-        }
+        self.scheme_catalogues = wire.tables.schemes
         self.schemes: dict[str, SchemeSpec] = {}
         assert request.batch.names is not None
         self.target_names = request.batch.names
@@ -490,43 +656,38 @@ class Planner:  # noqa: PLR0904
         self.primaries = self.selected("primary_responses", config.primary_responses)
         self.parameter_names = self.selected("parameter_names", config.parameter_names)
         self.modes: dict[str, HandlerMode] = self.selected("handler_modes", config.handler_modes)
+        groups = {group_key(operation, single=config.layout == "single") for operation in request.operations}
+        self.problems.extend(
+            _problem(
+                "E_CONFIG_VALUE",
+                f"The router_names entry {stable_repr(key)} names no group",
+                option_path="router_names",
+            )
+            for key in config.router_names
+            if key not in groups
+        )
         self.raise_problems()
 
     def raise_problems(self) -> None:
         """Stop the phase when it reported any failure."""
-        if self.problems:
-            raise PlanError(self.problems)
+        raise_planned(self.problems)
 
     def selected(self, option: str, values: Mapping[OperationSelector, SettingT]) -> dict[str, SettingT]:
         """Resolve the operation selectors of one per-operation setting to operation keys."""
-        resolved: dict[str, SettingT] = {}
-        for selector, value in values.items():
-            reference = OperationRef(pointer=selector) if isinstance(selector, str) else selector
-            if (operation := self.request.resolve(reference)) is None:
-                from datamodel_code_generator._target_documents import named_document  # noqa: PLC0415
-
-                named = named_document(reference.document, reference.document)
-                message = f"The {option} entry {reference.pointer!r}{named} {self.request.unresolved}"
-                self.problems.append(_problem("E_OPERATION_REF", message, option_path=option))
-            elif (key := operation.id.use_site.pointer) in resolved:
-                message = f"The {option} setting names {key!r} twice"
-                self.problems.append(_problem("E_CONFIG_VALUE", message, option_path=option))
-            else:
-                resolved[key] = value
-        return resolved
+        entries = ((f"{option} entry", option, selector, value) for selector, value in values.items())
+        return resolve_settings(SERVER, self.request, entries, self.problems)
 
     def plan(self) -> ServerPlan:
         """Plan names, then each operation's boundaries, arguments, and route, then the router groups."""
         operations = self.request.operations
         names = self.operation_names(operations)
         self.raise_problems()
-        pascals = self.target_names.claim(
-            NameScope(),
-            [
-                (self.target_names.pascal(name), _local(operation), (self.target_names.pascal(group),))
+        pascals = type_names(
+            self.target_names,
+            (
+                (name, operation, (self.target_names.pascal(group),))
                 for operation, name, group in zip(operations, names, map(self.group_name, operations), strict=True)
-            ],
-            camel=True,
+            ),
         )
         specs = tuple(starmap(self.operation, zip(operations, names, pascals, strict=True)))
         self.check_routes(specs)
@@ -537,7 +698,7 @@ class Planner:  # noqa: PLR0904
         python_names = self.target_names.claim(
             NameScope(),
             [
-                (base, scheme.declaration.declaration.location.document == self.request.batch.documents[0].id, ())
+                (base, declared_in(scheme.declaration.declaration, self.request.batch.documents[0].id), ())
                 for scheme, base in zip(schemes, bases, strict=True)
             ],
         )
@@ -550,31 +711,19 @@ class Planner:  # noqa: PLR0904
 
     def operation_names(self, operations: tuple[OperationContract, ...]) -> list[str]:
         """Name each operation's handler: explicit names first, which must differ, then derived ones suffixed apart."""
-        explicit = [name for operation in operations if (name := self.names.get(operation.id.use_site.pointer))]
+        names, taken = claim(
+            self.target_names,
+            NameScope(),
+            [
+                self.names.get(operation.id.use_site.pointer)
+                or (derived_name(self.target_names, operation), local(operation), (self.group_name(operation),))
+                for operation in operations
+            ],
+        )
         self.problems.extend(
-            _problem("F_NAME_CONFLICT", f"Several operation names become {name!r}")
-            for name, count in sorted(Counter(explicit).items())
-            if count > 1
+            _problem("F_NAME_CONFLICT", f"Several operation names become {stable_repr(name)}") for name in taken
         )
-        derived = [operation for operation in operations if operation.id.use_site.pointer not in self.names]
-        bases = [
-            self.target_names.function(operation_basis(operation.method, operation.path, operation.operation_id))
-            for operation in derived
-        ]
-        claimed = dict(
-            zip(
-                (operation.id for operation in derived),
-                self.target_names.claim(
-                    NameScope(explicit),
-                    [
-                        (base, _local(operation), (self.group_name(operation),))
-                        for operation, base in zip(derived, bases, strict=True)
-                    ],
-                ),
-                strict=True,
-            )
-        )
-        return [self.names.get(operation.id.use_site.pointer) or claimed[operation.id] for operation in operations]
+        return names
 
     def groups(self, specs: tuple[OperationSpec, ...]) -> tuple[GroupSpec, ...]:
         """Group operations by first tag in first-occurrence order, naming router files and services apart.
@@ -586,25 +735,22 @@ class Planner:  # noqa: PLR0904
         members: dict[str, list[OperationSpec]] = {}
         for spec in specs:
             members.setdefault(spec.group, []).append(spec)
-        scope = NameScope((*BUILDER_NAMES, *EXPORTED_NAMES), folded=True)
-        conflicts = {
-            name
-            for key in members
-            if (name := self.config.router_names.get(key)) is not None
-            and (file_stem_conflict(name) or not scope.take(name))
-        }
-        derived = [key for key in members if key not in self.config.router_names]
-        bases = [self.target_names.function(group_basis(key)) for key in derived]
-        claimed = self.target_names.claim(
-            scope, [(base, _local(members[key][0].contract), ()) for key, base in zip(derived, bases, strict=True)]
+        version = self.target_names.python_version
+        claimed, taken = claim(
+            self.target_names,
+            NameScope((*BUILDER_NAMES, *EXPORTED_NAMES), folded=True, target_python_version=version),
+            [
+                self.config.router_names.get(key)
+                or (self.target_names.function(group_basis(key)), local(members[key][0].contract), ())
+                for key in members
+            ],
+            refused={name for name in self.config.router_names.values() if _file_stem_conflict(name, version)},
         )
-        stems = {
-            key: self.config.router_names.get(key) or dict(zip(derived, claimed, strict=True))[key] for key in members
-        }
-        conflicts.update(stem for stem in stems.values() if file_stem_conflict(stem))
+        stems = dict(zip(members, claimed, strict=True))
+        taken.extend(stem for stem in claimed if _file_stem_conflict(stem, version))
         self.problems.extend(
-            _problem("F_NAME_CONFLICT", f"Several router groups or reserved names take {stem!r}")
-            for stem in sorted(conflicts)
+            _problem("F_NAME_CONFLICT", f"Several router groups or reserved names take {stable_repr(stem)}")
+            for stem in sorted(set(taken))
         )
         named = [key for key in members if stems[key] != "service"]
         services = dict(
@@ -612,7 +758,7 @@ class Planner:  # noqa: PLR0904
                 named,
                 self.target_names.claim(
                     NameScope(),
-                    [(self.target_names.pascal(stems[key]), _local(members[key][0].contract), ()) for key in named],
+                    [(self.target_names.pascal(stems[key]), local(members[key][0].contract), ()) for key in named],
                     camel=True,
                 ),
                 strict=True,
@@ -620,7 +766,6 @@ class Planner:  # noqa: PLR0904
         )
         return tuple(
             GroupSpec(
-                key=key,
                 stem=stems[key],
                 service=f"{services[key]}Service" if key in services else "Service",
                 operations=tuple(values),
@@ -629,13 +774,21 @@ class Planner:  # noqa: PLR0904
         )
 
     def check_routes(self, specs: tuple[OperationSpec, ...]) -> None:
-        """Reject two operations FastAPI cannot tell apart: the same method and path shape."""
-        seen: set[tuple[str, str]] = set()
+        """Reject two operations FastAPI cannot tell apart: the same method and routed path shape.
+
+        Literal text is compared decoded, as the routes match it, so `/a b` and `/a%20b` are one route.
+        """
+        seen: dict[tuple[str, str], RoutePath] = {}
         for spec in specs:
-            if (key := (spec.contract.method, spec.route.shape())) in seen:
-                message = f"{_label(spec.contract)} differs from another route only by placeholder names"
-                self.problems.append(_problem("F_ROUTE_INVALID", message, spec.contract.id.use_site))
-            seen.add(key)
+            if (other := seen.setdefault((spec.contract.method, spec.route.shape()), spec.route)) is spec.route:
+                continue
+            reason = (
+                "placeholder names"
+                if other.written() == spec.route.written()
+                else "how its path text is percent-encoded"
+            )
+            message = f"{label(spec.contract)} differs from another route only by {reason}"
+            self.problems.append(_problem("F_ROUTE_INVALID", message, spec.contract.id.use_site))
 
     def operation(self, operation: OperationContract, name: str, pascal: str) -> OperationSpec:
         """Plan one operation's parameters, body, responses, arguments, and route path."""
@@ -648,13 +801,7 @@ class Planner:  # noqa: PLR0904
         repeated = {placeholder for placeholder, count in Counter(names).items() if count > 1}
         parameters = tuple(self.parameter(operation, declaration, repeated) for declaration in operation.parameters)
         declared = {parameter.wire_name for parameter in parameters if parameter.location == "path"}
-        self.problems.extend(
-            _problem(
-                "F_ROUTE_INVALID", f"The path placeholder {placeholder!r} has no path parameter", operation.id.use_site
-            )
-            for placeholder in dict.fromkeys(names)
-            if placeholder not in declared
-        )
+        self.problems.extend(placeholder_problems(SERVER, operation, names, declared))
         body = None if operation.request_body is None else self.body(operation, operation.request_body)
         responses = tuple(self.response(operation, response) for response in operation.responses)
         primary = self.primary(operation, responses)
@@ -670,7 +817,6 @@ class Planner:  # noqa: PLR0904
             pascal=pascal,
             group=group_key(operation, single=self.config.layout == "single"),
             route=route,
-            parameters=parameters,
             body=body,
             responses=responses,
             primary=primary,
@@ -682,32 +828,46 @@ class Planner:  # noqa: PLR0904
 
     def security(self, operation: OperationContract) -> SecuritySpec | None:
         """Return the operation's effective security alternatives, or None when none of them names a scheme."""
-        value = next((value for key, value in operation.facts if key == "security"), None)
-        if (requirements := _requirements(value)) is None:
-            message = f"The security of {_label(operation)} is not a list of security requirement objects"
+        if (requirements := security_requirements(operation)) is None:
+            message = f"The security of {label(operation)} is not a list of security requirement objects"
             self.problems.append(_problem("F_SECURITY_INVALID", message, operation.id.use_site))
             return None
         if not any(requirements):
             return None
         for name in dict.fromkeys(name for requirement in requirements for name, _ in requirement):
             self.scheme(operation, name)
+        declared = operation_schemes(self.scheme_catalogues, operation)
+        for name, scopes in dict.fromkeys(entry for requirement in requirements for entry in requirement):
+            if (
+                name in self.schemes
+                and (declaration := declared.get(name)) is not None
+                and (
+                    problem := scope_problem(
+                        name, declaration, scopes, self.request.batch.versions.of(operation.id.use_site)
+                    )
+                )
+                is not None
+            ):
+                message = f"The security of {label(operation)} {problem}"
+                self.problems.append(_problem("F_SECURITY_INVALID", message, operation.id.use_site))
         return SecuritySpec(requirements=requirements)
 
     def scheme(self, operation: OperationContract, name: str) -> None:
         """Record a scheme the first time an operation requires it, or report one the document does not declare."""
         if name in self.schemes:
             return
-        if (declaration := self.scheme_declarations.get((operation.id.use_site.document, name))) is None:
-            message = f"{_label(operation)} requires the undeclared security scheme {name!r}"
+        if (declaration := operation_schemes(self.scheme_catalogues, operation).get(name)) is None:
+            message = f"{label(operation)} requires the undeclared security scheme {stable_repr(name)}"
             self.problems.append(_problem("F_SECURITY_INVALID", message, operation.id.use_site))
         elif (unresolved := _unresolved("F_SECURITY_INVALID", "security scheme", declaration)) is not None:
             self.problems.append(unresolved)
         elif (scheme := _scheme(name, declaration)) is None:
             message = (
-                f"The apiKey security scheme {name!r} needs a name and a location of header, query, or cookie"
+                f"The apiKey security scheme {stable_repr(name)} needs a name and a location of header, query, or "
+                "cookie, and a header or cookie name that is a token"
                 if fact(declaration, "type") == "apiKey"
-                else f"The security scheme {name!r} needs a type of apiKey, http with a scheme, mutualTLS, oauth2, "
-                "or openIdConnect"
+                else f"The security scheme {stable_repr(name)} needs a type of apiKey, http with a scheme, mutualTLS, "
+                "oauth2, or openIdConnect"
             )
             self.problems.append(_problem("F_SECURITY_INVALID", message, declaration.use_site))
         else:
@@ -742,15 +902,16 @@ class Planner:  # noqa: PLR0904
             if argument.location == "path" and argument.name == argument.wire_name
         }
         taken = {*RESERVED, *(argument.name for argument in arguments if argument.name not in own)}
+        repeatable = self.wire.versions.root != OpenAPIVersion.V32
         try:
-            return route_path(operation.path, taken, repeatable=not self.wire.version.startswith("3.2"))
+            return route_path(operation.path, taken, repeatable=repeatable)
         except RouteError as error:
             self.problems.append(_problem("F_ROUTE_INVALID", str(error), operation.id.use_site))
             return RoutePath(path=operation.path, route_path=operation.path, placeholders=wire_names, slots=())
 
     def use(self, uses: tuple[TypeUseId, ...]) -> TypeUseBinding | None:
         """Return the first type use of a declaration, reporting a type no generated module can import."""
-        use = next((self.uses[use] for use in uses if use in self.uses), None)
+        use = first_use(self.uses, uses)
         if (
             use is not None
             and use.type is not None
@@ -758,46 +919,27 @@ class Planner:  # noqa: PLR0904
             and self.types.unspellable(use.type)
         ):
             self.unspelled.add(use.id)
-            self.problems.append(
-                Diagnostic(
-                    code="BND_TYPE_EXPRESSION_UNSUPPORTED",
-                    severity="error",
-                    stage="binding",
-                    message="The use's final type has no expression a generated module can import",
-                    source_pointer=use.id.use_site.pointer,
-                )
-            )
+            self.problems.append(binding_problem(UNSPELLABLE.code, UNSPELLABLE.message, use.id.use_site))
         return use
 
     def bound(self, use: TypeUseBinding | None) -> TypeUseBinding | None:
         """Return a request use, reporting a schema the model generator gave no type."""
-        if use is not None and use.schema is not None and (use.state != "bound" or use.type is None):
-            self.problems.append(
-                Diagnostic(
-                    code="BND_MODEL_SCOPE_REQUIRED"
-                    if use.state == "not_generated"
-                    else use.reason or "MC_BINDING_MISSING",
-                    severity="error",
-                    stage="binding",
-                    message="The use has no generated native type",
-                    source_pointer=use.id.use_site.pointer,
-                )
-            )
+        if use is not None and use.schema is not None and isinstance(refusal := native_type(use), Refusal):
+            self.problems.append(binding_problem(refusal.code, refusal.message, use.id.use_site))
         return use
 
     def parameter(
-        self, operation: OperationContract, declaration: WireDeclaration, repeated: set[str]
+        self, operation: OperationContract, declaration: WireDeclaration, repeated: AbstractSet[str]
     ) -> ParameterSpec:
         """Decide how the server receives one effective parameter: natively when FastAPI reads its style and type."""
-        location = _LOCATIONS[fact(declaration, "in")]
-        name = declaration.name or ""
-        use = self.bound(self.use(_uses(declaration)))
+        location, name = parameter_place(declaration)
+        use = self.bound(self.use(type_uses(declaration)))
         plan = self.parameter_plans.get(operation.id, {}).get((location, name))
         value, default = self.parameter_type(use)
         if plan is not None and plan.content_media_type is None and use is not None and self.strict_bytes(use.type):
             message = (
-                f"The {location} parameter {name!r} of {_label(operation)} is strict bytes, which rejects the text "
-                "a parameter carries"
+                f"The {location} parameter {stable_repr(name)} of {label(operation)} is strict bytes, which rejects "
+                "the text a parameter carries"
             )
             self.problems.append(_problem("F_PARAMETER_UNSUPPORTED", message, declaration.use_site))
         kind = (
@@ -805,16 +947,15 @@ class Planner:  # noqa: PLR0904
             if value is None or (plan is not None and plan.kind != "string" and self.textless(value))
             else self.kind(value)
         )
+        required = is_required(declaration)
         spec = ParameterSpec(
             location=location,
             wire_name=name,
-            required=fact(declaration, "required") is True,
-            use=use,
+            required=required,
             plan=plan,
-            decision=Decision(transport="adapter"),
             type=value,
-            default=default,
-            local=declaration.declaration.location.document == operation.id.use_site.document,
+            default=Default.ABSENT if required else default,
+            local=declared_by(declaration, operation),
         )
         if plan is None or value is None or not _native(plan, location, kind, repeated=name in repeated):
             return spec
@@ -825,7 +966,7 @@ class Planner:  # noqa: PLR0904
             keywords=tuple(self.documentation(declaration, use)),
             default=Default.REQUIRED if plan.required else default,
         )
-        return replace(spec, native=native, decision=replace(spec.decision, transport="fastapi_native"))
+        return replace(spec, native=native)
 
     def parameter_type(self, use: TypeUseBinding | None) -> tuple[TypeView | None, ParameterDefault]:
         """Return a parameter's type and default through the root models and aliases whose type alone validates.
@@ -845,9 +986,7 @@ class Planner:  # noqa: PLR0904
         factory: TypeView | None = None
         while (
             isinstance(value, GeneratedSymbolType)
-            and value.symbol not in seen
-            and self.symbols[value.symbol].kind in {"root", "alias"}
-            and (facts := self.facts.get(value.symbol)) is not None
+            and (facts := self.tables.wrapped(value, seen)) is not None
             and (plain := self.plain(value.symbol, facts, frozenset(seen))) is not None
         ):
             seen.add(value.symbol)
@@ -863,7 +1002,7 @@ class Planner:  # noqa: PLR0904
         if factory is not None and literal is None and default is Default.ABSENT:
             value = factory
         if isinstance(value, GeneratedSymbolType) and self.symbols[value.symbol].kind == "root":
-            wrapped = self.facts.get(value.symbol)
+            wrapped = wrapped_facts(self.members, value.symbol)
             return value, RootDefault(
                 value, literal
             ) if not null and wrapped is not None and wrapped.has_default else default
@@ -877,8 +1016,8 @@ class Planner:  # noqa: PLR0904
         match value:
             case GeneratedSymbolType() if self.symbols[value.symbol].kind == "enum":
                 return value
-            case UnionType() if len(members := [item for item in value.members if not isinstance(item, NoneType)]) == 1:
-                return self.member(members[0])
+            case UnionType() if (member := sole_present(value)) is not None:
+                return self.member(member)
             case GenericType() if value.base == BuiltinType("list") and len(value.arguments) == 1:
                 return self.member(value.arguments[0])
             case _:
@@ -910,12 +1049,9 @@ class Planner:  # noqa: PLR0904
         A tuple keeps its members, as FastAPI reads none natively.
         """
         match value:
-            case GeneratedSymbolType() if (
-                value.symbol not in seen
-                and self.symbols[value.symbol].kind == "alias"
-                and (facts := self.facts.get(value.symbol)) is not None
-                and (plain := self.plain(value.symbol, facts, seen)) is not None
-            ):
+            case GeneratedSymbolType() if (facts := self.tables.wrapped(value, seen, is_alias)) is not None and (
+                plain := self.plain(value.symbol, facts, seen)
+            ) is not None:
                 return plain
             case GenericType():
                 fixed = value.tuple_form == "fixed"
@@ -933,7 +1069,7 @@ class Planner:  # noqa: PLR0904
         kind: ValueKind | None = None
         match value:
             case UnionType():
-                found = {self.kind(member) for member in value.members if not isinstance(member, NoneType)}
+                found = {self.kind(member) for member in present(value)}
                 kind = found.pop() if len(found) == 1 else None
             case GenericType() if value.base == BuiltinType("list") and len(value.arguments) == 1:
                 kind = "sequence" if self.kind(value.arguments[0]) == "scalar" else None
@@ -961,10 +1097,8 @@ class Planner:  # noqa: PLR0904
                 return any(self.strict_bytes(item, seen) for item in value.arguments)
             case ImportedType():
                 return (value.import_.from_, value.import_.import_) == _STRICT_BYTES
-            case GeneratedSymbolType() if (
-                value.symbol not in seen and self.symbols[value.symbol].kind in _WRAPPERS and value.symbol in self.facts
-            ):
-                return self.strict_bytes(self.facts[value.symbol].type, seen | {value.symbol})
+            case GeneratedSymbolType() if (facts := self.tables.wrapped(value, seen)) is not None:
+                return self.strict_bytes(facts.type, seen | {value.symbol})
             case _:
                 pass
         return False
@@ -1008,24 +1142,27 @@ class Planner:  # noqa: PLR0904
             yield "examples", examples
 
     def body(self, operation: OperationContract, declaration: WireDeclaration) -> BodySpec:
-        """Decide how the server receives a request body: FastAPI reads one JSON or URL-encoded model natively."""
-        media = tuple(self.media(child) for child in declaration.children if child.kind == "media")
+        """Decide how the server receives a request body: FastAPI reads one JSON or URL-encoded model natively.
+
+        FastAPI takes the JSON null of a required body for an omitted one, so an adapter reads a required JSON body
+        whose type accepts null.
+        """
+        media = tuple(self.media(operation, child) for child in children_of(declaration, "media"))
         for item in media:
             self.bound(item.use)
-        spec = BodySpec(
-            required=fact(declaration, "required") is True, media=media, decision=Decision(transport="adapter")
-        )
+        spec = BodySpec(required=is_required(declaration), media=media, decision=Decision(transport="adapter"))
         if self.body_modes.get(operation.id.use_site.pointer, self.config.body_mode) == "request":
             return replace(spec, decision=Decision(transport="raw_request"))
         if len(media) != 1:
             self.unsupported(operation, (item for item in media if item.kind == "multipart"))
-            for item in media:
-                if item.kind == "form" and (encoded := _encoded(item)) is not None:
-                    self.unsupported(operation, (item,), f"the {encoded.name} encoding of ")
-            form = next((item.use for item in media if item.kind == "form" and item.use is not None), None)
-            return spec if form is None else replace(spec, form_fields=self.form_plans(form.type))
+            planned = tuple(
+                self.form_read(item) if item.kind == "form" and item.use is not None else item for item in media
+            )
+            return replace(spec, media=planned)
         item = media[0]
         match item.kind:
+            case "json" if spec.required and self.json_null(item):
+                return spec
             case "json":
                 return replace(spec, decision=Decision(transport="fastapi_native"))
             case "form" | "multipart":
@@ -1039,48 +1176,183 @@ class Planner:  # noqa: PLR0904
         self.problems.extend(
             _problem(
                 "F_MEDIA_UNSUPPORTED",
-                f"{_label(operation)} needs body_mode='request' for {encoding}{item.media_type}",
+                f"{label(operation)} needs body_mode='request' for {encoding}{item.media_type}",
                 item.declaration.use_site,
             )
             for item in media
         )
 
-    def media(self, declaration: WireDeclaration) -> MediaSpec:
-        """Return one media declaration with its normalized type, kind, and type use."""
-        media_type = normalize_media_type(declaration.name or "")
+    def media(self, operation: OperationContract, declaration: WireDeclaration) -> MediaSpec:
+        """Return one media declaration with its normalized type, kind, type use, and whether it keeps extras.
+
+        A key that is no media type, or whose text is not ASCII header text, is reported, as the client reports it.
+        """
+        media_type = declared_media_type(SERVER, operation, declaration, self.problems)
+        use = self.use(declaration.schemas)
+        kind = body_kind(media_type, use)
         return MediaSpec(
             media_type=media_type,
-            kind=media_kind(media_type),
-            use=self.use(declaration.schemas),
+            kind=kind,
+            use=use,
             declaration=declaration,
+            encodings=tuple(media_encodings(use, declaration)),
+            extras=kind == "json"
+            and use is not None
+            and use.type is not None
+            and not self.extras.isdisjoint(named_symbols(use.type)),
         )
 
     def form_body(self, operation: OperationContract, spec: BodySpec, media: MediaSpec) -> BodySpec:
-        """Read a URL-encoded BaseModel natively as a FastAPI form model; adapt other forms to the model."""
-        if (use := media.use) is None or (media.kind == "multipart" and use.type is None):
+        """Read a URL-encoded BaseModel natively as a FastAPI form model; adapt other forms to the model.
+
+        A multipart body of a union of several schemas declares no members its parts could be read by, unless they are
+        objects that agree on the parts of each property (`PartFacts.object`).
+        """
+        if (
+            (use := media.use) is None
+            or (media.kind == "multipart" and use.type is None)
+            or (use.parts is not None and not use.parts.object)
+        ):
             self.unsupported(operation, (media,))
             return spec
-        if (encoded := _encoded(media)) is not None:
+        if media.kind == "multipart" and (encoded := _encoded(media, self.wire.kinds, self.wire.versions)) is not None:
             self.unsupported(operation, (media,), f"the {encoded.name} encoding of ")
             return spec
-        if media.kind == "form" and spec.required and self.form_model(use.type):
+        read = self.form_read(media)
+        if media.kind == "form" and spec.required and not read.encoded and self.form_model(use.type):
             return replace(spec, decision=Decision(transport="fastapi_native"))
-        return replace(spec, form_fields=self.form_plans(use.type))
+        return replace(spec, media=(read,))
 
-    def form_plans(self, value: TypeView | None) -> tuple[FieldPlan, ...]:
-        """Return the members a form adapter reads as text: each model field by wire name, as the field's type says."""
-        members = self.members.get(value.symbol, ()) if isinstance(value, GeneratedSymbolType) else ()
-        return tuple(
-            self.form_field(member.wire_name, facts.type)
+    def form_read(self, media: MediaSpec) -> MediaSpec:
+        """Return a form with how its members are read: each property of its model, then any other property.
+
+        A member whose type, or whose items' type, has a lexical kind is text of that kind. Any other, such as an
+        object, is JSON in a multipart body, as is a member whose encoding names JSON and one that takes any value
+        without a style or media type from its encoding (`part_json`), which keeps a part that is not JSON as it comes
+        since it takes that too; a URL-encoded body carries
+        text alone, so generation stops for such a member, as it does for a parameter and for the client, unless its
+        encoding gives it a style or content. A member whose encoding gives it a style or content that its own text
+        does not read is read by its query parameter plan. The other properties a schema types are read by the same
+        rule, under whatever names they come, and need no plan when that reads them as the text they come as; their
+        type checks such text when the model keeps them without it. Those a multipart body allows without a type are
+        JSON as well. A model that validates its fields by name reads a property that its query parameter plan does
+        not read under its field's name too, unless that is the name of another property. A URL-encoded body whose
+        schema no builtin encoding writes, such as one that is no object, is refused as the client refuses to send it.
+        """
+        assert media.use is not None
+        members = tuple(form_members(self.wire.kinds, media.use))
+        encoded = self.encoded(media, members)
+        json_members = _json_members(media, self.wire.versions)
+        encodings = {encoding.name or "": encoding for encoding in media.encodings}
+        multipart = media.kind == "multipart"
+        parts = media.use.parts if multipart else None
+        files = {
+            name: FilePartSpec(name, repeated=schema.repeated)
+            for name, schema in (() if parts is None else parts.members)
+            if _octets(schema)
+        }
+        read = [
+            (
+                member,
+                _content_part(member, encoded[member.name])
+                if member.name in encoded
+                else files.get(member.name)
+                or self.form_plan(
+                    media,
+                    member,
+                    json=multipart
+                    and (
+                        member.name in json_members
+                        or part_json(self.wire.kinds, member.type, encodings.get(member.name), self.wire.versions)
+                    ),
+                    untyped=multipart and self.wire.kinds.tables.untyped(member.leaf),
+                ),
+            )
             for member in members
-            if member.wire_name is not None and (facts := member.model_facts) is not None
+        ]
+        names = {member.name for member, _ in read}
+        plans = [plan for _, plan in read]
+        plans.extend(
+            replace(plan, name=name)
+            for member, plan in read
+            if plan is not None
+            and (field := member.field) is not None
+            and field.slot is not None
+            and member.name not in encoded
+            and (name := field.slot.name) not in names
+            and self.symbols[field.consumer].by_name
+        )
+        additional: FieldPlan | JsonPartSpec | FilePartSpec | None = None
+        extras = form_extras(self.wire.kinds, media.use)
+        if parts is not None and _octets(extra := parts.extra):
+            additional = FilePartSpec("", repeated=extra.repeated)
+        elif extras is not None:
+            additional = self.form_plan(
+                media,
+                extras,
+                json=multipart and part_json(self.wire.kinds, extras.type, None, self.wire.versions),
+                untyped=multipart and self.wire.kinds.tables.untyped(extras.leaf),
+            )
+        elif multipart and (media.use.parts is None or media.use.parts.extra is None):
+            additional = JsonPartSpec("", BuiltinType("object"), untyped=True)
+        if media.kind == "form" and (encoding := media.use.encoding) is not None and encoding.form.problem is not None:
+            source, message = encoding.form.problem
+            self.problems.append(_problem("MC_PARAMETER_ENCODING", message, source))
+        return replace(
+            media,
+            fields=tuple(plan for plan in plans if isinstance(plan, FieldPlan)),
+            json_parts=tuple(plan for plan in plans if isinstance(plan, JsonPartSpec)),
+            file_parts=tuple(plan for plan in plans if isinstance(plan, FilePartSpec)),
+            additional=None if additional == _TEXT else additional,
+            checked=extras.type
+            if extras is not None and isinstance(additional, FieldPlan) and self.wire.kinds.kept(media.use) is None
+            else None,
+            encoded=tuple(plan for plan in encoded.values() if plan is not None),
         )
 
-    def form_field(self, name: str, value: TypeView) -> FieldPlan:
-        """Return a form member's plan: repeated for a list, in the kind the model's type gives its text or items."""
-        repeated = self.kind(value) == "sequence"
-        kind = self.wire.kinds.of(value, ("items",) if repeated else ()) or "string"
-        return FieldPlan(name, kind, repeated=repeated)
+    def encoded(self, media: MediaSpec, members: tuple[FormMember, ...]) -> dict[str, ParameterPlan | None]:
+        """Return the query parameter plans of the form members that the form's own text or parts do not read.
+
+        A URL-encoded member's encoding names content, allowReserved, a style other than `form` with explode, or any
+        style for a member without one scalar kind. A multipart member's encoding gives it a style that the document's
+        version applies, other than `form` with explode, or any for a member without one scalar kind; allowReserved
+        changes no part, which no style percent-encodes. Either is read as the client writes it, by the plan the
+        client takes from the encoding. An encoding without a plan stops generation as it does for the client, and
+        its member then maps to None.
+        """
+        assert media.use is not None
+        textless = frozenset(member.name for member in members if member.kind is None)
+        multipart = media.kind == "multipart"
+        encodings = tuple(
+            child for child in media.encodings if _planned(child, self.wire.versions, textless, multipart=multipart)
+        )
+        if not encodings:
+            return {}
+        planned, diagnostics = plan_styles(self.wire.tables, media.use, encodings)
+        self.problems.extend(_problem(item.code, item.message, item.source) for item in diagnostics)
+        plans = {plan.name: plan for plan in planned}
+        return {child.name or "": plans.get(child.name or "") for child in encodings}
+
+    def form_plan(
+        self, media: MediaSpec, member: FormMember, *, json: bool = False, untyped: bool = False
+    ) -> FieldPlan | JsonPartSpec | None:
+        """Return how one member of a form is read, reporting one that the adapters do not read.
+
+        A member of a lexical kind is text of that kind unless it is JSON (`part_json`), and a JSON member that takes
+        any value (`untyped`) keeps a part that is not JSON as it comes.
+        """
+        if member.kind is not None and not json:
+            return FieldPlan(member.name, member.kind, repeated=member.repeated)
+        if media.kind == "multipart":
+            binding = member.field
+            field = (
+                None
+                if member.repeated or binding is None or binding.slot is None
+                else (GeneratedSymbolType(binding.consumer), binding.slot.name)
+            )
+            return JsonPartSpec(member.name, member.leaf, repeated=member.repeated, field=field, untyped=untyped)
+        self.problems.append(_problem("MC_PARAMETER_ENCODING", NO_SCALAR_KIND, member.source))
+        return None
 
     def form_model(self, value: TypeView | None) -> bool:
         """Return whether FastAPI reads a type as a form model: a BaseModel of fields FastAPI reads from text.
@@ -1095,65 +1367,79 @@ class Planner:  # noqa: PLR0904
             and all(
                 (facts := member.model_facts) is not None
                 and self.kind(facts.type) is not None
-                and not (self.textless(facts.type) and self.form_field("", facts.type).kind != "string")
+                and not (self.textless(facts.type) and self.wire.kinds.tables.member_kind(facts.type)[0] != "string")
                 for member in self.members.get(value.symbol, ())
             )
         )
 
     def response(self, operation: OperationContract, declaration: WireDeclaration) -> ResponseSpec:
-        """Return one declared response with its media and effective headers."""
-        media = tuple(self.media(child) for child in declaration.children if child.kind == "media")
+        """Return one declared response with its media and effective headers.
+
+        A response whose default media is JSON of a type that accepts null sends None as null, as the models decide.
+        """
+        media = tuple(self.media(operation, child) for child in children_of(declaration, "media"))
         self.problems.extend(
             _problem(
                 "F_MEDIA_UNSUPPORTED",
-                f"No builtin encoder sends the {item.media_type} response of {_label(operation)}",
+                f"No builtin encoder sends the {item.media_type} response of {label(operation)}",
                 item.declaration.use_site,
             )
             for item in media
-            if item.kind in {"form", "multipart"}
+            if item.kind in FORMS
         )
-        status = declaration.name or "default"
-        return ResponseSpec(
-            status=status if status == "default" else status.upper(), declaration=declaration, media=media
+        status = declaration.name or ""
+        spec = ResponseSpec(
+            status=status, declaration=declaration, media=media, bodyless=response_bodyless(operation, status)
         )
+        return replace(spec, null=True) if self.json_null(default_media(spec)) else spec
+
+    def json_null(self, media: MediaSpec | None) -> bool:
+        """Return whether a media is JSON of a type that accepts null, so its response sends None as `null`."""
+        return media is not None and json_null(media.kind, media.use, self.tables)
 
     def primary(self, operation: OperationContract, responses: tuple[ResponseSpec, ...]) -> PrimarySpec | None:
-        """Choose the primary response and decide whether FastAPI's response_model sends bare values."""
-        exact = {int(response.status): response for response in responses if response.status.isdigit()}
+        """Choose the primary response and decide whether FastAPI's response_model sends bare values.
+
+        Without a choice it is `200`, else the lowest success status, else the `2XX` or `default` response at `200`,
+        else the lowest declared status; an operation that declares only other ranges has none.
+        """
         if (choice := self.primaries.get(operation.id.use_site.pointer)) is not None:
-            return self.chosen(operation, exact, choice)
-        if not exact:
+            return self.chosen(operation, responses, choice)
+        exact = {code: response for response in responses if (code := exact_status(response.status)) is not None}
+        successful = [code for code in exact if code in SUCCESS_STATUSES]
+        status = _DEFAULT_STATUS if _DEFAULT_STATUS in exact or not successful else min(successful)
+        if (response := _declaring(responses, status)) is None and exact:
+            status = min(exact)
+            response = exact[status]
+        if response is None:
             return None
-        successful = [code for code in exact if _MIN_CONTENT_STATUS <= code <= _MAX_SUCCESS_STATUS]
-        status = _DEFAULT_STATUS if _DEFAULT_STATUS in exact else min(successful or exact)
-        response = exact[status]
-        media = default_media(response)
-        decision = _primary_decision(operation, status, media)
-        return PrimarySpec(status=status, response=response, media=media, decision=decision)
+        return _primary(operation, status, response, default_media(response), null=response.null)
 
     def chosen(
-        self, operation: OperationContract, exact: dict[int, ResponseSpec], choice: ResponseChoice
+        self, operation: OperationContract, responses: tuple[ResponseSpec, ...], choice: ResponseChoice
     ) -> PrimarySpec | None:
-        """Return the explicitly chosen primary response, reporting a choice that names no declared response."""
-        response = exact.get(choice.status_code)
+        """Return the explicitly chosen primary response, reporting a choice that names no declared response.
+
+        The chosen status takes the response that declares it: exactly, by its range, or as `default`.
+        """
+        response = _declaring(responses, choice.status_code)
         media = None if response is None else default_media(response)
         if response is not None and choice.media_type is not None:
-            wanted = _normalized(choice.media_type)
+            wanted = normalized(choice.media_type) or choice.media_type
             media = next((item for item in response.media if item.media_type == wanted), None)
         if response is None or (choice.media_type is not None and media is None):
             self.problems.append(
                 _problem(
                     "E_CONFIG_VALUE",
-                    f"The primary response chosen for {_label(operation)} is not declared",
+                    f"The primary response chosen for {label(operation)} is not declared",
                     operation.id.use_site,
                     "primary_responses",
                 )
             )
             return None
-        decision = _primary_decision(operation, choice.status_code, media)
-        return PrimarySpec(status=choice.status_code, response=response, media=media, decision=decision)
+        return _primary(operation, choice.status_code, response, media, null=self.json_null(media))
 
-    def arguments(  # noqa: PLR0913
+    def arguments(
         self,
         operation: OperationContract,
         parameters: tuple[ParameterSpec, ...],
@@ -1177,7 +1463,16 @@ class Planner:  # noqa: PLR0904
         )
         ordered = (*path, *(parameter for parameter in parameters if parameter.location != "path"))
         given = [
-            names.get(f"{parameter.location}:{parameter.wire_name}") or self.alias(operation, parameter)
+            names.get(f"{parameter.location}:{parameter.wire_name}")
+            or alias(
+                SERVER,
+                self.target_names,
+                operation,
+                parameter.location,
+                parameter.wire_name,
+                source=operation.id.use_site,
+                problems=self.problems,
+            )
             for parameter in ordered
         ]
         raw = body is not None and body.decision.transport == "raw_request"
@@ -1185,7 +1480,7 @@ class Planner:  # noqa: PLR0904
         self.problems.extend(
             _problem(
                 "E_CONFIG_VALUE",
-                f"The parameter_names entry {key!r} of {_label(operation)} names no argument",
+                f"The parameter_names entry {stable_repr(key)} of {label(operation)} names no argument",
                 operation.id.use_site,
                 "parameter_names",
             )
@@ -1198,107 +1493,45 @@ class Planner:  # noqa: PLR0904
         if secured:
             support.append(Argument(name="principal", kind="principal", location="principal"))
         if body is not None and not raw:
-            support.append(Argument(name="body", kind="body", location="body", required=body.required))
+            support.append(Argument(name="body", kind="body", location="body"))
             if len(body.media) > 1:
-                support.append(
-                    Argument(name="media_type", kind="media_type", location="media_type", required=body.required)
-                )
-        self.problems.extend(
-            _problem(
-                "F_NAME_CONFLICT", f"The arguments of {_label(operation)} take {name!r} twice", operation.id.use_site
-            )
-            for name, count in sorted(Counter([*filter(None, given), "self", *(item.name for item in support)]).items())
-            if count > 1
-        )
-        bases = {
-            index: self.target_names.argument(parameter.wire_name)
-            for index, (parameter, name) in enumerate(zip(ordered, given, strict=True))
-            if name is None
-        }
-        claimed = dict(
-            zip(
-                bases,
-                self.target_names.claim(
-                    NameScope((*RESERVED, *filter(None, given))),
-                    [(base, ordered[index].local, scopes) for index, base in bases.items()],
-                ),
-                strict=True,
-            )
+                support.append(Argument(name="media_type", kind="media_type", location="media_type"))
+        python_names = argument_names(
+            SERVER,
+            self.target_names,
+            operation,
+            [(parameter.wire_name, name, parameter.local) for parameter, name in zip(ordered, given, strict=True)],
+            scopes,
+            held=("self", *(item.name for item in support)),
+            reserved=RESERVED,
+            problems=self.problems,
         )
         arguments = [
             Argument(
-                name=name or claimed[index],
+                name=name,
                 kind="native" if parameter.native is not None else "adapter",
                 location=parameter.location,
                 wire_name=parameter.wire_name,
-                required=parameter.required,
                 native=parameter.native,
                 parameter=parameter,
             )
-            for index, (parameter, name) in enumerate(zip(ordered, given, strict=True))
+            for parameter, name in zip(ordered, python_names, strict=True)
         ]
         bodies = [item for item in support if item.kind in {"body", "media_type"}]
         return (*(item for item in support if item.kind in {"request", "principal"}), *arguments, *bodies)
 
-    def alias(self, operation: OperationContract, parameter: ParameterSpec) -> str | None:
-        """Return the `--aliases` entry naming a parameter's argument, which must be an identifier."""
-        if (alias := self.target_names.alias(parameter.wire_name)) is not None and not explicit_name(alias):
-            message = (
-                f"The --aliases entry {alias!r} of the {parameter.location} parameter {parameter.wire_name!r} of "
-                f"{_label(operation)} is not an identifier"
-            )
-            self.problems.append(_problem("E_CONFIG_VALUE", message, operation.id.use_site))
-        return alias
-
-
-def _local(operation: OperationContract) -> bool:
-    """Return whether the document that names the operation's path item declares the operation itself."""
-    return operation.declaration.location.document == operation.id.use_site.document
-
-
-def _requirements(value: FrozenLiteral | None) -> tuple[Requirement, ...] | None:
-    if value is None:
-        return ()
-    if not isinstance(value, LiteralSequence):
-        return None
-    found = [requirement for item in value.items if (requirement := _requirement(item)) is not None]
-    return tuple(found) if len(found) == len(value.items) else None
-
-
-def _requirement(value: FrozenLiteral) -> Requirement | None:
-    if not isinstance(value, LiteralMapping):
-        return None
-    found = [
-        (name, scopes)
-        for key, item in value.entries
-        if isinstance(key, LiteralScalar)
-        and isinstance(name := key.value, str)
-        and (scopes := _scopes(item)) is not None
-    ]
-    return tuple(found) if len(found) == len(value.entries) else None
-
-
-def _scopes(value: FrozenLiteral) -> tuple[str, ...] | None:
-    if not isinstance(value, LiteralSequence):
-        return None
-    found = tuple(
-        scope for item in value.items if isinstance(item, LiteralScalar) and isinstance(scope := item.value, str)
-    )
-    return found if len(found) == len(value.items) else None
-
 
 def _scheme(name: str, declaration: WireDeclaration) -> SchemeSpec | None:
-    match fact(declaration, "type"), fact(declaration, "in"), fact(declaration, "name"), fact(declaration, "scheme"):
-        case "apiKey", str() as location, str() as parameter, _ if parameter and location in _API_KEY_LOCATIONS:
-            return SchemeSpec(
-                name=name, kind="api_key", declaration=declaration, location=location, parameter=parameter
-            )
-        case "http", _, _, str() as scheme if scheme:
-            return SchemeSpec(name=name, kind=_HTTP_SCHEMES.get(scheme.lower(), "custom"), declaration=declaration)
-        case "mutualTLS", _, _, _:
+    if (place := api_key_place(declaration)) is not None:
+        location, parameter = place
+        return SchemeSpec(name=name, kind="api_key", declaration=declaration, location=location, parameter=parameter)
+    match fact(declaration, "type"), http_scheme(declaration):
+        case "http", str() as scheme:
+            return SchemeSpec(name=name, kind=_HTTP_SCHEMES.get(scheme, "custom"), declaration=declaration)
+        case "mutualTLS", _:
             return SchemeSpec(name=name, kind="custom", declaration=declaration)
-        case kind, _, _, _ if kind in _FLOWS:
-            return SchemeSpec(name=name, kind=_FLOWS[kind], declaration=declaration)
+        case kind, _ if kind in OAUTH_SCHEMES:
+            return SchemeSpec(name=name, kind=OAUTH_SCHEMES[kind], declaration=declaration)
         case _:
             pass
     return None
@@ -1312,7 +1545,10 @@ def json_literal(value: FrozenLiteral) -> JSONValue:
     """Return a recorded literal as JSON, or raise `NotJSONError` when it has no JSON form."""
     if isinstance(value, LiteralSequence):
         return [json_literal(item) for item in value.items]
-    if isinstance(value, LiteralMapping) and (names := _names(value)) is not None:
+    if (
+        isinstance(value, LiteralMapping)
+        and (names := all_or_none(literal_text(key) for key, _ in value.entries)) is not None
+    ):
         return {name: json_literal(item) for name, (_, item) in zip(names, value.entries, strict=True)}
     if isinstance(value, LiteralScalar) and is_json_scalar(scalar := value.value):
         return scalar
@@ -1332,27 +1568,29 @@ def is_json_scalar(value: object) -> TypeIs[str | int | float | bool | None]:
     return value is None or isinstance(value, (bool, int, str)) or (isinstance(value, float) and isfinite(value))
 
 
-def _names(value: LiteralMapping) -> list[str] | None:
-    names = [key.value for key, _ in value.entries if isinstance(key, LiteralScalar) and isinstance(key.value, str)]
-    return names if len(names) == len(value.entries) else None
-
-
 def _member(source: object, key: str) -> JSONValue | None:
     """Return a recorded JSON member of an info source, or None when it has none."""
-    return source.get(key) if isinstance(source, dict) else None
+    return as_mapping(source).get(key)
 
 
-def _primary_decision(operation: OperationContract, status: int, media: MediaSpec | None) -> Decision:
-    """Decide whether a bare primary value goes to FastAPI's response_model or through the response codecs."""
-    bodyless = operation.method == "head" or status in BODYLESS_STATUSES or status < _MIN_CONTENT_STATUS
+def _primary(
+    operation: OperationContract, status: int, response: ResponseSpec, media: MediaSpec | None, *, null: bool
+) -> PrimarySpec:
+    """Return the primary response, deciding whether a bare value goes to FastAPI's response_model or the codecs.
+
+    A JSON media whose body is its raw octets (`body_kind`) is sent by the codecs, as the bytes they are.
+    """
+    bodyless = response_bodyless(operation, str(status))
     native = (
         not bodyless
         and media is not None
-        and media.media_type == _JSON
+        and media.media_type == JSON_MEDIA_TYPE
+        and media.kind == "json"
         and (use := media.use) is not None
         and use.type is not None
     )
-    return Decision(transport="fastapi_native" if native else "adapter")
+    decision = Decision(transport="fastapi_native" if native else "adapter")
+    return PrimarySpec(status=status, response=response, media=media, decision=decision, bodyless=bodyless, null=null)
 
 
 def _native(plan: ParameterPlan, location: ParameterLocation, kind: ValueKind | None, *, repeated: bool) -> bool:
@@ -1375,10 +1613,10 @@ def _constrained(value: TypeView, constraints: tuple[tuple[str, TypeArgument], .
     scalar: BuiltinType | ImportedType | None = None
     identity: tuple[str | None, str] = (None, "")
     match value:
-        case UnionType() if len(scalars := [item for item in value.members if not isinstance(item, NoneType)]) == 1:
-            if (constrained := _constrained(scalars[0], constraints)) is None:
+        case UnionType() if (member := sole_present(value)) is not None:
+            if (constrained := _constrained(member, constraints)) is None:
                 return None
-            members = tuple(constrained if item is scalars[0] else item for item in value.members)
+            members = tuple(constrained if item is member else item for item in value.members)
             return replace(value, members=members, hint=None)
         case BuiltinType():
             scalar, identity = value, (None, value.name)
@@ -1412,8 +1650,11 @@ def _strict(value: TypeView) -> bool:
 def _literal(value: FrozenLiteral | None) -> LiteralScalar | LiteralSequence | None:
     """Return a recorded JSON boolean, number, or string, or a list of them, as a literal."""
     if isinstance(value, LiteralSequence):
-        items = tuple(item for element in value.items if isinstance(item := _literal(element), LiteralScalar))
-        return LiteralSequence("list", items) if len(items) == len(value.items) else None
+        return None if (items := all_or_none(map(_scalar, value.items))) is None else LiteralSequence("list", items)
+    return _scalar(value)
+
+
+def _scalar(value: FrozenLiteral | None) -> LiteralScalar | None:
     return value if isinstance(value, LiteralScalar) and value.kind in _LITERAL_KINDS else None
 
 
@@ -1438,26 +1679,28 @@ def _slotted(argument: Argument, slots: Mapping[str, str]) -> Argument:
     return replace(argument, native=replace(native, alias=slot))
 
 
+def _declaring(responses: tuple[ResponseSpec, ...], status: int) -> ResponseSpec | None:
+    """Return the response that declares a status: exact, then the same status class, then default."""
+    return declaring(status, {response.status: response for response in responses})
+
+
 def _registration(responses: tuple[ResponseSpec, ...], primary: PrimarySpec | None) -> int:
     if primary is not None:
         return primary.status
-    if any(response.status == "default" for response in responses):
-        return _DEFAULT_STATUS
-    ranges = (int(response.status[0]) * 100 for response in responses if response.status.endswith("XX"))
+    ranges = (start for response in responses if (start := range_start(response.status)) is not None)
     return min(ranges, default=_DEFAULT_STATUS)
 
 
-def _normalized(media_type: str) -> str:
-    try:
-        return normalize_media_type(media_type)
-    except ValueError:
-        return media_type
-
-
 def default_media(response: ResponseSpec) -> MediaSpec | None:
-    """Return the media a response takes without a choice: JSON, then +json, then the first declared."""
+    """Return the media a response takes without a choice: JSON, then another JSON type, then the first declared.
+
+    JSON is the declaration `application/json` falls under, a range left out (`most_specific`): `application/json`,
+    else the first with parameters such as `application/json; charset=utf-8`. Another JSON type is a `+json` one.
+    """
+    concrete = [item.media_type for item in response.media if not media_range(item.media_type)]
+    json = most_specific(JSON_MEDIA_TYPE, concrete)
     return (
-        next((item for item in response.media if item.media_type == _JSON), None)
-        or next((item for item in response.media if item.media_type.partition(";")[0].endswith("+json")), None)
+        next((item for item in response.media if item.media_type == json), None)
+        or next((item for item in response.media if media_kind(item.media_type) == "json"), None)
         or next(iter(response.media), None)
     )

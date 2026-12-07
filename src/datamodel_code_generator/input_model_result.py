@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from datamodel_code_generator._json_schema import json_nodes
+
 if TYPE_CHECKING:
     from datamodel_code_generator._python_type_annotation import PythonTypeExpr
 
@@ -21,17 +23,25 @@ def is_legacy_python_type_token(value: object) -> bool:
 class PythonTypeSchemaAnnotation:
     """Opaque schema annotation that preserves type IR through model dumps."""
 
-    __slots__ = ("_expression", "_legacy_token")
+    __slots__ = ("_arbitrary_types", "_expression", "_legacy_token")
 
-    def __init__(self, expression: PythonTypeExpr, legacy_token: str | None = None) -> None:
+    def __init__(
+        self, expression: PythonTypeExpr, legacy_token: str | None = None, *, arbitrary_types: bool = False
+    ) -> None:
         """Wrap one neutral type expression for schema transport."""
         self._expression = expression
         self._legacy_token = legacy_token
+        self._arbitrary_types = arbitrary_types
 
     @property
     def expression(self) -> PythonTypeExpr:
         """Return the neutral expression carried by this schema annotation."""
         return self._expression
+
+    @property
+    def arbitrary_types(self) -> bool:
+        """Return whether a class of the expression is one Pydantic builds only with ``arbitrary_types_allowed``."""
+        return self._arbitrary_types
 
     @property
     def legacy_token(self) -> str | None:
@@ -138,18 +148,11 @@ class LoadedInputModelSchema(Mapping[str, object]):
         if (expressions := self._python_type_expressions_cache) is not None:
             return expressions
 
-        resolved: dict[str, PythonTypeExpr] = {}
-        pending: list[object] = [self.schema]
-        while pending:
-            match pending.pop():
-                case dict() as mapping:
-                    pending.extend(mapping.values())
-                case list() | tuple() as sequence:
-                    pending.extend(sequence)
-                case PythonTypeSchemaAnnotation() as annotation if annotation.legacy_token is not None:
-                    resolved[annotation.legacy_token] = annotation.expression
-                case _:
-                    continue
+        resolved: dict[str, PythonTypeExpr] = {
+            node.legacy_token: node.expression
+            for node in json_nodes(self.schema, tuples=True)
+            if isinstance(node, PythonTypeSchemaAnnotation) and node.legacy_token is not None
+        }
         expressions = MappingProxyType(resolved) if resolved else _EMPTY_PYTHON_TYPE_EXPRESSIONS
         object.__setattr__(self, "_python_type_expressions_cache", expressions)  # noqa: PLC2801
         return expressions

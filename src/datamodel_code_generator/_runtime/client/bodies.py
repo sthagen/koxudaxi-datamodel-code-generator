@@ -12,7 +12,7 @@ from typing import IO, TYPE_CHECKING, Final, TypeAlias, cast
 from typing_extensions import TypeIs
 
 from .content import CHUNK
-from .errors import body_failure
+from .errors import request_failure
 from .logical import in_thread
 
 if TYPE_CHECKING:
@@ -53,6 +53,11 @@ def is_async_binary_input(value: object) -> TypeIs[AsyncBinaryBody]:
     return isinstance(value, AsyncIterable) or _async_read(value) is not None or is_binary_input(value)
 
 
+def _is_async_iterable(value: AsyncBinaryBody) -> TypeIs[AsyncIterable[bytes]]:
+    """Return whether a body input is its native async iterable of chunks, the one async iterable form it takes."""
+    return isinstance(value, AsyncIterable)
+
+
 def next_chunk(chunks: Iterator[bytes]) -> bytes | None:
     """Return the next chunk, or None at the end."""
     return next(chunks, None)
@@ -64,6 +69,7 @@ class BinarySource:
     __slots__ = ("_aread", "_file", "_input", "_offset", "_owned", "_used", "content_length")
 
     def __init__(self, content: AsyncBinaryBody) -> None:
+        super().__init__()
         self._input = content
         self._file = cast("IO[bytes]", content) if _is_file(content) else None
         self._aread = _async_read(content)
@@ -79,11 +85,11 @@ class BinarySource:
         try:
             offset = file.tell()
             end = file.seek(0, SEEK_END)
-            file.seek(offset)
+            _ = file.seek(offset)
         except (AttributeError, OSError):
             return
         except ValueError as error:
-            raise body_failure(reason="unencodable", cause=error) from error
+            raise request_failure(("body",), cause=error) from error
         self._offset, self.content_length = offset, max(0, end - offset)
 
     @property
@@ -97,14 +103,14 @@ class BinarySource:
             try:
                 file = Path(fsdecode(self._input)).open("rb")  # noqa: SIM115 - The call owns it until its end.
             except OSError as error:
-                raise body_failure(reason="unencodable", cause=error) from error
+                raise request_failure(("body",), cause=error) from error
             self._file, self._owned = file, True
             self._measure(file)
         if self._file is not None and self._offset is not None:
             try:
-                self._file.seek(self._offset)
+                _ = self._file.seek(self._offset)
             except (OSError, ValueError) as error:
-                raise body_failure(reason="body_not_replayable", cause=error) from error
+                raise request_failure(("body",), cause=error, reason="body_not_replayable") from error
         return BinaryContent(self)
 
     async def aopen(self) -> BinaryContent:
@@ -118,7 +124,7 @@ class BinarySource:
             yield from cast("Iterable[bytes]", self._input)
             return
         if self._offset is not None:
-            file.seek(self._offset)
+            _ = file.seek(self._offset)
         left = self.content_length
         while left != 0 and (chunk := file.read(CHUNK if left is None else min(CHUNK, left))):
             yield chunk
@@ -142,7 +148,7 @@ class BinarySource:
                     break
                 yield piece
                 left = None if left is None else left - len(piece)
-        elif isinstance(self._input, AsyncIterable):
+        elif _is_async_iterable(self._input):
             self._used = True
             async for chunk in self._input:
                 yield chunk
@@ -173,6 +179,7 @@ class BinaryContent:
     __slots__ = ("_source", "content_length", "content_type")
 
     def __init__(self, source: BinarySource) -> None:
+        super().__init__()
         self._source = source
         self.content_length = source.content_length
         self.content_type: str | None = None

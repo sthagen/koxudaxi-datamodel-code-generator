@@ -5,11 +5,14 @@ description: >
   dataclasses, TypedDicts, msgspec structs, or type-safe Python classes
   generated from OpenAPI, AsyncAPI, JSON Schema, GraphQL, JSON/YAML/CSV
   sample data, MCP tool schemas, Protocol Buffers, XML Schema, Apache Avro,
-  or existing Python model objects. Use it for requests such as "Pydantic
-  models from this schema", "types for this API", "parse this JSON into
-  classes", or "convert this spec into Python models". Prefer the
-  datamodel-codegen CLI over hand-written model code whenever an input
-  schema, API spec, sample data file, or Python model object exists.
+  or existing Python model objects. It also generates, experimentally, a
+  typed HTTP client (SDK) or a FastAPI server from OpenAPI and a WebSocket or
+  server-sent-event client from AsyncAPI. Use it for requests such as
+  "Pydantic models from this schema", "types for this API", "parse this JSON
+  into classes", "a Python client for this OpenAPI spec", or "a FastAPI server
+  from this spec". Prefer the datamodel-codegen CLI over hand-written model,
+  client, or server code whenever an input schema, API spec, sample data file,
+  or Python model object exists.
 license: MIT
 metadata:
   status: experimental
@@ -30,7 +33,7 @@ Do not hand-write generated models first.
 Check one-shot execution first:
 
 ```bash
-uvx datamodel-codegen --help
+uvx --from datamodel-code-generator datamodel-codegen --help
 ```
 
 If `uvx` is unavailable:
@@ -58,13 +61,23 @@ If offline and no installed command is available, say that the CLI cannot be run
 
 ## Option discovery for agents
 
-When the right options are not obvious, use the CLI's own LLM workflow before choosing the final command:
+Before choosing options, run the recommender (experimental) and let it write its result into `pyproject.toml`:
 
 ```bash
-datamodel-codegen [known options] --generate-prompt "Find the minimal options for this model-generation task."
+datamodel-codegen --input SCHEMA [--input-file-type TYPE] [--output-model-type TYPE] \
+  --recommend-options --write-pyproject-config
 ```
 
-Include the options already known from the project or user request. The prompt output explains current options, available options, option relationships, and verification steps.
+It prints the keys it wrote and the command to generate with; run that command with `--output`, then `--check` in CI. If it exits with an error, it wrote nothing and printed the full report instead: apply its `pyproject.toml` block or command yourself. For the full report as data, run the same command without `--write-pyproject-config` and with `--output-format json`. Do not add options it lists under `not_recommended` without a stated reason.
+
+When the user's goal needs judgment beyond the schema's shape, use the CLI's own LLM workflow and add `--recommend-options` to it, so the prompt includes the recommendation; decide from both:
+
+```bash
+datamodel-codegen [known options] --generate-prompt "Find the minimal options for this model-generation task." \
+  --recommend-options
+```
+
+Include the options already known from the project or user request. The prompt output explains current options, available options, option relationships, and verification steps. Without an input schema, run `--generate-prompt` alone.
 
 For agent tooling that consumes structured data, prefer JSON:
 
@@ -119,13 +132,15 @@ Before choosing the output type, inspect `pyproject.toml`, `requirements.txt`, `
 ## Canonical command
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input spec.yaml \
   --input-file-type openapi \
   --output models.py \
   --output-model-type pydantic_v2.BaseModel \
-  --target-python-version 3.12
+  --preset PRESET
 ```
+
+Replace `PRESET` with the preset the recommender prints, and add the options it recommends. A preset name carries its Python target, so do not add `--target-python-version` to this command yourself; run the `arguments` of the recommender's payload as printed (see "Target Python version").
 
 For remote URLs or remote refs, use the HTTP extra:
 
@@ -149,22 +164,32 @@ uvx --from 'datamodel-code-generator[graphql]' datamodel-codegen \
 
 ## Target Python version
 
-Infer the minimum Python version from:
-
-1. `pyproject.toml` `requires-python`
-2. `.python-version`
-3. `runtime.txt`
-4. CI config
-5. Existing generated model style
-6. User instruction
-
-Then pass:
+The recommender takes the target from `requires-python` in `pyproject.toml` when no option, key, or preset sets it, and the note in its payload names the source. Pass `--target-python-version X.Y` yourself only when the project declares its minimum Python elsewhere (`.python-version`, `runtime.txt`, CI config) or the user names one:
 
 ```bash
---target-python-version X.Y
+datamodel-codegen [options] --target-python-version X.Y --recommend-options --output-format json
 ```
 
-Do not accept the CLI default if the project clearly declares a Python version.
+A command with `--preset` takes its target from the preset name and keeps an explicit `--target-python-version` only when it matches.
+
+## Clients and servers (experimental)
+
+Use these when the user wants more than models from an API document. They are experimental: their options and the generated package may change.
+
+| User wants | Use |
+| --- | --- |
+| A typed Python HTTP client (SDK) for an OpenAPI API | `--generate-client httpx2` with `--input-file-type openapi` |
+| A Python client for the WebSocket or server-sent-event channels of an AsyncAPI document | `--generate-client httpx2` with `--input-file-type asyncapi` (`--client-asyncapi-perspective` says which side the document describes) |
+| A FastAPI server for an OpenAPI API | `--generate-server fastapi` with `--input-file-type openapi` |
+
+Each writes the models to `--output` and a package to `--client-output` or `--server-output`, with `--client-package`/`--server-package` and `--client-model-package`/`--server-model-package` naming their import paths. For OpenAPI add `--openapi-scopes schemas api`. Generation needs Python 3.11 or later and prints the `uv add` command for the package's runtime dependencies and the next steps. The recommender accepts `--generate-client` and `--generate-server` and starts from a preset the target can use. `references/workflows.md` has the full commands.
+
+Boundary:
+
+* Generated files are overwritten on every run, so never edit the models or the client or server package. Change the document or the options and regenerate; `--check` reports drift.
+* A server is completed by the user's own code: their services implement the generated service Protocols in `services` modules beside the server package. Generation writes each missing services module once, with stubs, and never overwrites it.
+* A client is used by the user's own code and tests, which import it; nothing in it is written by hand.
+* If the user needs a server or client from a document type other than OpenAPI (and AsyncAPI for clients), say that it is not generated and offer models only.
 
 ## Verification step
 

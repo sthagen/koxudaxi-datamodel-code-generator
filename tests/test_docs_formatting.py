@@ -14,15 +14,18 @@ from scripts import build_cli_docs, build_docs_examples, build_preset_docs
 from tests.conftest import assert_output
 
 DATA = Path(__file__).parent / "data"
-EXPECTED = DATA / "expected" / "docs_formatting"
 MODEL_PATH = "docs_formatting/model.py"
 
 
 @pytest.mark.skipif(Version(version("ruff")) < Version("0.16.6"), reason="Requires Ruff Markdown formatting")
 @pytest.mark.parametrize("kind", ["fixture", "golden", "stdout_file", "stdout", "extra", "readme", "quick_start"])
-def test_documentation_formatting_preserves_generated_examples(kind: str) -> None:
-    """Real Ruff formats surrounding prose examples while keeping generated fixtures verbatim."""
-    model = (DATA / "expected" / "main" / MODEL_PATH).read_text(encoding="utf-8")
+def test_documentation_formatting_preserves_generated_examples(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real Ruff formats surrounding prose examples while keeping generated fixtures verbatim.
+
+    The docs builders read the example model, an input, from tests/data instead of the expected outputs.
+    """
+    monkeypatch.setattr(build_cli_docs, "EXPECTED_PATH", DATA)
+    model = (DATA / MODEL_PATH).read_text(encoding="utf-8")
     example = build_cli_docs.CLIDocExample(node_id="formatting", option_description="")
     rendered = ""
     match kind:
@@ -48,6 +51,6 @@ def test_documentation_formatting_preserves_generated_examples(kind: str) -> Non
     markdown = markdown.replace("<!-- generated-example -->", rendered)
     command = [sys.executable, "-m", "ruff", "format", "--isolated", "--preview", "--stdin-filename", "example.md", "-"]
     result = subprocess.run(command, input=markdown, encoding="utf-8", capture_output=True, check=True)
-    assert_output(result.stdout, EXPECTED / f"{kind}.txt")
+    assert_output(result.stdout, name="markdown")
     repeated = subprocess.run(command, input=result.stdout, encoding="utf-8", capture_output=True, check=True)
-    assert_output(repeated.stdout, EXPECTED / f"{kind}.txt")
+    assert_output(repeated.stdout, name="markdown")

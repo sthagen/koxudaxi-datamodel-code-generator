@@ -117,7 +117,8 @@
     ],
     "backend_model": {
       "pydantic_v2.BaseModel": {
-        "use_missing_sentinel": true
+        "use_missing_sentinel": true,
+        "target_pydantic_version": "2.14"
       }
     },
     "variants": {
@@ -558,8 +559,8 @@
       {
         "render": "msgspec.Struct default",
         "id": "nested-optional-member",
-        "old": "position: Union[List[Union[str, int]], UnsetType]",
-        "new": "position: Union[List[Optional[str]], UnsetType]"
+        "old": "position: Union[Annotated[List[Union[str, int]], Meta(max_length=2)], UnsetType]",
+        "new": "position: Union[Annotated[List[Optional[str]], Meta(max_length=2)], UnsetType]"
       }
     ]
   },
@@ -1172,7 +1173,7 @@
     ]
   },
   "field-ownership-conflict": {
-    "pins": "#4300: the conflicting base order gives an unimportable model and an empty binding",
+    "pins": "#4300: the conflicting base order refuses the Pydantic model and binds the TypedDict keys as the models order the bases",
     "source": "generation_platform/binding/field-ownership-conflict.json",
     "backends": [
       "pydantic_v2.BaseModel",
@@ -1218,7 +1219,6 @@
         "extra_template_data": {
           "#all#": {
             "config": {
-              "strict": true,
               "extra": "forbid",
               "populate_by_name": true
             }
@@ -1424,7 +1424,8 @@
       "collapse_root_models_name_strategy": "child",
       "reuse_model": true,
       "collapse_reuse_models": true,
-      "read_only_write_only_model_type": "all"
+      "read_only_write_only_model_type": "all",
+      "intersect_allof_keywords": true
     }
   },
   "capture-split": {
@@ -2479,7 +2480,7 @@
     "models": "models"
   },
   "session-builtin-alias": {
-    "source": "openapi/builtin_type_field_names.yaml",
+    "source": "generation_platform/binding/builtin-type-field-names.yaml",
     "backends": [
       "pydantic_v2.BaseModel",
       "pydantic_v2.dataclass",
@@ -2490,6 +2491,9 @@
     "model": {
       "openapi_scopes": [
         "api"
+      ],
+      "type_mappings": [
+        "string+byte=binary"
       ]
     }
   },
@@ -2935,6 +2939,9 @@
         }
       },
       "decorated": {
+        "additional_imports": [
+          "functools"
+        ],
         "class_decorators": [
           "@functools.total_ordering"
         ]
@@ -3176,10 +3183,8 @@
     }
   },
   "session-ambiguous-status": {
-    "pins": "a YAML response status written once as a string and once as an integer escapes target generation as the internal BindingCaptureError instead of a diagnostic (not yet filed)",
     "source": "generation_platform/binding/session-ambiguous-status.yaml",
     "verbatim": true,
-    "raises": "BindingCaptureError",
     "model": {
       "openapi_scopes": [
         "paths",
@@ -5112,6 +5117,20 @@
   "edge-self-alias-redirect": {
     "pins": "#4299: the package ships while its BND_SYMBOL_NOT_EMITTED diagnostic is dropped",
     "source": "generation_platform/binding/session-self-alias-redirect.json",
+    "model": {
+      "openapi_scopes": [
+        "api"
+      ]
+    },
+    "verbatim": true
+  },
+  "edge-self-alias-redirect-no-annotations": {
+    "pins": "#5300: dataclasses and TypedDict keep a component that is only a $ref to itself",
+    "source": "generation_platform/binding/session-self-alias-redirect.json",
+    "backends": [
+      "dataclasses.dataclass",
+      "typing.TypedDict"
+    ],
     "model": {
       "openapi_scopes": [
         "api"

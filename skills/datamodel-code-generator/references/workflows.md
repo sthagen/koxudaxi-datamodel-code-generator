@@ -3,28 +3,30 @@
 ## Contents
 
 1. OpenAPI to Pydantic v2
-2. AsyncAPI to Pydantic v2
-3. JSON Schema to Pydantic v2
-4. JSON Schema split across files
-5. Raw JSON sample to models
-6. Raw YAML sample to models
-7. CSV sample to models
-8. GraphQL SDL to models
-9. Apache Avro schema to models
-10. XML Schema to models
-11. Protocol Buffers to models
-12. MCP tool schemas to models
-13. Remote URL input
-14. Existing Python model or dict schema object
-15. Multiple modules for large specs
-16. Output as dataclasses, TypedDict, or msgspec
+2. OpenAPI to a FastAPI server or Python client (experimental)
+3. AsyncAPI to Pydantic v2
+4. AsyncAPI to a WebSocket or server-sent-event client (experimental)
+5. JSON Schema to Pydantic v2
+6. JSON Schema split across files
+7. Raw JSON sample to models
+8. Raw YAML sample to models
+9. CSV sample to models
+10. GraphQL SDL to models
+11. Apache Avro schema to models
+12. XML Schema to models
+13. Protocol Buffers to models
+14. MCP tool schemas to models
+15. Remote URL input
+16. Existing Python model or dict schema object
+17. Multiple modules for large specs
+18. Output as dataclasses, TypedDict, or msgspec
 
 ## OpenAPI to Pydantic v2
 
 Use this for OpenAPI schemas when the user wants validation models or API payload types.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input openapi.yaml \
   --input-file-type openapi \
   --output models.py \
@@ -42,12 +44,45 @@ python -c "import pathlib, importlib.util; p=pathlib.Path('models.py'); s=import
 
 Expect Pydantic v2 model classes for schema components, and optionally request, response, parameter, or path models when OpenAPI scopes include them.
 
+## OpenAPI to a FastAPI server or Python client (experimental)
+
+Use this when the user wants a FastAPI server or an HTTPX2 client generated from an OpenAPI document, on top of the models. Both are experimental: their options and the generated package may change. They need Python 3.11 or later.
+
+Run the recommender with the same options plus `--recommend-options --output-format json` and use its preset for `PRESET`; it accepts `--generate-server` and `--generate-client` and starts from a preset the target can use.
+
+```bash
+uvx --from datamodel-code-generator datamodel-codegen \
+  --input openapi.yaml \
+  --input-file-type openapi \
+  --openapi-scopes schemas api \
+  --output-model-type pydantic_v2.BaseModel \
+  --preset PRESET \
+  --output app/models.py \
+  --generate-server fastapi \
+  --server-output app/server \
+  --server-package app.server \
+  --server-model-package app.models
+```
+
+Generation overwrites the models and the server package on every run: never edit them. Write the implementation of each router group in `app/services/<group>.py`, as class `<Group>` subclassing the `<Group>Service` Protocol of `app.server.services`; with `--server-layout single`, write `app/services/service.py` with class `Operations` subclassing the `Service` Protocol. A secured document adds `app/services/authorize.py` with `authorize`. Generation writes each missing module once with stubs and never overwrites it. Give each server package a parent package of its own. `app/server/main.py` imports them and defines `app`. The run prints the `uv add` command for the runtime dependencies and the next steps; `--output-format json` reports them under `target`.
+
+For a client, use `--generate-client httpx2 --client-output app/client --client-package app.client --client-model-package app.models` instead, and call it as `with Client(base_url=...) as client: client.<group>.<method>(...)`. The client package is generated too and overwritten on every run; the user's code only imports it.
+
+Verify with `--check` (the same command plus `--check`, which reports drift without writing) and, for a server:
+
+```bash
+uv add uvicorn
+uv run uvicorn app.server.main:app
+```
+
+Expect the README of the generated package to list the operations and, under Next steps, the modules to implement.
+
 ## AsyncAPI to Pydantic v2
 
 Use this for AsyncAPI message schemas.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input asyncapi.yaml \
   --input-file-type asyncapi \
   --output models.py \
@@ -55,7 +90,7 @@ uvx datamodel-codegen \
   --target-python-version 3.12
 ```
 
-This generates data models from schema-bearing fields. It does not generate producers, consumers, clients, servers, brokers, or runtime protocol adapters.
+This generates data models from schema-bearing fields. It does not generate servers, protocol adapters, or runtime message validators. The only AsyncAPI client it generates is the WebSocket and server-sent-event client of the next workflow; do not add `--openapi-scopes api`, which stops AsyncAPI input with an error.
 
 Verify with:
 
@@ -65,12 +100,45 @@ python -c "import pathlib, importlib.util; p=pathlib.Path('models.py'); s=import
 
 Expect models for payload schemas and reusable schema components.
 
+## AsyncAPI to a WebSocket or server-sent-event client (experimental)
+
+Use this when the user wants a client for the channels of an AsyncAPI 2 or 3 document: each channel that a `ws` or `wss` server serves becomes `client.<channel>.connect(...)`, which opens the WebSocket and sends and receives the channel's messages as the generated models, and each server-sent-event channel of an `http`, `https` or `sse` server becomes `client.<channel>.open(...)`, which receives its events. It is experimental: the channels it opens and the generated package may change. It needs Python 3.11 or later. Take `PRESET` from the recommender run with the same options and `--recommend-options --output-format json`.
+
+```bash
+uvx --from datamodel-code-generator datamodel-codegen \
+  --input asyncapi.yaml \
+  --input-file-type asyncapi \
+  --output-model-type pydantic_v2.BaseModel \
+  --preset PRESET \
+  --output models.py \
+  --generate-client httpx2 \
+  --client-output client \
+  --client-package client \
+  --client-model-package models
+```
+
+Add `--client-asyncapi-perspective client` when the document describes the client's side of a WebSocket channel; the default `server` means the document describes the server, whose sends the client receives. It does not apply to server-sent-event channels. A document that declares no servers needs `--client-default-base-url`, or the `base_url` given to the client. A channel that uses a feature the client does not support is left out with a warning that names the feature; read the warnings.
+
+Use it as:
+
+```python
+from client import Client
+from models import Subscribe
+
+with Client() as client, client.market.connect(pair="XBT-USD") as session:
+    session.send(Subscribe(event="subscribe", channels=["trades"]))
+    for message in session:
+        print(message.data)
+```
+
+Generation overwrites the models and the client package on every run: never edit them. Verify with the command plus `--check`, then import the client and run the project's checks.
+
 ## JSON Schema to Pydantic v2
 
 Use this for JSON Schema files or JSON Schema written as YAML.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schema.json \
   --input-file-type jsonschema \
   --output models.py \
@@ -93,7 +161,7 @@ Expect a root class and nested classes for object definitions.
 Use this when schemas are stored in a directory or reference each other across files.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schemas/ \
   --input-file-type jsonschema \
   --output models/ \
@@ -116,7 +184,7 @@ Expect a Python package with one or more generated modules and package exports w
 Use this when the input is example JSON data and not a schema.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input sample.json \
   --input-file-type json \
   --output models.py \
@@ -133,7 +201,7 @@ Verify with the single-file import command. Expect a root model class and nested
 Use this when the input is example YAML data and not a schema.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input sample.yaml \
   --input-file-type yaml \
   --output models.py \
@@ -150,7 +218,7 @@ Verify with the single-file import command. Expect model classes inferred from Y
 Use this when rows in a CSV sample should define a model shape.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input sample.csv \
   --input-file-type csv \
   --output models.py \
@@ -184,7 +252,7 @@ Verify with the single-file import command. Expect Pydantic models for GraphQL o
 Use this for Avro `.avsc` schema files.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schema.avsc \
   --input-file-type avro \
   --output models.py \
@@ -201,7 +269,7 @@ Verify with the single-file import command. Expect model classes for Avro record
 Use this for XSD documents.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schema.xsd \
   --input-file-type xmlschema \
   --output models.py \
@@ -235,7 +303,7 @@ Verify with the single-file import command. Expect model classes for messages an
 Use this for MCP tool schema exports containing `inputSchema` and optional `outputSchema` objects.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input mcp-tools.json \
   --input-file-type mcp-tools \
   --output models.py \
@@ -271,7 +339,7 @@ Verify with the single-file import command. Expect the same shape as local file 
 Use this to retarget existing Python models or schema dictionaries.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input-model ./models.py:User \
   --output user_model.py \
   --output-model-type pydantic_v2.BaseModel \
@@ -281,7 +349,7 @@ uvx datamodel-codegen \
 For dict schema objects:
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input-model ./schemas.py:USER_SCHEMA \
   --input-file-type jsonschema \
   --output user_model.py \
@@ -298,7 +366,7 @@ Verify with the single-file import command. Expect models generated from the Pyt
 Use this when one file is too large or the project wants a package.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input openapi.yaml \
   --input-file-type openapi \
   --output models/ \
@@ -323,7 +391,7 @@ Expect a package with generated modules and `__all__` exports.
 Use these when the user wants non-Pydantic output.
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schema.json \
   --input-file-type jsonschema \
   --output models.py \
@@ -332,7 +400,7 @@ uvx datamodel-codegen \
 ```
 
 ```bash
-uvx datamodel-codegen \
+uvx --from datamodel-code-generator datamodel-codegen \
   --input schema.json \
   --input-file-type jsonschema \
   --output types.py \

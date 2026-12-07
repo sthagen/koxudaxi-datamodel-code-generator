@@ -5,7 +5,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -19,7 +18,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -33,7 +31,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -47,7 +44,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -61,7 +57,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -75,7 +70,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -89,7 +83,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -103,7 +96,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -117,7 +109,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -131,7 +122,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -145,7 +135,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -163,7 +152,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -179,7 +167,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -197,7 +184,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -213,7 +199,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -231,7 +216,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -247,7 +231,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -265,7 +248,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -281,7 +263,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -299,7 +280,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -315,7 +295,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -333,7 +312,6 @@
     "cli": [
       "--graphql-no-typename"
     ],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -349,7 +327,6 @@
       "graphql_no_typename": false
     },
     "cli": [],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -363,7 +340,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a-value": "a",
       "c": 3
@@ -375,7 +351,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "c": 3
     }
@@ -386,7 +361,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "a": "a",
       "c": 3
@@ -403,7 +377,6 @@
       "--custom-template-dir",
       "tests/data/msgspec_inheritance/templates"
     ],
-    "error": false,
     "payload": {
       "a": "a",
       "b": 2,
@@ -421,7 +394,6 @@
       "--custom-template-dir",
       "tests/data/msgspec_inheritance/templates_other"
     ],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -438,7 +410,6 @@
     "cli": [
       "--keyword-only"
     ],
-    "error": false,
     "payload": {
       "gt": 4,
       "c": 3
@@ -457,7 +428,6 @@
       "--base-class",
       "msgspec.inspect.IntType"
     ],
-    "error": false,
     "payload": {
       "gt": 4,
       "ge": 0,
@@ -476,7 +446,6 @@
       "--base-class",
       "msgspec.Struct"
     ],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -496,7 +465,6 @@
       "--extra-fields",
       "forbid"
     ],
-    "error": true,
     "payload": {
       "a": "a",
       "b": 2,
@@ -509,7 +477,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "field_0": 0,
       "field_1": 1,
@@ -535,7 +502,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "value": 15
     }
@@ -546,7 +512,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": false,
     "payload": {
       "field_0": 0,
       "field_1": 1,
@@ -572,7 +537,6 @@
     "format": "jsonschema",
     "options": {},
     "cli": [],
-    "error": true,
     "payload": {
       "seed": 1,
       "other": 2
@@ -582,45 +546,952 @@
     "name": "jsonschema_dry_nested",
     "schema": "jsonschema_dry_nested.json",
     "format": "jsonschema",
-    "error": true,
     "options": {},
     "cli": [],
-    "payload": {}
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3,
+      "right2": 4
+    },
+    "invalid": {
+      "left1": "x"
+    }
   },
   {
     "name": "jsonschema_dry_reverse",
     "schema": "jsonschema_dry_reverse.json",
     "format": "jsonschema",
-    "error": true,
     "options": {},
     "cli": [],
-    "payload": {}
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3,
+      "right2": 4
+    },
+    "invalid": {
+      "left1": "x"
+    }
   },
   {
     "name": "jsonschema_dry_empty",
     "schema": "jsonschema_dry_empty.json",
     "format": "jsonschema",
-    "error": true,
     "options": {},
     "cli": [],
-    "payload": {}
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3
+    },
+    "invalid": {
+      "left1": "x"
+    }
   },
   {
     "name": "jsonschema_dry_redundant",
     "schema": "jsonschema_dry_redundant.json",
     "format": "jsonschema",
-    "error": true,
     "options": {},
     "cli": [],
-    "payload": {}
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3,
+      "right2": 4
+    },
+    "invalid": {
+      "left1": "x"
+    }
   },
   {
     "name": "jsonschema_dry_shared",
     "schema": "jsonschema_dry_shared.json",
     "format": "jsonschema",
-    "error": true,
     "options": {},
     "cli": [],
-    "payload": {}
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3,
+      "right2": 4
+    },
+    "invalid": {
+      "left1": "x"
+    }
+  },
+  {
+    "name": "jsonschema_tagged_base",
+    "schema": "jsonschema_tagged_base.json",
+    "format": "jsonschema",
+    "options": {},
+    "cli": [],
+    "payload": {
+      "kind": "cat",
+      "name": "n",
+      "purr": "p"
+    }
+  },
+  {
+    "name": "jsonschema_untagged_base",
+    "schema": "jsonschema_untagged_base.json",
+    "format": "jsonschema",
+    "options": {},
+    "cli": [],
+    "payload": {
+      "kind": "cat",
+      "name": "n",
+      "purr": "p"
+    },
+    "invalid": {
+      "purr": "p"
+    },
+    "warns": "msgspec cannot decode the discriminated union Owner.pet"
+  },
+  {
+    "name": "jsonschema_late_required",
+    "schema": "jsonschema_late_required.json",
+    "format": "jsonschema",
+    "options": {},
+    "cli": [],
+    "payload": {
+      "name": "n",
+      "nickname": "k",
+      "created_at": "t",
+      "id": 1
+    }
+  },
+  {
+    "name": "jsonschema_reuse_duplicate_first",
+    "schema": "jsonschema_reuse_duplicate_first.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "name": "n",
+      "id": 1
+    }
+  },
+  {
+    "name": "jsonschema_union_variant",
+    "schema": "jsonschema_union_variant.json",
+    "format": "jsonschema",
+    "options": {},
+    "cli": [],
+    "payload": {
+      "pet": {
+        "name": "n",
+        "meow": "m"
+      }
+    }
+  },
+  {
+    "name": "jsonschema_required_anywhere",
+    "schema": "jsonschema_required_anywhere.json",
+    "format": "jsonschema",
+    "options": {
+      "allof_class_hierarchy": "always"
+    },
+    "cli": [
+      "--allof-class-hierarchy",
+      "always"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 1,
+      "c": 2,
+      "d": 3
+    }
+  },
+  {
+    "name": "jsonschema_required_anywhere_default",
+    "schema": "jsonschema_required_anywhere.json",
+    "format": "jsonschema",
+    "options": {
+      "allof_class_hierarchy": "always",
+      "apply_default_values_for_required_fields": true
+    },
+    "cli": [
+      "--allof-class-hierarchy",
+      "always",
+      "--use-default"
+    ],
+    "payload": {
+      "b": 1,
+      "c": 2,
+      "d": 3
+    }
+  },
+  {
+    "name": "jsonschema_inherited_options",
+    "schema": "jsonschema_independent.json",
+    "format": "jsonschema",
+    "options": {
+      "extra_template_data": {
+        "A": {
+          "base_class_kwargs": {
+            "omit_defaults": true
+          }
+        },
+        "B": {
+          "base_class_kwargs": {
+            "omit_defaults": false,
+            "rename": "camel"
+          }
+        }
+      }
+    },
+    "cli": [
+      "--extra-template-data",
+      "tests/data/msgspec_inheritance/extra_data_bases.json"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 2,
+      "c": 3
+    }
+  },
+  {
+    "name": "jsonschema_type_override",
+    "schema": "jsonschema_independent.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 2,
+      "d": 4,
+      "c": 3
+    }
+  },
+  {
+    "name": "jsonschema_reuse_type_differs",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_type_differs_collapse_reuse",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "collapse_reuse_models": true
+    },
+    "cli": [
+      "--reuse-model",
+      "--collapse-reuse-models"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_type_differs_collapse_root",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "collapse_root_models": true
+    },
+    "cli": [
+      "--reuse-model",
+      "--collapse-root-models"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_default_differs",
+    "schema": "jsonschema_reuse_default_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": "s"
+    },
+    "invalid": {
+      "a": 1
+    }
+  },
+  {
+    "name": "jsonschema_reuse_description_differs",
+    "schema": "jsonschema_reuse_description_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": "s"
+    },
+    "invalid": {
+      "a": 1
+    }
+  },
+  {
+    "name": "jsonschema_reuse_constraint_differs",
+    "schema": "jsonschema_reuse_constraint_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": "ab"
+    },
+    "invalid": {
+      "x": "abcd"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_reference_differs",
+    "schema": "jsonschema_reuse_reference_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": {
+        "q": 1
+      }
+    },
+    "invalid": {
+      "x": {
+        "q": "s"
+      }
+    }
+  },
+  {
+    "name": "jsonschema_reuse_same_reference",
+    "schema": "jsonschema_reuse_same_reference.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "payload": {
+      "a": "a",
+      "x": {
+        "q": "s"
+      }
+    },
+    "invalid": {
+      "x": {
+        "q": 1
+      }
+    }
+  },
+  {
+    "name": "jsonschema_reuse_type_differs_overridden_ancestor",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--reuse-model",
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_ancestor",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_direct_base",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--reuse-model",
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_indirect_base",
+    "schema": "jsonschema_reuse_type_differs_indirect_base.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "Y": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"Y\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1,
+      "y": "y",
+      "d": 2
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_indirect_base",
+    "schema": "jsonschema_reuse_type_differs_indirect_base.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "Y": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"Y\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1,
+      "y": "y",
+      "d": 2
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_overridden_indirect_base",
+    "schema": "jsonschema_reuse_type_differs_indirect_base.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "type_overrides": {
+        "Y": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--reuse-model",
+      "--type-overrides",
+      "{\"Y\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1,
+      "y": "y",
+      "d": 2
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_configured_indirect_base",
+    "schema": "jsonschema_reuse_type_differs_indirect_base.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true,
+      "base_class_map": {
+        "Y": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--reuse-model",
+      "--base-class-map",
+      "{\"Y\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1,
+      "y": "y",
+      "d": 2
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_imported_ancestor",
+    "schema": "jsonschema_reuse_imported_ancestor.json",
+    "format": "jsonschema",
+    "options": {
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model"
+    ],
+    "error": true
+  },
+  {
+    "name": "jsonschema_configured_one_parent",
+    "schema": "jsonschema_independent.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 2,
+      "c": 3
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_generic_base",
+    "schema": "jsonschema_independent.json",
+    "format": "jsonschema",
+    "options": {
+      "use_generic_base_class": true,
+      "base_class_map": {
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--use-generic-base-class",
+      "--base-class-map",
+      "{\"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 2,
+      "c": 3
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_field_base",
+    "schema": "jsonschema_independent.json",
+    "format": "jsonschema",
+    "options": {
+      "keyword_only": true,
+      "base_class_map": {
+        "A": "msgspec.inspect.IntType"
+      }
+    },
+    "cli": [
+      "--keyword-only",
+      "--base-class-map",
+      "{\"A\": \"msgspec.inspect.IntType\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 2,
+      "c": 3
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_grandparent",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "x": 1
+    },
+    "invalid": {
+      "x": "s"
+    }
+  },
+  {
+    "name": "jsonschema_custom_base_path_one_parent",
+    "schema": "jsonschema_custom_base_path_one_parent.json",
+    "format": "jsonschema",
+    "options": {},
+    "cli": [],
+    "payload": {
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_parent_defaults",
+    "schema": "jsonschema_configured_parent_defaults.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "J": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"J\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "r": "r",
+      "k": 1
+    },
+    "invalid": {
+      "r": 1
+    }
+  },
+  {
+    "name": "jsonschema_configured_parent_defaults_annotated",
+    "schema": "jsonschema_configured_parent_defaults.json",
+    "format": "jsonschema",
+    "options": {
+      "use_annotated": true,
+      "base_class_map": {
+        "J": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--use-annotated",
+      "--base-class-map",
+      "{\"J\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "r": "r",
+      "k": 1
+    },
+    "invalid": {
+      "r": 1
+    }
+  },
+  {
+    "name": "jsonschema_configured_first_of_three",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "z": "z",
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_last_of_three",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "B": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"B\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "z": "z",
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_two_of_three",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "Z": "msgspec.inspect.Type",
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"Z\": \"msgspec.inspect.Type\", \"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "z": "z",
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_fieldless_parent",
+    "schema": "jsonschema_empty.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "c": 1
+    },
+    "invalid": {
+      "c": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_first_of_three",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_and_configured_bases",
+    "schema": "jsonschema_overridden_direct_base.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      },
+      "base_class_map": {
+        "A": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}",
+      "--base-class-map",
+      "{\"A\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "a": "a",
+      "b": 1
+    },
+    "invalid": {
+      "b": "s"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_ancestor_configured_base",
+    "schema": "jsonschema_reuse_type_differs.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "Z": "msgspec.inspect.Type"
+      },
+      "base_class_map": {
+        "B": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"Z\": \"msgspec.inspect.Type\"}",
+      "--base-class-map",
+      "{\"B\": \"msgspec.inspect.Type\"}"
+    ],
+    "error": true
+  },
+  {
+    "name": "jsonschema_configured_beside_shared_ancestor",
+    "schema": "jsonschema_dry_shared.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "LeftInner": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"LeftInner\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "left1": 1,
+      "left2": 2,
+      "right1": 3,
+      "right2": 4
+    },
+    "invalid": {
+      "left1": "x"
+    }
+  },
+  {
+    "name": "jsonschema_overridden_fieldless_with_generated_parent",
+    "schema": "jsonschema_overridden_fieldless_with_generated_parent.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "J": "msgspec.inspect.Type"
+      }
+    },
+    "cli": [
+      "--type-overrides",
+      "{\"J\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "k": 1,
+      "g": 2
+    },
+    "invalid": {
+      "k": "s"
+    }
+  },
+  {
+    "name": "jsonschema_reuse_overridden_fieldless_with_generated_parent",
+    "schema": "jsonschema_overridden_fieldless_with_generated_parent.json",
+    "format": "jsonschema",
+    "options": {
+      "type_overrides": {
+        "J": "msgspec.inspect.Type"
+      },
+      "reuse_model": true
+    },
+    "cli": [
+      "--reuse-model",
+      "--type-overrides",
+      "{\"J\": \"msgspec.inspect.Type\"}"
+    ],
+    "payload": {
+      "k": 1,
+      "g": 2
+    },
+    "invalid": {
+      "k": "s"
+    }
+  },
+  {
+    "name": "jsonschema_configured_bases_inheritance_cycle",
+    "schema": "jsonschema_configured_bases_inheritance_cycle.json",
+    "format": "jsonschema",
+    "options": {
+      "base_class_map": {
+        "Y": "msgspec.inspect.Type",
+        "Z": "msgspec.inspect.Metadata"
+      }
+    },
+    "cli": [
+      "--base-class-map",
+      "{\"Y\": \"msgspec.inspect.Type\", \"Z\": \"msgspec.inspect.Metadata\"}"
+    ],
+    "error": true
   }
 ]

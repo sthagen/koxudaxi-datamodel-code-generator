@@ -26,8 +26,6 @@ def webhook_errors(package: ModuleType, lines: list[str]) -> None:
     configuration = {
         "field_path": (secret,),
         "reason": "binding_mismatch",
-        "source_uri": f"https://example.com/{secret}",
-        "source_pointer": f"/{secret}",
         "helper_id": secret,
     }
     for error, fields in (
@@ -51,7 +49,7 @@ def webhook_errors(package: ModuleType, lines: list[str]) -> None:
     ):
         lines.extend((
             f"  {type(error).__name__}: base={type(error).__bases__[0].__name__} reason={error.reason}",
-            f"    fields={','.join(sorted(vars(error)))}",
+            f"    fields={','.join(sorted(name for name in vars(error) if not name.startswith('_')))}",
             (
                 f"    context={error.info is info}/{error.cause is cause} "
                 f"retained={all(getattr(error, key) == value for key, value in fields.items())}"

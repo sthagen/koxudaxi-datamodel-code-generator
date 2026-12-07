@@ -3,17 +3,37 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
+from datamodel_code_generator._container_kinds import GIVEN_CONTAINERS
 from datamodel_code_generator._python_type_annotation import (
     PythonTypeBoundName,
+    PythonTypeEllipsis,
     PythonTypeExpr,
+    PythonTypeName,
     PythonTypeRuntimeSymbol,
+    iter_python_type_expr_built_leaves,
     rewrite_python_type_expr,
 )
+from datamodel_code_generator.imports import _import_key
 
 if TYPE_CHECKING:
-    from datamodel_code_generator.imports import Import
+    from collections.abc import Callable, Mapping
+
+    from datamodel_code_generator.imports import Import, _ImportKey
+
+_KNOWN_TYPING_MODULES: Final[frozenset[str]] = frozenset({"collections.abc", "typing", "typing_extensions"})
+_KNOWN_TYPING_NAMES: Final[frozenset[str]] = frozenset({
+    *GIVEN_CONTAINERS,
+    "Annotated",
+    "Any",
+    "Callable",
+    "Optional",
+    "Type",
+    "Union",
+})
+"""The container classes an ``x-python-type`` names (``GIVEN_CONTAINERS``) and the typing forms that Pydantic builds,
+which ``_KNOWN_TYPING_MODULES`` bind (``BoundPythonType.names_class_outside``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,37 +48,53 @@ class BoundPythonType:
     expression: PythonTypeExpr
     imports: tuple[Import, ...]
 
-    def __deepcopy__(self, _memo: dict[int, object]) -> BoundPythonType:
+    def __deepcopy__(self, _memo: Mapping[int, object]) -> BoundPythonType:
         """Share the immutable binding across copied model graphs."""
         return self
 
+    def names_class_outside(self, is_builtin: Callable[[str], bool]) -> bool:
+        """Return whether the annotation names a class other than the builtins and the known typing classes and forms.
 
-def python_type_import_key(import_: Import) -> tuple[str | None, str]:
-    """Return the stable identity used when an import receives an alias."""
-    return import_.from_, import_.import_
+        A bare name is known where ``is_builtin`` accepts it, a bound name by the import that binds it
+        (``_KNOWN_TYPING_NAMES`` from ``_KNOWN_TYPING_MODULES``: ``typing.List``, never ``ast.List``), and ``...`` names
+        no class. The leaves read are those Pydantic builds (``iter_python_type_expr_built_leaves``).
+        """
 
+        def known(leaf: PythonTypeExpr) -> bool:
+            if isinstance(leaf, PythonTypeName):
+                return is_builtin(leaf.value)
+            if isinstance(leaf, PythonTypeBoundName):
+                return leaf.import_from in _KNOWN_TYPING_MODULES and leaf.import_name in _KNOWN_TYPING_NAMES
+            return isinstance(leaf, PythonTypeEllipsis)
 
-def python_type_import_name(import_: Import) -> str:
-    """Return the identifier currently bound by an import statement."""
-    return import_.binding_name
+        return not all(known(leaf) for leaf in iter_python_type_expr_built_leaves(self.expression))
+
+    def builtin_name(self) -> str | None:
+        """Return the name of the builtin the annotation is, written bare (``float``) or bound (``builtins.float``)."""
+        expression = self.expression
+        if isinstance(expression, PythonTypeName):
+            return expression.value
+        if isinstance(expression, PythonTypeBoundName) and expression.import_from == "builtins":
+            return expression.import_name
+        return None
 
 
 def alias_bound_python_type(
     bound_type: BoundPythonType,
-    aliases: dict[tuple[str | None, str], Import],
+    aliases: dict[_ImportKey, Import],
 ) -> BoundPythonType:
     """Alias imports and their semantic leaves together without a text round trip."""
     module_aliases: dict[str, str] = {}
     imports: list[Import] = []
     changed = False
     for import_ in bound_type.imports:
-        if (aliased_import := aliases.get(python_type_import_key(import_))) is None:
+        if (aliased_import := aliases.get(_import_key(import_))) is None:
             imports.append(import_)
             continue
         changed = True
         imports.append(aliased_import)
         if import_.from_ is None:
-            module_aliases[import_.import_] = aliased_import.alias or aliased_import.import_
+            module_aliases[import_.alias or import_.import_] = aliased_import.alias or aliased_import.import_
 
     if not changed:
         return bound_type
@@ -86,6 +122,4 @@ def alias_bound_python_type(
 __all__ = [
     "BoundPythonType",
     "alias_bound_python_type",
-    "python_type_import_key",
-    "python_type_import_name",
 ]

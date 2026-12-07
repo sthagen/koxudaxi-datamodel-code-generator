@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import types
 from collections import ChainMap, Counter, OrderedDict, defaultdict, deque
@@ -24,18 +25,51 @@ from collections.abc import (
 from collections.abc import (
     Set as AbstractSet,
 )
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import is_dataclass
 from enum import Enum as PyEnum
+from functools import partial
+from hashlib import sha256
+from operator import itemgetter, methodcaller
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Union, cast, get_args, get_origin, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    NamedTuple,
+    TypeAlias,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from pydantic import BaseModel
-from typing_extensions import Self
+from pydantic.errors import PydanticInvalidForJsonSchema
+from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
+from pydantic_core import core_schema
+from typing_extensions import Self, Sentinel, TypeIs, override
 
+from datamodel_code_generator._all_or_none import all_or_none
+from datamodel_code_generator._context_scope import context_values
+from datamodel_code_generator._free_names import first_free
+from datamodel_code_generator._graph import reach
 from datamodel_code_generator._input_model_transport import PythonTypeExpressionCollector
-from datamodel_code_generator._process_state import PROCESS_STATE_LOCK
+from datamodel_code_generator._json_schema import (
+    MODEL_VALUE_POSITIONS,
+    SCHEMA_MAP_KEYS,
+    SCHEMA_VALUE_KEYS,
+    _rewrite_schema_refs,
+    definition_ref,
+)
+from datamodel_code_generator._paths import working_directory
+from datamodel_code_generator._process_state import ABSENT, PROCESS_STATE_LOCK, restore_entry
 from datamodel_code_generator._python_type_annotation import (
+    PythonTypeEllipsis,
     PythonTypeExpr,
     PythonTypeName,
     PythonTypeOpaqueText,
@@ -46,28 +80,34 @@ from datamodel_code_generator._python_type_annotation import (
     render_python_type_expr,
     rewrite_python_type_expr,
 )
-from datamodel_code_generator.enums import InputModelRefStrategy, _get_output_model_family
+from datamodel_code_generator._shared_types import Error as GenerationError
+from datamodel_code_generator.enums import (
+    InputFileType,
+    InputModelRefStrategy,
+    _get_output_model_family,
+    _OutputModelFamily,
+)
+from datamodel_code_generator.input_model_result import PythonModelBases
+from datamodel_code_generator.python_literal import stable_repr
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
-    from pydantic.json_schema import GenerateJsonSchema
-    from typing_extensions import Sentinel as sentinel  # noqa: N813  # ty uses the pre-4.16 name
-
-    from datamodel_code_generator import DataModelType, InputFileType
-    from datamodel_code_generator.enums import _OutputModelFamily
+    from datamodel_code_generator.enums import DataModelType
     from datamodel_code_generator.input_model_result import LoadedInputModelSchema
-else:
-    from typing_extensions import sentinel
 
 
 class Error(Exception):
     """Error raised during input model loading."""
 
 
-_MISSING_MODULE = object()
 _ModuleRestoreState = tuple[str, object]
-_ParentSchema = tuple[dict[str, object], dict[str, object], frozenset[str]]
+_ParentSchema = tuple[dict[str, object], dict[str, object], frozenset[str], dict[str, object]]
+_CoreSchemaField = (
+    core_schema.ModelField | core_schema.DataclassField | core_schema.TypedDictField | core_schema.ComputedField
+)
+_CoreSchemaOrField = core_schema.CoreSchema | _CoreSchemaField
+"""What Pydantic's ``GenerateJsonSchema.generate_inner`` takes: a core schema or one of the fields of a class."""
 
 
 def _path_is_within(path: str | Path, directory: Path) -> bool:
@@ -113,8 +153,43 @@ def _remove_input_model_path(cwd_entry: str) -> None:
         sys.path.pop(index)
 
 
-def _module_depth(module_name: str) -> int:
-    return module_name.count(".")
+@contextmanager
+def _cwd_import_scope(cwd_entry: str) -> Generator[None]:
+    """Import from the working directory, then drop the modules imported from there."""
+    directory = Path(cwd_entry).resolve()
+    environment_directory = Path(sys.prefix).resolve()
+    importer_cache_entry = sys.path_importer_cache.get(cwd_entry, ABSENT)
+    baseline_modules = sys.modules.copy()
+    sys.path.insert(0, cwd_entry)
+    try:
+        yield
+    finally:
+        current_modules = sys.modules.copy()
+        local_module_names = sorted(
+            (
+                module_name
+                for module_name, module in current_modules.items()
+                if module_name not in baseline_modules
+                and _module_is_from_directory(module, directory, environment_directory)
+            ),
+            key=methodcaller("count", "."),
+            reverse=True,
+        )
+        for module_name in local_module_names:
+            _remove_local_module(module_name, current_modules[module_name])
+        _remove_input_model_path(cwd_entry)
+        restore_entry(sys.path_importer_cache, cwd_entry, importer_cache_entry)
+
+
+_READ_DATACLASS_FIELDS_BY_ALIAS: ContextVar[bool] = ContextVar("_READ_DATACLASS_FIELDS_BY_ALIAS", default=False)
+"""Whether a load reads the fields of a Pydantic dataclass, as a model's, by the names of their properties."""
+_KEEP_TYPED_ROOT_PYTHON_TYPES: ContextVar[bool] = ContextVar("_KEEP_TYPED_ROOT_PYTHON_TYPES", default=False)
+"""Whether a load writes a dataclass or TypedDict root as a Pydantic model root, with its Python types kept."""
+_IMPORTED_TYPES: ContextVar[set[type] | None] = ContextVar("_IMPORTED_TYPES", default=None)
+"""The classes the Python types of fields name by their import, collected under --reuse-every-reached-input-model-type.
+
+None without the option; the descent of reuse follows the fields of every model kind, not of models only, while set.
+"""
 
 
 def _load_model_schema_isolated(
@@ -123,60 +198,30 @@ def _load_model_schema_isolated(
     ref_strategy: InputModelRefStrategy | None,
     output_model_type: DataModelType | None,
     expression_collector: PythonTypeExpressionCollector | None = None,
+    *,
+    read_dataclass_fields_by_alias: bool = False,
+    reuse_every_reached_type: bool = False,
+    keep_typed_root_python_types: bool = False,
 ) -> dict[str, object]:
     """Load a schema while restoring cwd-local import state afterwards."""
-    with PROCESS_STATE_LOCK:
-        cwd_entry = str(Path.cwd())
-        added_path = cwd_entry not in sys.path
-        if not added_path:
+    with (
+        PROCESS_STATE_LOCK,
+        context_values({
+            _READ_DATACLASS_FIELDS_BY_ALIAS: read_dataclass_fields_by_alias,
+            _KEEP_TYPED_ROOT_PYTHON_TYPES: keep_typed_root_python_types,
+            _IMPORTED_TYPES: set() if reuse_every_reached_type else None,
+        }),
+    ):
+        cwd_entry = str(working_directory())
+        with nullcontext() if cwd_entry in sys.path else _cwd_import_scope(cwd_entry):
             return _load_model_schema(
-                input_models,
-                input_file_type,
-                ref_strategy,
-                output_model_type,
-                expression_collector,
+                input_models, input_file_type, ref_strategy, output_model_type, expression_collector
             )
-
-        directory = Path(cwd_entry).resolve()
-        environment_directory = Path(sys.prefix).resolve()
-        importer_cache_entry = sys.path_importer_cache.get(cwd_entry, _MISSING_MODULE)
-        baseline_modules = sys.modules.copy()
-        sys.path.insert(0, cwd_entry)
-        try:
-            return _load_model_schema(
-                input_models,
-                input_file_type,
-                ref_strategy,
-                output_model_type,
-                expression_collector,
-            )
-        finally:
-            current_modules = sys.modules.copy()
-            local_module_names = sorted(
-                (
-                    module_name
-                    for module_name, module in current_modules.items()
-                    if module_name not in baseline_modules
-                    and _module_is_from_directory(module, directory, environment_directory)
-                ),
-                key=_module_depth,
-                reverse=True,
-            )
-            for module_name in local_module_names:
-                _remove_local_module(module_name, current_modules[module_name])
-            _remove_input_model_path(cwd_entry)
-            if importer_cache_entry is _MISSING_MODULE:
-                sys.path_importer_cache.pop(cwd_entry, None)
-            else:
-                sys.path_importer_cache[cwd_entry] = cast("Any", importer_cache_entry)
 
 
 def _restore_path_module(state: _ModuleRestoreState) -> None:
     module_name, previous_module = state
-    if previous_module is _MISSING_MODULE:
-        sys.modules.pop(module_name, None)
-        return
-    sys.modules[module_name] = cast("types.ModuleType", previous_module)
+    restore_entry(sys.modules, module_name, previous_module)
 
 
 def _get_path_module_name(file_path: Path) -> str:
@@ -193,8 +238,6 @@ def _get_path_module_name(file_path: Path) -> str:
     if previous_file == file_path:
         return module_name
 
-    from hashlib import sha256  # noqa: PLC0415
-
     digest = sha256(str(file_path).encode()).hexdigest()[:16]
     return f"_datamodel_code_generator_input_model_{digest}"
 
@@ -203,10 +246,10 @@ def _load_module_from_path(file_path: Path, modname: str) -> tuple[types.ModuleT
     module_name = _get_path_module_name(file_path)
     spec = importlib.util.spec_from_file_location(module_name, file_path)
     if spec is None or spec.loader is None:
-        msg = f"Cannot load module from {modname!r}"
+        msg = f"Cannot load module from {stable_repr(modname)}"
         raise Error(msg)
 
-    previous_module = sys.modules.get(module_name, _MISSING_MODULE)
+    previous_module = sys.modules.get(module_name, ABSENT)
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
@@ -222,7 +265,10 @@ def _split_input_model(input_model: str) -> tuple[str, str]:
     if separator and modname:
         return modname, qualname
 
-    msg = f"Invalid --input-model format: {input_model!r}. Expected 'module:Object' or 'path/to/file.py:Object'."
+    msg = (
+        f"Invalid --input-model format: {stable_repr(input_model)}. Expected 'module:Object' or "
+        "'path/to/file.py:Object'."
+    )
     raise Error(msg)
 
 
@@ -234,18 +280,48 @@ def _load_input_model_module(modname: str) -> tuple[types.ModuleType, _ModuleRes
     if _is_path_input_model_module(modname):
         file_path = Path(modname).resolve()
         if not file_path.exists():
-            msg = f"File not found: {modname!r}"
+            msg = f"File not found: {stable_repr(modname)}"
             raise Error(msg)
         return _load_module_from_path(file_path, modname)
 
     try:
         if importlib.util.find_spec(modname) is None:
-            msg = f"Cannot find module {modname!r}"
+            msg = f"Cannot find module {stable_repr(modname)}"
             raise Error(msg)
         return importlib.import_module(modname), None
     except ImportError as e:
-        msg = f"Cannot import module {modname!r}: {e}"
+        msg = f"Cannot import module {stable_repr(modname)}: {e}"
         raise Error(msg) from e
+
+
+def _load_input_model_object(
+    input_model: str,
+    loaded_modules: dict[str, types.ModuleType],
+    path_module_states: list[_ModuleRestoreState],
+) -> tuple[str, object]:
+    """Return the qualname and object of one import path, importing each module once."""
+    modname, qualname = _split_input_model(input_model)
+    if (module := loaded_modules.get(modname)) is None:
+        module, module_state = _load_input_model_module(modname)
+        if module_state is not None:
+            path_module_states.append(module_state)
+        loaded_modules[modname] = module
+    try:
+        return qualname, getattr(module, qualname)
+    except AttributeError as e:
+        msg = f"Module {stable_repr(modname)} has no attribute {stable_repr(qualname)}"
+        raise Error(msg) from e
+
+
+def _require_json_schema_input(input_file_type: InputFileType, source: str) -> None:
+    """Refuse an --input-file-type other than jsonschema for a model source."""
+    if input_file_type not in {InputFileType.Auto, InputFileType.JsonSchema}:
+        msg = (
+            f"--input-file-type must be 'jsonschema' (or omitted) "
+            f"when --input-model points to {source}, "
+            f"got '{input_file_type.value}'"
+        )
+        raise Error(msg)
 
 
 def _is_input_model_base_schema(value: object) -> bool:
@@ -254,43 +330,64 @@ def _is_input_model_base_schema(value: object) -> bool:
     return bool(cast("dict[str, object]", value).get("x-is-base-class"))
 
 
-# Types that are lost during JSON Schema conversion and need to be preserved
-_PRESERVED_TYPE_ORIGINS: dict[type, str] = {}
+_PRESERVED_TYPE_ORIGINS: dict[type, str] = {
+    set: "set",
+    frozenset: "frozenset",
+    defaultdict: "defaultdict",
+    OrderedDict: "OrderedDict",
+    Counter: "Counter",
+    deque: "deque",
+    ChainMap: "ChainMap",
+    AbstractSet: "AbstractSet",
+    ABCMutableSet: "MutableSet",
+    ABCMapping: "Mapping",
+    ABCMutableMapping: "MutableMapping",
+    ABCSequence: "Sequence",
+    ABCMutableSequence: "MutableSequence",
+}
+"""Origins whose type JSON Schema loses, keyed to the name x-python-type spells them with."""
+
+_VARIADIC_TUPLE_ARGS = 2
 
 # Marker for types that Pydantic cannot serialize to JSON Schema
 _UNSERIALIZABLE_MARKER = "x-python-unserializable"
 _UNION_BRANCH_MARKER = "x-python-union-branch"
-_UNSERIALIZABLE_SCHEMA_KEYS = frozenset({"anyOf", "oneOf", "allOf", "items", "prefixItems", "additionalProperties"})
+_UNSERIALIZABLE_SCHEMA_KEYS = SCHEMA_VALUE_KEYS.intersection(MODEL_VALUE_POSITIONS)
+"""The positions Pydantic writes the schema of a type expression at: branches and items, no named members."""
+_UNSERIALIZABLE_PART_KEYS = _UNSERIALIZABLE_SCHEMA_KEYS.difference(("anyOf", "oneOf"))
+"""Those positions without the union branches: the items, the additional properties and the ``allOf`` parts."""
 _FIELD_SCHEMA_NAME = "x-datamodel-code-generator-field-name"
-_MISSING_FIELD_SCHEMA_NAME = sentinel("_MISSING_FIELD_SCHEMA_NAME")
+_MISSING_FIELD_SCHEMA_NAME = Sentinel("_MISSING_FIELD_SCHEMA_NAME")
 
 
 class _FieldSchemaOwner(int):
-    """Owned scalar metadata survives Pydantic's recursive schema remapping."""
+    """Owned scalar metadata survives Pydantic's recursive schema remapping.
+
+    ``duplicate`` marks a property whose name more than one field of a class with a validation alias writes, which
+    is the only owner row ``legacy-input-model-validation-alias-property`` reads (``_iter_owned_properties``).
+    """
 
     field_name: str
     previous: Any
+    duplicate: bool
 
-    def __new__(cls, field_name: str, previous: Any) -> Self:
+    def __new__(cls, field_name: str, previous: Any, *, duplicate: bool) -> Self:
         owner = super().__new__(cls, 0)
         owner.field_name = field_name
         owner.previous = previous
+        owner.duplicate = duplicate
         return owner
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _FieldSchemaOwner:
         previous = self.previous
         if previous is not _MISSING_FIELD_SCHEMA_NAME:
             previous = deepcopy(previous, memo)
-        return type(self)(self.field_name, previous)
+        return type(self)(self.field_name, previous, duplicate=self.duplicate)
 
 
-# Type family constants
 _TYPE_FAMILY_ENUM = "enum"
-_TYPE_FAMILY_PYDANTIC = "pydantic"
-_TYPE_FAMILY_DATACLASS = "dataclass"
-_TYPE_FAMILY_TYPEDDICT = "typeddict"
-_TYPE_FAMILY_MSGSPEC = "msgspec"
 _TYPE_FAMILY_OTHER = "other"
+"""Source families beside the output families of ``_OutputModelFamily``."""
 
 
 def _runtime_python_type_expr(tp: object, *, full_name: bool = False) -> PythonTypeExpr:
@@ -306,6 +403,8 @@ def _runtime_python_type_expr(tp: object, *, full_name: bool = False) -> PythonT
 def _transport_python_type_expr(
     expression: PythonTypeExpr,
     expression_collector: PythonTypeExpressionCollector | None,
+    *,
+    arbitrary_types: bool = False,
 ) -> str:
     """Keep the public text contract while tokenizing the private parser path."""
     if expression_collector is not None:
@@ -325,31 +424,39 @@ def _transport_python_type_expr(
                     return PythonTypeName(parts[0])
             return item
 
-        return expression_collector.add(rewrite_python_type_expr(expression, bind_runtime_symbol_to_syntax))
+        return expression_collector.add(
+            rewrite_python_type_expr(expression, bind_runtime_symbol_to_syntax), arbitrary_types=arbitrary_types
+        )
     return render_python_type_expr(expression)
 
 
 def _serialize_python_type_full(
     tp: object,
     expression_collector: PythonTypeExpressionCollector | None = None,
+    *,
+    arbitrary_types: bool = False,
 ) -> str:
-    """Serialize ANY Python type to its string representation."""
+    """Serialize ANY Python type to its string representation.
+
+    ``arbitrary_types`` marks the type as one Pydantic builds only with ``arbitrary_types_allowed``, for the
+    collector's token (``PythonTypeExpressionCollector.add``).
+    """
     try:
-        return _transport_python_type_expr(_runtime_python_type_expr(tp), expression_collector)
+        return _transport_python_type_expr(
+            _runtime_python_type_expr(tp), expression_collector, arbitrary_types=arbitrary_types
+        )
     except ValueError as exc:
         raise Error(str(exc)) from None
 
 
 def _get_input_model_json_schema_class(
     definition_types: dict[str, type | str],
-    model_classes: Sequence[type] | None = None,
     *,
     preserve_type_identity: bool = False,
     preserve_generic_identity: bool = False,
     use_standard_schema: bool = False,
 ) -> type[GenerateJsonSchema]:
     """Get the InputModelJsonSchema class lazily."""
-    from pydantic.json_schema import GenerateJsonSchema  # noqa: PLC0415
 
     class InputModelJsonSchema(GenerateJsonSchema):
         """Custom schema generator that handles ALL unserializable types."""
@@ -357,67 +464,154 @@ def _get_input_model_json_schema_class(
         _unserializable_count = 0
 
         def union_schema(self, schema: Any) -> dict[str, Any]:
-            """Bind original choices only when this union needs annotation recovery."""
+            """Bind original choices only when this union needs annotation recovery.
+
+            A union that holds a reference is kept, so a reference written in place later binds to its choice too
+            (``_garbage_collect_definitions``).
+            """
             before = self._unserializable_count
+            references = len(self._references)
             result = super().union_schema(schema)
+            if references != len(self._references):
+                self._reference_unions.append((result, schema))
             if before == self._unserializable_count:
                 return result
-            targets = {
-                item[_UNSERIALIZABLE_MARKER]: branch
-                for branch in result.get("anyOf", [result])
-                for item in _iter_unserializable_schemas(branch)
-            }
-            for index, choice in enumerate(schema["choices"]):
-                _bind_union_choice(choice, targets, index)
+            _bind_union_choices(
+                schema,
+                {
+                    item[_UNSERIALIZABLE_MARKER]: branch
+                    for branch in result.get("anyOf", [result])
+                    for item in _iter_schema_nodes(branch)
+                    if item.get(_UNSERIALIZABLE_MARKER)
+                },
+            )
             return result
 
         has_field_schema_owners = False
+        _references: dict[int, tuple[JsonSchemaValue, _CoreSchemaOrField]]
+        _unwritable_refs: set[str]
+        _reference_unions: list[tuple[JsonSchemaValue, core_schema.UnionSchema]]
 
         def generate(self, schema: Any, mode: Any = "validation") -> dict[str, Any]:
             self.has_field_schema_owners = False
+            self._references = {}
+            self._unwritable_refs = set()
+            self._reference_unions = []
             result = super().generate(schema, mode=mode)
             type(self).has_field_schema_owners = self.has_field_schema_owners
             return result
 
+        @override
+        def generate_inner(self, schema: _CoreSchemaOrField) -> JsonSchemaValue:
+            """Record each reference with the innermost core schema that wrote it, for its union to bind it."""
+            result = super().generate_inner(schema)
+            if len(result) == 1 and isinstance(result.get("$ref"), str):
+                self._references.setdefault(id(result), (result, schema))
+            return result
+
+        @override
+        def _garbage_collect_definitions(self, schema: JsonSchemaValue) -> None:
+            """Drop the definitions nothing refers to once the classes with no JSON Schema are written in place."""
+            self._write_classes_in_place(schema)
+            super()._garbage_collect_definitions(schema)
+
+        def _write_classes_in_place(self, schema: JsonSchemaValue) -> None:
+            """Write each reference to the definition of a class with no JSON Schema in place.
+
+            Such a definition is the marker written for the core schema of its ``ref`` (``_mark_unwritable``), so the
+            class's own schema is the one Pydantic cannot write, which the output wrote as a class of no value.
+            Once every definition is written, each reference to one, in the schema and in each definition, reads as
+            Pydantic writes the class without a ``ref``, beside the reference's own keys, so the field takes the
+            class it is annotated with; the definition, referenced nowhere then, goes with Pydantic's unused ones. A
+            definition holding the class beside other schema keeps its references. A reference written in place in a
+            union binds to its choice, like a marker the union holds (``union_schema``).
+            """
+            if not (
+                classes := {
+                    json_ref: definition
+                    for json_ref, defs_ref in self.json_to_defs_refs.items()
+                    if self.defs_to_core_refs[defs_ref][0] in self._unwritable_refs
+                    and (definition := self.definitions.get(defs_ref)) is not None
+                    and definition.get(_UNSERIALIZABLE_MARKER)
+                }
+            ):
+                return
+            in_place: dict[int, _CoreSchemaOrField] = {}
+            for node in [*_iter_json_refs(schema), *_iter_json_refs(list(self.definitions.values()))]:
+                if (definition := classes.get(node.get("$ref", ""))) is None:
+                    continue
+                keys = {key: value for key, value in node.items() if key != "$ref"}
+                node.clear()
+                node.update(deepcopy(definition))
+                node.update(keys)
+                if (reference := self._references.get(id(node))) is not None:
+                    in_place[id(node)] = reference[1]
+            for result, union in self._reference_unions:
+                _bind_union_choices(
+                    union,
+                    {
+                        id(in_place[id(item)]): branch
+                        for branch in result.get("anyOf", [result])
+                        for item in _iter_schema_nodes(branch)
+                        if id(item) in in_place
+                    },
+                )
+
         def _named_required_fields_schema(self, named_required_fields: Any) -> dict[str, Any]:
-            for _name, _required, field in named_required_fields:
-                if self.by_alias and field.get("validation_alias") is not None:
-                    break
-            else:
-                return super()._named_required_fields_schema(named_required_fields)
+            """Mark the properties Pydantic writes with the field it writes each for (``_FieldSchemaOwner``).
 
-            schema_names: set[str] = set()
-            duplicates: set[str] = set()
-            for name, _required, field in named_required_fields:
-                schema_name = self._get_alias_name(field, name)
-                if schema_name in schema_names:
-                    duplicates.add(schema_name)
-                schema_names.add(schema_name)
-            if not duplicates:
-                return super()._named_required_fields_schema(named_required_fields)
-
-            field_names = {
-                id(field): name
+            A property is named as Pydantic names it, and its owner is the last field written under that name, as the
+            last one's schema is the one Pydantic keeps; a field Pydantic omits writes nothing. ``duplicate`` marks one
+            of several fields of its name in a class with a validation alias. Only where fields share a name does the
+            write record which field each property last took (``_write_owned_fields``).
+            """
+            schema_names = {
+                id(field): (name, self._get_alias_name(field, name) if self.by_alias else name)
                 for name, _required, field in named_required_fields
-                if self._get_alias_name(field, name) in duplicates
             }
+            shared = {name for name, count in Counter(name for _, name in schema_names.values()).items() if count > 1}
+            duplicates = (
+                shared
+                if self.by_alias
+                and any(field.get("validation_alias") is not None for _name, _required, field in named_required_fields)
+                else set()
+            )
+            owners: dict[str, str] = {}
+            if shared:
+                result = self._write_owned_fields(named_required_fields, schema_names, owners)
+            else:
+                owners.update((schema_name, field_name) for field_name, schema_name in schema_names.values())
+                result = super()._named_required_fields_schema(named_required_fields)
+            properties = result["properties"]
+            for schema_name, field_name in owners.items():
+                if (prop := properties.get(schema_name)) is not None:
+                    prop[_FIELD_SCHEMA_NAME] = _FieldSchemaOwner(
+                        field_name,
+                        prop.get(_FIELD_SCHEMA_NAME, _MISSING_FIELD_SCHEMA_NAME),
+                        duplicate=schema_name in duplicates,
+                    )
+                    self.has_field_schema_owners = True
+            return result
+
+        def _write_owned_fields(
+            self,
+            named_required_fields: Sequence[tuple[str, bool, _CoreSchemaField]],
+            schema_names: dict[int, tuple[str, str]],
+            owners: dict[str, str],
+        ) -> JsonSchemaValue:
+            """Write the fields of a class, recording in ``owners`` the field each written property name last took."""
             previous_generate_inner = self.generate_inner
             previous_override = self.__dict__.get("generate_inner")
 
             def generate_owned_field(schema: Any) -> dict[str, Any]:
                 result = previous_generate_inner(schema)
-                if (field_name := field_names.get(id(schema))) is None:
-                    return result
-                self.has_field_schema_owners = True
-                return {
-                    **result,
-                    _FIELD_SCHEMA_NAME: _FieldSchemaOwner(
-                        field_name, result.get(_FIELD_SCHEMA_NAME, _MISSING_FIELD_SCHEMA_NAME)
-                    ),
-                }
+                if (names := schema_names.get(id(schema))) is not None:
+                    field_name, schema_name = names
+                    owners[schema_name] = field_name
+                return result
 
             # Keep any definition-identity hook in the delegate, and intercept only
-            # this affected field group. Remove the instance binding afterwards.
+            # this field group. Remove the instance binding afterwards.
             self.__dict__["generate_inner"] = generate_owned_field
             try:
                 return super()._named_required_fields_schema(named_required_fields)
@@ -427,16 +621,24 @@ def _get_input_model_json_schema_class(
                 else:
                     self.__dict__["generate_inner"] = previous_override
 
+        def _mark_unwritable(self, schema: _CoreSchemaOrField) -> None:
+            """Count a schema Pydantic cannot write, and record its ``ref``: the definition of a class of no schema."""
+            self._unserializable_count += 1
+            if (ref := schema.get("ref")) is not None:
+                self._unwritable_refs.add(ref)
+
         def handle_invalid_for_json_schema(
             self,
             schema: Any,
             error_info: Any,  # noqa: ARG002
         ) -> dict[str, Any]:
             """Catch ALL types that Pydantic can't serialize to JSON Schema."""
-            self._unserializable_count += 1
+            self._mark_unwritable(schema)
             return {
                 "type": "object",
-                _UNSERIALIZABLE_MARKER: id(schema),
+                _UNSERIALIZABLE_MARKER: (
+                    _ArbitraryTypeMarker(id(schema)) if _needs_arbitrary_types(schema) else id(schema)
+                ),
             }
 
         def callable_schema(
@@ -444,7 +646,7 @@ def _get_input_model_json_schema_class(
             schema: Any,
         ) -> dict[str, Any]:
             """Handle Callable types - these raise before handle_invalid_for_json_schema."""
-            self._unserializable_count += 1
+            self._mark_unwritable(schema)
             return {
                 "type": "string",
                 _UNSERIALIZABLE_MARKER: id(schema),
@@ -453,7 +655,13 @@ def _get_input_model_json_schema_class(
     class IdentifiedInputModelJsonSchema(
         cast("Any", GenerateJsonSchema if use_standard_schema else InputModelJsonSchema)
     ):
-        """Retain Pydantic's definition-to-runtime-type correspondence when merging."""
+        """Retain Pydantic's definition-to-runtime-type correspondence when merging.
+
+        ``merged_definition_names`` are the definitions of the last schema that Pydantic merged from distinct types,
+        which name no one class.
+        """
+
+        merged_definition_names: frozenset[str] = frozenset()
 
         def generate_inner(self, schema: Any) -> dict[str, Any]:
             if (ref := schema.get("ref")) and (cls := schema.get("cls")):
@@ -494,54 +702,64 @@ def _get_input_model_json_schema_class(
                             ]
             remapping = super()._build_definitions_remapping()
             definition_types.clear()
+            merged: set[str] = set()
             for defs_ref in self.definitions:
                 core_ref, _mode = self.defs_to_core_refs[defs_ref]
-                definition_types[remapping.remap_defs_ref(defs_ref)] = core_types.get(core_ref, core_ref)
+                name, model = remapping.remap_defs_ref(defs_ref), core_types.get(core_ref, core_ref)
+                if definition_types.setdefault(name, model) is not model:
+                    merged.add(name)
+                definition_types[name] = model
+            type(self).merged_definition_names = frozenset(merged)
             return remapping
 
     core_types: dict[str, type] = {}
-    if hasattr(GenerateJsonSchema, "_build_definitions_remapping"):
-        return IdentifiedInputModelJsonSchema
-
-    class LegacyIdentifiedInputModelJsonSchema(IdentifiedInputModelJsonSchema):
-        """Pydantic 2.0 records its final names directly in defs_to_core_refs."""
-
-        def generate(self, schema: Any, mode: Any = "validation") -> dict[str, Any]:
-            nonlocal legacy_types_loaded
-            result = super().generate(schema, mode=mode)
-            definition_types.clear()
-            for name in self.definitions:
-                core_ref, _mode = self.defs_to_core_refs[name]
-                if core_ref not in core_types and not legacy_types_loaded:
-                    _collect_core_type_identities(model_classes or (), core_types)
-                    legacy_types_loaded = True
-                definition_types[name] = core_types.get(core_ref, core_ref)
-            return result
-
-    legacy_types_loaded = False
-    return LegacyIdentifiedInputModelJsonSchema
+    return IdentifiedInputModelJsonSchema
 
 
-def _collect_core_type_identities(models: Iterable[type], core_types: dict[str, type]) -> None:
-    """Recover legacy core-ref identities without discarding same-name types."""
-    pending: list[Any] = list(models)
-    visited: set[type] = set()
+def _plain_class(tp: object) -> TypeIs[type]:
+    """Return whether an annotation names a class itself, not a generic alias or another special form."""
+    return get_origin(tp) is None and isinstance(tp, type)
+
+
+def _model_class(tp: object) -> TypeIs[type[BaseModel]]:
+    """Return whether an object is a Pydantic model class (`BaseModel` itself included)."""
+    return isinstance(tp, type) and issubclass(tp, BaseModel)
+
+
+def _annotation_nodes(annotation: object) -> Iterator[tuple[Any, tuple[int, ...]]]:
+    """Yield an annotation, then each argument below it in written order, with the argument indexes that lead to it.
+
+    Every walk of an annotation reads this descent (``get_args``); what it records of the nodes is its own.
+    """
+    pending: list[tuple[Any, tuple[int, ...]]] = [(annotation, ())]
     while pending:
-        annotation = pending.pop()
-        if get_origin(annotation) is None and isinstance(annotation, type):
-            if annotation in visited:
-                continue
-            visited.add(annotation)
-            core_types[f"{annotation.__module__}.{annotation.__qualname__}:{id(annotation)}"] = annotation
-            if fields := getattr(annotation, "model_fields", None):
-                pending.extend(field.annotation for field in fields.values())
-            elif (
-                is_dataclass(annotation)
-                or hasattr(annotation, "__required_keys__")
-                or hasattr(annotation, "__struct_fields__")
-            ):
-                pending.extend(_get_type_hints_safe(annotation).values())
-        pending.extend(get_args(annotation))
+        node, indexes = pending.pop()
+        yield node, indexes
+        if arguments := get_args(node):
+            pending.extend(reversed([(argument, (*indexes, index)) for index, argument in enumerate(arguments)]))
+
+
+def _reached_classes(
+    annotations: Iterable[object], visited: set[type], *, every_kind: bool
+) -> Iterator[tuple[type, str]]:
+    """Yield each class the annotations name with its family, a followed class before the classes its fields reach.
+
+    The family is read once for each class met. The walk follows a Pydantic model, with ``every_kind`` every class
+    with typed fields (a dataclass, a TypedDict, a msgspec Struct), where it first meets it: in written order, right
+    after the class itself. ``visited`` takes the classes followed, each of which is yielded once; any other class is
+    yielded wherever an annotation names it.
+    """
+    for annotation in annotations:
+        for node, _ in _annotation_nodes(annotation):
+            if _plain_class(node) and node not in visited:
+                family = _get_type_family(node)
+                yield node, family
+                # A class of no family has no fields to follow.
+                if family != _TYPE_FAMILY_OTHER and (
+                    _model_class(node) or (every_kind and _typed_fields_family(node) is not None)
+                ):
+                    visited.add(node)
+                    yield from _reached_classes(_model_field_annotations(node).values(), visited, every_kind=every_kind)
 
 
 def _colliding_type_names(definition_types: Iterable[type | str]) -> set[str]:
@@ -568,28 +786,26 @@ def _colliding_definition_types(definition_types: ABCMapping[str, type | str]) -
     }
 
 
-def _is_type_origin(annotation: type) -> bool:
-    """Check if annotation is Type[X]."""
-    origin = get_origin(annotation)
-    return origin is type
-
-
-def _iter_unserializable_schemas(value: Any) -> Iterator[dict[str, Any]]:
+def _iter_schema_nodes(value: Any) -> Iterator[dict[str, Any]]:
+    """Yield each schema of a type expression before its branches and items are visited."""
     if isinstance(value, dict):
-        if value.get(_UNSERIALIZABLE_MARKER):
-            yield value
+        yield value
         for key, item in value.items():
             if key in _UNSERIALIZABLE_SCHEMA_KEYS:
-                yield from _iter_unserializable_schemas(item)
+                yield from _iter_schema_nodes(item)
     elif isinstance(value, list):
         for item in value:
-            yield from _iter_unserializable_schemas(item)
+            yield from _iter_schema_nodes(item)
 
 
 class _UnionBranchIndex(int):
     """Identify generated provenance while retaining a caller's same-named extension."""
 
     original: tuple[Any, ...] = ()
+
+
+class _ArbitraryTypeMarker(int):
+    """The marker of a node that Pydantic builds only with ``arbitrary_types_allowed`` (``_needs_arbitrary_types``)."""
 
 
 def _consume_union_branch(schema: dict[str, Any]) -> int | None:
@@ -621,34 +837,109 @@ def _bind_union_choice(value: Any, targets: dict[int, dict[str, Any]], index: in
             _bind_union_choice(item, targets, index)
 
 
-def _has_unserializable_schema(value: Any) -> bool:
+def _bind_union_choices(union: core_schema.UnionSchema, targets: dict[int, JsonSchemaValue]) -> None:
+    """Bind each branch of a union's schema in ``targets``, keyed by a core schema its choice holds, to the choice."""
+    for index, choice in enumerate(union["choices"]):
+        _bind_union_choice(choice, targets, index)
+
+
+def _iter_json_refs(value: object) -> Iterator[JsonSchemaValue]:
+    """Yield each schema of a JSON Schema with a ``$ref``: every dict with a string ``$ref`` at any depth.
+
+    That is where Pydantic finds the references to its definitions when it drops the unused ones.
+    """
     if isinstance(value, dict):
-        return bool(value.get(_UNSERIALIZABLE_MARKER)) or any(
-            _has_unserializable_schema(item) for key, item in value.items() if key in _UNSERIALIZABLE_SCHEMA_KEYS
-        )
-    return isinstance(value, list) and any(_has_unserializable_schema(item) for item in value)
+        if isinstance(value.get("$ref"), str):
+            yield value
+        for item in value.values():
+            yield from _iter_json_refs(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_json_refs(item)
+
+
+def _needs_arbitrary_types(schema: dict[str, object]) -> bool:
+    """Return whether a core schema is the instance check Pydantic builds only with ``arbitrary_types_allowed``.
+
+    That is an ``is-instance`` node of a class other than ``type``, whose own schema Pydantic writes natively, and
+    that names no ``__get_pydantic_core_schema__``: a class with that hook builds without the config.
+    """
+    return (
+        schema.get("type") == "is-instance"
+        and (cls := schema.get("cls")) is not type
+        and not hasattr(cls, "__get_pydantic_core_schema__")
+    )
+
+
+def _has_unserializable_schema(value: Any) -> bool:
+    return any(node.get(_UNSERIALIZABLE_MARKER) for node in _iter_schema_nodes(value))
+
+
+def _names_arbitrary_type(value: object, expression_collector: PythonTypeExpressionCollector | None) -> bool:
+    """Return whether the type written at a schema names a class Pydantic builds only with ``arbitrary_types_allowed``.
+
+    That type covers every node of the schema: a node marked so (``_ArbitraryTypeMarker``) and a node, such as a union
+    branch, whose ``x-python-type`` already spells such a type (``PythonTypeExpressionCollector.has_arbitrary_types``).
+    """
+    return any(
+        isinstance(node.get(_UNSERIALIZABLE_MARKER), _ArbitraryTypeMarker)
+        or (expression_collector is not None and expression_collector.has_arbitrary_types(node.get("x-python-type")))
+        for node in _iter_schema_nodes(value)
+    )
 
 
 def _remove_unserializable_markers(value: Any) -> None:
-    if isinstance(value, dict):
-        value.pop(_UNSERIALIZABLE_MARKER, None)
-        _consume_union_branch(value)
-        for key, item in value.items():
-            if key in _UNSERIALIZABLE_SCHEMA_KEYS:
-                _remove_unserializable_markers(item)
-    elif isinstance(value, list):
-        for item in value:
-            _remove_unserializable_markers(item)
+    for node in _iter_schema_nodes(value):
+        node.pop(_UNSERIALIZABLE_MARKER, None)
+        _consume_union_branch(node)
+
+
+def _remove_union_markers(prop: dict[str, object]) -> None:
+    """Remove the markers of each union in a property that has another branch than ``None``."""
+    for branches in [node.get("anyOf", node.get("oneOf", ())) for node in _iter_schema_nodes(prop)]:
+        if sum(branch != {"type": "null"} for branch in branches) > 1:
+            _remove_unserializable_markers(branches)
+
+
+_CONTAINER_PARTS: dict[object, tuple[str, int]] = {
+    **dict.fromkeys(
+        (list, set, frozenset, deque, tuple, AbstractSet, ABCMutableSet, ABCSequence, ABCMutableSequence), ("items", 0)
+    ),
+    **dict.fromkeys((dict, defaultdict, OrderedDict, ABCMapping, ABCMutableMapping), ("additionalProperties", 1)),
+}
+"""The position Pydantic writes the items or the values of a container at, and the argument that types them, by the
+container's origin; a tuple is one of a single item type (``tuple[X, ...]``)."""
+
+
+def _part_annotations(prop: JsonSchemaValue, annotation: object) -> Iterator[tuple[JsonSchemaValue, object]]:
+    """Pair each part of a container's schema with the annotation of what it holds.
+
+    The parts are the items of a list, a set, a sequence or a tuple of one item type, the values of a mapping and each
+    item of a tuple of fixed items. The schema an ``x-python-type`` of a container fits types the container's items
+    from the item schemas, so an item that Pydantic cannot write takes the Python type of its own annotation there. A
+    container of another class has no part.
+    """
+    while get_origin(annotation) is Annotated:
+        annotation = get_args(annotation)[0]
+    origin, args = get_origin(annotation), get_args(annotation)
+    if origin is tuple and (len(args) != _VARIADIC_TUPLE_ARGS or args[1] is not Ellipsis):
+        yield from zip(prop.get("prefixItems", ()), args, strict=False)
+    elif (position := _CONTAINER_PARTS.get(origin)) is not None and isinstance(part := prop.get(position[0]), dict):
+        yield part, args[position[1]]
 
 
 def _process_unserializable_property(
     prop: dict[str, Any],
-    annotation: type,
+    annotation: object,
     expression_collector: PythonTypeExpressionCollector | None = None,
     *,
     in_union: bool = False,
+    released_typed_root_forms: bool = False,
 ) -> None:
-    """Process a single property, handling anyOf/oneOf/items structures."""
+    """Process a single property, handling anyOf/oneOf/items structures.
+
+    ``released_typed_root_forms`` leaves a ``type[...]`` annotation without its Python type.
+    """
     if branches := prop.get("anyOf", prop.get("oneOf")):
         if not in_union and not _has_unserializable_schema(prop):
             return
@@ -662,26 +953,29 @@ def _process_unserializable_property(
         for item in branches:
             index = _consume_union_branch(item)
             branch_annotation = args[index] if args and index is not None else args[0] if len(args) == 1 else annotation
-            _process_unserializable_property(item, branch_annotation, expression_collector, in_union=True)
+            _process_unserializable_property(
+                item,
+                branch_annotation,
+                expression_collector,
+                in_union=True,
+                released_typed_root_forms=released_typed_root_forms,
+            )
     elif prop.get(_UNSERIALIZABLE_MARKER):
-        _set_python_type_for_unserializable(prop, annotation, expression_collector)
-    elif ("items" in prop or "prefixItems" in prop or "additionalProperties" in prop or "allOf" in prop) and (
-        _has_unserializable_schema(prop)
-    ):
-        prop["x-python-type"] = _serialize_python_type_full(annotation, expression_collector)
+        prop["x-python-type"] = _serialize_python_type_full(
+            annotation, expression_collector, arbitrary_types=_names_arbitrary_type(prop, expression_collector)
+        )
+        prop.pop(_UNSERIALIZABLE_MARKER, None)
+    elif not _UNSERIALIZABLE_PART_KEYS.isdisjoint(prop) and _has_unserializable_schema(prop):
+        prop["x-python-type"] = _serialize_python_type_full(
+            annotation, expression_collector, arbitrary_types=_names_arbitrary_type(prop, expression_collector)
+        )
+        for part, part_annotation in _part_annotations(prop, annotation):
+            _process_unserializable_property(
+                part, part_annotation, expression_collector, released_typed_root_forms=released_typed_root_forms
+            )
         _remove_unserializable_markers(prop)
-    elif not in_union and _is_type_origin(annotation):
+    elif not in_union and not released_typed_root_forms and get_origin(annotation) is type:
         prop["x-python-type"] = _serialize_python_type_full(annotation, expression_collector)
-
-
-def _set_python_type_for_unserializable(
-    item: dict[str, Any],
-    annotation: type,
-    expression_collector: PythonTypeExpressionCollector | None = None,
-) -> None:
-    """Set x-python-type and clean up markers."""
-    item["x-python-type"] = _serialize_python_type_full(annotation, expression_collector)
-    item.pop(_UNSERIALIZABLE_MARKER, None)
 
 
 def _input_model_field_wire_name(field_name: str, field_info: Any) -> str:
@@ -696,83 +990,102 @@ def _input_model_field_wire_name(field_name: str, field_info: Any) -> str:
     return field_name
 
 
+def _iter_owned_properties(
+    properties: dict[str, Any], model_fields: dict[str, Any]
+) -> Iterator[tuple[Any, dict[str, Any]]]:
+    """Pair each field with its property, skipping a property that another field of the same wire name owns.
+
+    The wire name is the one the validation alias predicts (``_input_model_field_wire_name``). The owner is the field
+    the schema marks as one of several of the property's name (``_FieldSchemaOwner.duplicate``), else the last field
+    of the wire name, whose schema Pydantic writes for the property.
+    """
+    wire_names = {name: _input_model_field_wire_name(name, field_info) for name, field_info in model_fields.items()}
+    last_fields = {wire_name: name for name, wire_name in wire_names.items()}
+    for field_name, field_info in model_fields.items():
+        if (prop := properties.get(wire_name := wire_names[field_name])) is None:
+            continue
+        owner = prop.get(_FIELD_SCHEMA_NAME)
+        if (
+            owner.field_name if isinstance(owner, _FieldSchemaOwner) and owner.duplicate else last_fields[wire_name]
+        ) == field_name:
+            yield field_info, prop
+
+
 def _add_python_type_for_unserializable(
     schema: dict[str, Any],
     model: type,
-    visited_defs: set[str] | None = None,
+    schema_types: ABCMapping[str, type | str],
     expression_collector: PythonTypeExpressionCollector | None = None,
+    *,
+    released_typed_root_forms: bool = False,
 ) -> dict[str, Any]:
-    """Add x-python-type to ALL fields marked as unserializable."""
-    if visited_defs is None:
-        visited_defs = set()
+    """Add x-python-type to ALL fields marked as unserializable.
 
-    if "properties" in schema:
-        model_fields = getattr(model, "model_fields", {})
-        for field_name, field_info in model_fields.items():
-            schema_name = _input_model_field_wire_name(field_name, field_info)
-            if (prop := schema["properties"].get(schema_name)) is not None:
-                owner = prop.get(_FIELD_SCHEMA_NAME)
-                if isinstance(owner, _FieldSchemaOwner) and owner.field_name != field_name:
-                    continue
-                _process_unserializable_property(prop, field_info.annotation, expression_collector)
+    The root is ``model``; a definition is the class the schema generation recorded for its name in ``schema_types``
+    (``_get_input_model_json_schema_class``), whatever its kind and whatever other class shares its name. Each field is
+    paired with the property the generator wrote for it (``_model_properties``), under whatever name Pydantic wrote it.
+    A marker no field is paired with is removed: it never leaves the schema. Those are the fields of a generic
+    dataclass or TypedDict, whose recorded class is the unspecialised one, with type variables in its annotations.
 
-    if "$defs" in schema:
-        nested_models = _collect_nested_models(model)
-        model_name = getattr(model, "__name__", None)
-        if model_name:  # pragma: no branch
-            nested_models[model_name] = model
-        for def_name, def_schema in schema["$defs"].items():
-            if def_name in visited_defs:  # pragma: no cover
-                continue
-            visited_defs.add(def_name)
-            if def_name in nested_models:  # pragma: no branch
-                _add_python_type_for_unserializable(
-                    def_schema,
-                    nested_models[def_name],
-                    visited_defs,
-                    expression_collector,
+    ``released_typed_root_forms`` keeps the forms a dataclass or TypedDict root wrote on the reuse path before these
+    types were added: a ``type[...]`` field stays ``Any``, and a union with another branch than ``None`` keeps its
+    marked branches as written.
+    """
+    definitions = schema.get("$defs", {})
+    classes = [
+        (definition, definition_type)
+        for name, definition in definitions.items()
+        if isinstance(definition_type := schema_types.get(name), type)
+        and (_model_class(definition_type) or not getattr(definition_type, "__parameters__", ()))
+    ]
+    for definition, definition_type in [(schema, model), *classes]:
+        if properties := definition.get("properties"):
+            for annotation, prop in _model_properties(properties, definition_type, "written"):
+                if released_typed_root_forms:
+                    _remove_union_markers(prop)
+                _process_unserializable_property(
+                    prop, annotation, expression_collector, released_typed_root_forms=released_typed_root_forms
                 )
-
+        elif _model_class(definition_type) and definition_type.__pydantic_root_model__:
+            _process_unserializable_property(
+                definition, definition_type.model_fields["root"].annotation, expression_collector
+            )
+    for definition in (schema, *definitions.values()):
+        for node in (definition, *definition.get("properties", {}).values()):
+            _remove_unserializable_markers(node)
     return schema
-
-
-def _init_preserved_type_origins() -> dict[type, str]:
-    """Initialize preserved type origins mapping (lazy initialization)."""
-    return {
-        set: "set",
-        frozenset: "frozenset",
-        defaultdict: "defaultdict",
-        OrderedDict: "OrderedDict",
-        Counter: "Counter",
-        deque: "deque",
-        ChainMap: "ChainMap",
-        AbstractSet: "AbstractSet",
-        ABCMutableSet: "MutableSet",
-        ABCMapping: "Mapping",
-        ABCMutableMapping: "MutableMapping",
-        ABCSequence: "Sequence",
-        ABCMutableSequence: "MutableSequence",
-    }
-
-
-def _get_preserved_type_origins() -> dict[type, str]:
-    """Get the preserved type origins mapping, initializing if needed."""
-    global _PRESERVED_TYPE_ORIGINS  # noqa: PLW0603
-    if not _PRESERVED_TYPE_ORIGINS:
-        _PRESERVED_TYPE_ORIGINS = _init_preserved_type_origins()
-    return _PRESERVED_TYPE_ORIGINS
 
 
 def _serialize_python_type(
     tp: type,
     expression_collector: PythonTypeExpressionCollector | None = None,
     generic_names: dict[type, str] | None = None,
+    *,
+    arbitrary_types: bool = False,
 ) -> str | None:
-    """Serialize Python type to a string for x-python-type field."""
+    """Serialize Python type to a string for x-python-type field.
+
+    ``arbitrary_types`` keeps the mark of the ``x-python-type`` values the type replaces (``_names_arbitrary_type``).
+    """
     expression = _preserved_python_type_expr(tp)
     if expression is not None and generic_names:
         expression = _preserved_python_type_expr(tp, generic_names)
-    return _transport_python_type_expr(expression, expression_collector) if expression is not None else None
+    expression = expression or _variadic_tuple_expr(tp, generic_names)
+    if expression is None:
+        return None
+    return _transport_python_type_expr(expression, expression_collector, arbitrary_types=arbitrary_types)
+
+
+def _variadic_tuple_expr(tp: type, generic_names: dict[type, str] | None = None) -> PythonTypeExpr | None:
+    """Spell a field typed as a variadic tuple, which JSON Schema writes as a list, for --use-x-python-type-as-written.
+
+    Only the field itself is spelled: a tuple inside a union stays a list.
+    """
+    args = get_args(tp)
+    if get_origin(tp) is not tuple or len(args) != _VARIADIC_TUPLE_ARGS or args[1] is not Ellipsis:
+        return None
+    item = _preserved_python_type_expr(args[0], generic_names) or _imported_python_type_expr(args[0])
+    return PythonTypeSubscript(PythonTypeName("tuple"), (item, PythonTypeEllipsis()))
 
 
 def _preserved_python_type_expr(tp: type, generic_names: dict[type, str] | None = None) -> PythonTypeExpr | None:  # ruff: ignore[too-many-return-statements]
@@ -781,68 +1094,64 @@ def _preserved_python_type_expr(tp: type, generic_names: dict[type, str] | None 
         return PythonTypeName(name)
     origin: type | None = get_origin(tp)
     args = get_args(tp)
-    preserved_origins = _get_preserved_type_origins()
 
-    is_union = origin is Union or (hasattr(types, "UnionType") and origin is types.UnionType)
-    if is_union:
-        if args:
-            nested = tuple(_preserved_python_type_expr(argument, generic_names) for argument in args)
-            if any(expression is not None for expression in nested):
-                return PythonTypeUnion(
-                    tuple(
-                        expression or _runtime_python_type_expr(argument, full_name=True)
-                        for expression, argument in zip(nested, args, strict=True)
-                    )
-                )
-        return None  # pragma: no cover
+    if origin is Union or origin is types.UnionType:
+        return PythonTypeUnion(arguments) if (arguments := _with_full_fallback(args, generic_names)) else None
 
     if origin is Annotated:
         if args:
-            return _preserved_python_type_expr(args[0], generic_names) or _runtime_python_type_expr(
-                args[0], full_name=True
-            )
-        return None  # pragma: no cover
+            return _preserved_python_type_expr(args[0], generic_names) or _imported_python_type_expr(args[0])
+        return None  # pragma: no cover - not proven unreachable
 
     type_name: str | None = None
     if origin is not None:
-        type_name = preserved_origins.get(origin)
-        if type_name is None and getattr(origin, "__module__", None) == "collections":  # pragma: no cover
+        type_name = _PRESERVED_TYPE_ORIGINS.get(origin)
+        if type_name is None and getattr(origin, "__module__", None) == "collections":
             type_name = _simple_type_name(origin)
     if type_name is not None:
-        if args:
-            return PythonTypeSubscript(
-                PythonTypeName(type_name),
-                tuple(
-                    _preserved_python_type_expr(argument, generic_names)
-                    or _runtime_python_type_expr(argument, full_name=True)
-                    for argument in args
-                ),
-            )
-        return PythonTypeName(type_name)  # pragma: no cover
+        if arguments := _with_full_fallback(args, generic_names, optional=False):
+            return PythonTypeSubscript(PythonTypeName(type_name), arguments)
+        return PythonTypeName(type_name)
 
-    if args:
-        nested = tuple(_preserved_python_type_expr(argument, generic_names) for argument in args)
-        if any(expression is not None for expression in nested):
-            return PythonTypeSubscript(
-                PythonTypeName(_simple_type_name(origin or tp)),
-                tuple(
-                    expression or _runtime_python_type_expr(argument, full_name=True)
-                    for expression, argument in zip(nested, args, strict=True)
-                ),
-            )
-
+    if arguments := _with_full_fallback(args, generic_names):
+        return PythonTypeSubscript(PythonTypeName(_simple_type_name(origin or tp)), arguments)
     return None
 
 
+def _with_full_fallback(
+    args: tuple[Any, ...], generic_names: dict[type, str] | None, *, optional: bool = True
+) -> tuple[PythonTypeExpr, ...] | None:
+    """Keep each preserved argument and spell the others with their full runtime name.
+
+    With ``optional``, return None when no argument is preserved; otherwise resolve each argument before the next.
+    """
+    nested: Iterable[PythonTypeExpr | None] = (
+        _preserved_python_type_expr(argument, generic_names) for argument in args
+    )
+    if optional:
+        nested = tuple(nested)
+        if all(expression is None for expression in nested):
+            return None
+    return tuple(
+        expression or _imported_python_type_expr(argument) for expression, argument in zip(nested, args, strict=True)
+    )
+
+
+def _imported_python_type_expr(tp: object) -> PythonTypeExpr:
+    """Spell a type of a field by its full runtime name, which the output imports, and note the classes it names."""
+    if (imported := _IMPORTED_TYPES.get()) is not None:
+        imported.update(node for node, _ in _annotation_nodes(tp) if _plain_class(node))
+    return _runtime_python_type_expr(tp, full_name=True)
+
+
 def _simple_type_name(tp: type) -> str:
-    """Get a simple string representation of a type."""
     if tp is type(None):
         return "None"
     if get_origin(tp) is not None:
         return str(tp).replace("typing.", "")
     if hasattr(tp, "__name__"):
         return tp.__name__
-    return str(tp).replace("typing.", "")  # pragma: no cover
+    return str(tp).replace("typing.", "")  # pragma: no cover - not proven unreachable
 
 
 def _full_type_name(tp: type) -> str:
@@ -854,81 +1163,93 @@ def _full_type_name(tp: type) -> str:
     return render_python_type_expr(_runtime_python_type_expr(tp, full_name=True))
 
 
-def _collect_nested_models(model: type, visited: set[type] | None = None) -> dict[str, type]:
-    """Collect all nested types (BaseModel, Enum, dataclass) from a model's fields."""
+def _collect_nested_models(
+    model: type, visited: set[type] | None = None, *, every_kind: bool = False
+) -> dict[str, type]:
+    """Collect by name the nested types (BaseModel, Enum, dataclass, TypedDict, msgspec Struct) a model's fields reach.
+
+    The fields of nested models are followed; with ``every_kind`` those of dataclasses, TypedDicts and msgspec Structs
+    too. Of two classes of one name the one the walk meets later stays. ``visited`` takes the model and the classes
+    followed.
+    """
     if visited is None:
         visited = set()
-
-    if model in visited:  # pragma: no cover
-        return {}
     visited.add(model)
-
-    result: dict[str, type] = {}
-
-    model_fields = getattr(model, "model_fields", None)
-    if model_fields is not None:
-        for field_info in model_fields.values():
-            tp = field_info.annotation
-            _find_models_in_type(tp, result, visited)
-    else:
-        type_hints = _get_type_hints_safe(model)
-        for tp in type_hints.values():
-            _find_models_in_type(tp, result, visited)
-
-    return result
-
-
-def _find_models_in_type(tp: type, result: dict[str, type], visited: set[type]) -> None:
-    """Recursively find BaseModel, Enum, dataclass, TypedDict, and msgspec in a type annotation."""
-    if get_origin(tp) is None and isinstance(tp, type) and tp not in visited:
-        if issubclass(tp, BaseModel):
-            result[tp.__name__] = tp
-            result.update(_collect_nested_models(tp, visited))
-        elif (
-            issubclass(tp, PyEnum)
-            or is_dataclass(tp)
-            or hasattr(tp, "__required_keys__")
-            or hasattr(tp, "__struct_fields__")
-        ):
-            result[tp.__name__] = tp
-
-    for arg in get_args(tp):
-        _find_models_in_type(arg, result, visited)
+    return {
+        nested.__name__: nested
+        for nested, family in _reached_classes(_model_field_annotations(model).values(), visited, every_kind=every_kind)
+        if family != _TYPE_FAMILY_OTHER
+    }
 
 
 def _get_type_hints_safe(obj: type) -> dict[str, Any]:
     """Safely get type hints from a class, handling forward references."""
     try:
         return get_type_hints(obj)
-    except Exception:  # noqa: BLE001  # pragma: no cover
+    except Exception:  # noqa: BLE001  # pragma: no cover - get_type_hints of a class whose hints do not resolve
         return getattr(obj, "__annotations__", {})
 
 
-def _add_python_type_to_properties(
-    properties: dict[str, Any],
-    model_fields: dict[str, Any],
-    expression_collector: PythonTypeExpressionCollector | None = None,
-    generic_names: dict[type, str] | None = None,
-) -> None:
-    """Add x-python-type to properties dict for given model fields."""
-    for field_name, field_info in model_fields.items():
-        schema_name = _input_model_field_wire_name(field_name, field_info)
-        if (prop := properties.get(schema_name)) is None:
-            continue
-        owner = prop.get(_FIELD_SCHEMA_NAME)
-        if isinstance(owner, _FieldSchemaOwner) and owner.field_name != field_name:
-            continue
-        if serialized := _serialize_python_type(field_info.annotation, expression_collector, generic_names):
-            prop["x-python-type"] = serialized
+def _pydantic_fields(model: object, *, dataclass_fields: bool = False) -> dict[str, Any] | None:
+    """Return the fields Pydantic holds for a class by name, None for a class it holds none for.
+
+    They are the ``model_fields`` of a model and, with ``dataclass_fields``, the fields of a Pydantic dataclass. A
+    ``model_fields`` attribute of another class is no such fields: a dataclass may name a field of its own so.
+    """
+    if _model_class(model):
+        return model.model_fields
+    return getattr(model, "__pydantic_fields__", None) if dataclass_fields else None
+
+
+def _model_field_annotations(model: type, *, raw: bool = False) -> dict[str, Any]:
+    """Return the annotation of each field of a class: of the fields of a Pydantic model, else its type hints.
+
+    ``raw`` reads the annotations as the class itself holds them, which is what a native field path evaluates: its
+    own annotations only, ``Annotated`` kept, and strings under ``from __future__ import annotations``.
+    """
+    if (fields := _pydantic_fields(model)) is not None:
+        return {name: field_info.annotation for name, field_info in fields.items()}
+    return getattr(model, "__annotations__", {}) if raw else _get_type_hints_safe(model)
+
+
+_PropertyPairing: TypeAlias = Literal["written", "legacy-input-model-validation-alias-property"]
+"""How ``_model_properties`` pairs a field with its property: by the owner the generator wrote on the property, or as
+the row predicts it."""
+
+
+def _model_properties(
+    properties: dict[str, Any], model: type, pairing: _PropertyPairing
+) -> Iterator[tuple[type, dict[str, Any]]]:
+    """Pair each field of a class with the property its schema writes, yielding the annotation and the property.
+
+    A Pydantic model is read by its fields, a Pydantic dataclass too when the load reads dataclass fields by alias;
+    any other class by its type hints, keyed by field name. ``written`` pairs a property with the field the generator
+    marked it written for (``_FieldSchemaOwner``). Row ``legacy-input-model-validation-alias-property`` pairs the
+    fields Pydantic holds with the property their validation alias names (``_iter_owned_properties``), and any other
+    class's by field name, which misses the property of a field Pydantic writes under another name.
+    """
+    model_fields = _pydantic_fields(model, dataclass_fields=_READ_DATACLASS_FIELDS_BY_ALIAS.get())
+    if pairing == "legacy-input-model-validation-alias-property":
+        if model_fields is not None:
+            for field_info, prop in _iter_owned_properties(properties, model_fields):
+                yield field_info.annotation, prop
+            return
+        for field_name, annotation in _get_type_hints_safe(model).items():
+            if (prop := properties.get(field_name)) is not None:
+                yield annotation, prop
+        return
+    annotations = (
+        {name: field_info.annotation for name, field_info in model_fields.items()}
+        if model_fields is not None
+        else _get_type_hints_safe(model)
+    )
+    for prop in properties.values():
+        if isinstance(owner := prop.get(_FIELD_SCHEMA_NAME), _FieldSchemaOwner) and owner.field_name in annotations:
+            yield annotations[owner.field_name], prop
 
 
 def _clear_field_schema_names(schema: dict[str, Any]) -> None:
     """Remove temporary owners from schema positions, including custom inlined models."""
-    from datamodel_code_generator._json_schema import (  # ruff: ignore[import-outside-top-level]
-        SCHEMA_MAP_KEYS,
-        SCHEMA_VALUE_KEYS,
-    )
-
     pending: list[Any] = [schema]
     while pending:
         node = pending.pop()
@@ -955,17 +1276,17 @@ def _add_python_type_to_model_properties(
     generic_names: dict[type, str] | None,
 ) -> None:
     """Supplement one definition using the fields of its actual Python model."""
-    if model_fields := getattr(model, "model_fields", None):
-        _add_python_type_to_properties(properties, model_fields, expression_collector, generic_names)
-        return
-    for field_name, field_type in _get_type_hints_safe(model).items():
-        if (prop := properties.get(field_name)) is not None and (
-            serialized := _serialize_python_type(field_type, expression_collector, generic_names)
+    for annotation, prop in _model_properties(properties, model, "legacy-input-model-validation-alias-property"):
+        if serialized := _serialize_python_type(
+            annotation,
+            expression_collector,
+            generic_names,
+            arbitrary_types=_names_arbitrary_type(prop, expression_collector),
         ):
             prop["x-python-type"] = serialized
 
 
-def _add_python_type_info(  # ruff: ignore[too-many-arguments]
+def _add_python_type_info(
     schema: dict[str, Any],
     model: type,
     expression_collector: PythonTypeExpressionCollector | None = None,
@@ -992,61 +1313,62 @@ def _add_python_type_info(  # ruff: ignore[too-many-arguments]
     return schema
 
 
-def _get_type_family(tp: type) -> str:  # noqa: PLR0911
-    """Determine the type family of a Python type."""
-    if isinstance(tp, type) and issubclass(tp, PyEnum):
-        return _TYPE_FAMILY_ENUM
+def _typed_fields_family(tp: object) -> _OutputModelFamily | None:
+    """Return the family of a class with typed fields that is no Pydantic model, None for anything else.
 
-    if isinstance(tp, type) and issubclass(tp, BaseModel):
-        return _TYPE_FAMILY_PYDANTIC
-
-    if hasattr(tp, "__pydantic_fields__") and is_dataclass(tp):  # pragma: no cover
-        return _TYPE_FAMILY_PYDANTIC
-
+    Such a class is a dataclass (one of Pydantic is of the Pydantic family), a TypedDict or a msgspec Struct. An
+    instance of one is no class, as an instance of a Pydantic model is none.
+    """
+    if not isinstance(tp, type):
+        return None
     if is_dataclass(tp):
-        return _TYPE_FAMILY_DATACLASS
-
-    if isinstance(tp, type) and hasattr(tp, "__required_keys__"):
-        return _TYPE_FAMILY_TYPEDDICT
-
-    if isinstance(tp, type) and hasattr(tp, "__struct_fields__"):  # pragma: no cover
-        return _TYPE_FAMILY_MSGSPEC
-
-    return _TYPE_FAMILY_OTHER  # pragma: no cover
+        return _OutputModelFamily.PYDANTIC if hasattr(tp, "__pydantic_fields__") else _OutputModelFamily.DATACLASS
+    if hasattr(tp, "__required_keys__"):
+        return _OutputModelFamily.TYPEDDICT
+    if hasattr(tp, "__struct_fields__"):
+        return _OutputModelFamily.MSGSPEC
+    return None
 
 
-def _should_reuse_type(source_family: str, output_family: _OutputModelFamily) -> bool:
-    """Determine if a source type can be reused without conversion."""
-    if source_family == _TYPE_FAMILY_ENUM:
-        return True
-    return source_family == output_family
+def _get_type_family(tp: type) -> str:
+    """Determine the type family of a class: an enum, a Pydantic model, a class with typed fields or another."""
+    if issubclass(tp, PyEnum):
+        return _TYPE_FAMILY_ENUM
+    if _model_class(tp):
+        return _OutputModelFamily.PYDANTIC
+    return _typed_fields_family(tp) or _TYPE_FAMILY_OTHER
 
 
-def _has_qualified_type_export(nested_type: type, qualname: str) -> bool:
-    """Confirm that a static owner path resolves to the same runtime type."""
-    if not issubclass(type(module := sys.modules.get(nested_type.__module__)), types.ModuleType):
-        return False
+def _qualified_type_export(nested_type: type) -> str | None:
+    """Return the dotted qualname of a nested type when its module exports it only through its owners, else None.
+
+    The static owner path must resolve to the same runtime type.
+    """
+    if "." not in (qualname := nested_type.__qualname__) or not issubclass(
+        type(module := sys.modules.get(nested_type.__module__)), types.ModuleType
+    ):
+        return None
     namespace = vars(types.ModuleType)["__dict__"].__get__(module)
     if namespace.get(nested_type.__name__) is nested_type:
-        return False
+        return None
     owner_path, _, name = qualname.rpartition(".")
     parent: object = module
     try:
         for owner_name in owner_path.split("."):
             owner = namespace.get(owner_name)
             if not issubclass(type(owner), type) or getattr(parent, owner_name, None) is not owner:
-                return False
+                return None
             parent = owner
             namespace = type.__dict__["__dict__"].__get__(owner)
-        return namespace.get(name) is nested_type and getattr(parent, name, None) is nested_type
+        return qualname if namespace.get(name) is nested_type and getattr(parent, name, None) is nested_type else None
     except Exception:  # ruff: ignore[blind-except]
         # A user attribute hook may reject this optional path while the short export still works.
-        return False
+        return None
 
 
 def _pydantic_generic_metadata(tp: object) -> dict[str, Any] | None:
     """Read specialization metadata without executing a metaclass attribute hook."""
-    if get_origin(tp) is None and isinstance(tp, type):
+    if _plain_class(tp):
         metadata = type.__dict__["__dict__"].__get__(tp).get("__pydantic_generic_metadata__")
         if metadata and metadata.get("origin") is not None:
             return metadata
@@ -1056,7 +1378,7 @@ def _pydantic_generic_metadata(tp: object) -> dict[str, Any] | None:
 def _reuses_pydantic_generics(strategy: InputModelRefStrategy | None, family: _OutputModelFamily | None) -> bool:
     """Apply specialization references only when Pydantic types are reused."""
     return strategy == InputModelRefStrategy.ReuseAll or (
-        strategy == InputModelRefStrategy.ReuseForeign and family == _TYPE_FAMILY_PYDANTIC
+        strategy == InputModelRefStrategy.ReuseForeign and family == _OutputModelFamily.PYDANTIC
     )
 
 
@@ -1074,7 +1396,7 @@ def _prepare_reused_model_types(
     if not strategy or strategy == InputModelRefStrategy.RegenerateAll:
         return None, None
     visited: set[type] = set()
-    nested = _collect_nested_models(model, visited)
+    nested = _collect_nested_models(model, visited, every_kind=_IMPORTED_TYPES.get() is not None)
     identities = (
         {}
         if (strategy is InputModelRefStrategy.ReuseAll and nested)
@@ -1082,6 +1404,91 @@ def _prepare_reused_model_types(
         else None
     )
     return nested, identities
+
+
+def _add_reused_definitions(
+    nested_models: dict[str, type] | None,
+    definition_types: dict[str, type | str] | None,
+    *,
+    identify: bool = False,
+) -> None:
+    """Let reuse find the specialized types (and, when identifying, the same-named ones) of the definitions.
+
+    Call it before another schema is generated: that refills ``definition_types``.
+    """
+    if nested_models is None or definition_types is None:
+        return
+    nested_models.update(
+        (name, cast("type", model)) for name, model in definition_types.items() if _pydantic_generic_metadata(model)
+    )
+    if identify and (identified_types := _colliding_definition_types(definition_types)):
+        nested_models.update(identified_types)
+
+
+def _identify_reused_definitions(
+    nested_models: dict[str, type] | None,
+    schema_types: ABCMapping[str, type | str],
+    merged_names: AbstractSet[str],
+    renames: ABCMapping[str, str] | None = None,
+) -> None:
+    """Make each definition of the last schema that reuse finds by name the class the generation recorded for it.
+
+    ``schema_types`` holds that class by identity, where the names hold the last class of a name the fields reach. A
+    definition that Pydantic merged from distinct classes (``merged_names``) names no one class and keeps the name's.
+    A definition renamed by its class (``renames``) is found by its new name.
+    """
+    if nested_models is not None:
+        renames = renames or {}
+        nested_models.update(
+            (renames.get(name, name), model)
+            for name, model in schema_types.items()
+            if (name in nested_models or name in renames) and name not in merged_names and isinstance(model, type)
+        )
+
+
+def _reuses_type(
+    nested_type: type, strategy: InputModelRefStrategy | None, output_family: _OutputModelFamily | None
+) -> bool:
+    """Return whether a reuse strategy imports a reached type instead of generating it.
+
+    ReuseForeign reuses enums and the types of the output family, and under --reuse-every-reached-input-model-type
+    also a type the Python type of a field names by its import.
+    """
+    return (
+        strategy is InputModelRefStrategy.ReuseAll
+        or _get_type_family(nested_type) in {_TYPE_FAMILY_ENUM, output_family}
+        or ((imported := _IMPORTED_TYPES.get()) is not None and nested_type in imported)
+    )
+
+
+def _allocate_reused_definitions(
+    schema: dict[str, object],
+    *,
+    definitions: _InputModelDefinitions,
+    nested_models: dict[str, type],
+    schema_generator: type[GenerateJsonSchema],
+    reuses: Callable[[type], bool],
+) -> dict[str, object]:
+    """Name the imported definitions of one schema of a model and its parents by their class, then identify them.
+
+    Two classes of one name that reuse imports get distinct definition names across the schemas
+    (``_InputModelDefinitions``), so equal references name one class and an inherited field is one of the same class.
+    A generated definition keeps its name, which is a class name of the output. ``reuses`` says whether reuse imports
+    a class (``_reuses_type``).
+    """
+    merged_names = getattr(schema_generator, "merged_definition_names", frozenset())
+
+    def imported(name: str, model: type | str) -> bool:
+        return name in nested_models and isinstance(model, type) and reuses(model)
+
+    schema, renames = definitions.identify(
+        schema,
+        lambda name, model: (
+            name not in merged_names and imported(name, model) and imported(name, definitions.owners.get(name, model))
+        ),
+    )
+    _identify_reused_definitions(nested_models, definitions.current_types, merged_names, renames)
+    return schema
 
 
 def _reused_python_type_expression(tp: object) -> PythonTypeExpr:
@@ -1093,31 +1500,27 @@ def _reused_python_type_expression(tp: object) -> PythonTypeExpr:
         )
     expression = _runtime_python_type_expr(tp)
     if isinstance(tp, type) and isinstance(expression, PythonTypeRuntimeSymbol):
-        qualname = tp.__qualname__
-        parts = (
-            tuple(qualname.split("."))
-            if "." in qualname and _has_qualified_type_export(tp, qualname)
-            else (tp.__name__,)
-        )
+        parts = tuple(qualname.split(".")) if (qualname := _qualified_type_export(tp)) else (tp.__name__,)
         return PythonTypeRuntimeSymbol(tp.__module__, parts)
     replacements: dict[PythonTypeExpr, PythonTypeExpr] = {}
-    pending = list(get_args(tp))
-    while pending:
-        argument = pending.pop()
+    arguments = _annotation_nodes(tp)
+    next(arguments)  # the type itself
+    for argument, _ in arguments:
+        # Of two arguments that are spelled alike, the one written first gives the replacement.
         if isinstance(argument, type):
-            replacements[_runtime_python_type_expr(argument)] = _reused_python_type_expression(argument)
+            replacements.setdefault(_runtime_python_type_expr(argument), _reused_python_type_expression(argument))
         elif isinstance(argument, PyEnum):
             owner = _reused_python_type_expression(type(argument))
             if not isinstance(owner, PythonTypeRuntimeSymbol):
                 msg = (
-                    f"Cannot safely reuse enum member {argument!r}: no importable type expression. Use regenerate-all."
+                    f"Cannot safely reuse enum member {stable_repr(argument)}: no importable type expression. Use "
+                    "regenerate-all."
                 )
                 raise Error(msg)
-            replacements[PythonTypeOpaqueText(str(argument))] = PythonTypeRuntimeSymbol(
-                owner.module, (*owner.qualname_parts, argument.name)
+            replacements.setdefault(
+                PythonTypeOpaqueText(str(argument)),
+                PythonTypeRuntimeSymbol(owner.module, (*owner.qualname_parts, argument.name)),
             )
-        else:
-            pending.extend(get_args(argument))
     return rewrite_python_type_expr(expression, lambda item: replacements.get(item, item))
 
 
@@ -1130,45 +1533,40 @@ def _has_annotated_generic_argument(tp: object) -> bool:
 
 
 def _native_generic_field_paths(models: Sequence[type]) -> dict[type, dict[str, Any]]:
-    """Capture only observed native model_fields paths, retaining exact specialization identity."""
+    """Capture only observed native model_fields paths, retaining exact specialization identity.
+
+    A path is what generated code evaluates, so a class is read as that code reads it: by its raw annotations. The
+    first path found stays: a class's own fields are read before those of the classes they name, the fields in their
+    order and each field from its last argument to its first (row legacy-native-path-last-argument-first), and of
+    the classes a class names the one found last is read first.
+    """
     paths: dict[type, dict[str, Any]] = {}
-    pending = [
-        (model, {"module": symbol.module, "qualname": ".".join(symbol.qualname_parts), "fields": []})
-        for model in models
-        if (symbol := _exported_runtime_symbol(model, [model.__module__])) is not None
-    ]
-    visited: set[type] = set()
-    while pending:
-        model, path = pending.pop()
-        if model in visited:
-            continue
-        visited.add(model)
-        model_fields = getattr(model, "model_fields", None)
-        annotations = (
-            {name: info.annotation for name, info in model_fields.items()}
-            if model_fields is not None
-            else getattr(model, "__annotations__", {})
-        )
-        for name, field_annotation in annotations.items():
-            arguments: list[tuple[object, tuple[int, ...]]] = [(field_annotation, ())]
-            while arguments:
-                annotation, indexes = arguments.pop()
-                field_path = {
-                    **path,
-                    "fields": [
-                        *path["fields"],
-                        {"name": name, "arguments": indexes, "pydantic": model_fields is not None},
-                    ],
-                }
-                if _pydantic_generic_metadata(annotation):
-                    paths.setdefault(cast("type", annotation), field_path)
-                if get_origin(annotation) is None and isinstance(annotation, type):
-                    pending.append((annotation, field_path))
-                else:
-                    args = get_args(annotation)
-                    if get_origin(annotation) is Annotated:
-                        args = args[:1]
-                    arguments.extend((argument, (*indexes, index)) for index, argument in enumerate(args))
+
+    def visit(item: tuple[type, dict[str, Any]]) -> list[tuple[type, dict[str, Any]]]:
+        model, path = item
+        found: list[tuple[type, dict[str, Any]]] = []
+        pydantic = _pydantic_fields(model) is not None
+        for name, field_annotation in _model_field_annotations(model, raw=True).items():
+            for annotation, indexes in reversed(tuple(_annotation_nodes(field_annotation))):
+                if _plain_class(annotation):
+                    field_path = {
+                        **path,
+                        "fields": [*path["fields"], {"name": name, "arguments": indexes, "pydantic": pydantic}],
+                    }
+                    if _pydantic_generic_metadata(annotation):
+                        paths.setdefault(annotation, field_path)
+                    found.append((annotation, field_path))
+        return found
+
+    reach(
+        [
+            (model, {"module": symbol.module, "qualname": ".".join(symbol.qualname_parts), "fields": []})
+            for model in models
+            if (symbol := _exported_runtime_symbol(model, [model.__module__])) is not None
+        ],
+        visit,
+        key=itemgetter(0),
+    )
     return paths
 
 
@@ -1186,12 +1584,7 @@ def _exported_runtime_symbol(tp: object, modules: list[str]) -> PythonTypeRuntim
                         exported = None
                     if exported is tp:
                         return PythonTypeRuntimeSymbol(module_name, (name,))
-    if (
-        get_origin(tp) is None
-        and isinstance(tp, type)
-        and "." in (qualname := tp.__qualname__)
-        and (_has_qualified_type_export(tp, qualname))
-    ):
+    if _plain_class(tp) and (qualname := _qualified_type_export(tp)):
         return PythonTypeRuntimeSymbol(tp.__module__, tuple(qualname.split(".")))
     return None
 
@@ -1216,9 +1609,8 @@ def _exported_generic_expression(  # ruff: ignore[too-many-return-statements]
     arguments = tuple(
         _exported_generic_expression(argument, modules) for argument in (metadata["args"] if metadata else get_args(tp))
     )
-    if any(argument is None for argument in arguments):
+    if (resolved := all_or_none(arguments)) is None:
         return None
-    resolved = cast("tuple[PythonTypeExpr, ...]", arguments)
     if metadata:
         return PythonTypeSubscript(_reused_python_type_expression(metadata["origin"]), resolved)
     if isinstance(expression, PythonTypeUnion):
@@ -1226,7 +1618,12 @@ def _exported_generic_expression(  # ruff: ignore[too-many-return-statements]
     return PythonTypeSubscript(cast("PythonTypeSubscript", expression).base, resolved)
 
 
-def _generic_python_import(
+def _reused_definition(module: str, name: str, **fields: Any) -> dict[str, Any]:
+    """Return the definition that reuses an importable type: its module and name, then how to locate or spell it."""
+    return {"x-python-import": {"module": module, "name": name, **fields}}
+
+
+def _reused_generic_definition(
     origin: type,
     expression_collector: PythonTypeExpressionCollector | None,
     expression: PythonTypeExpr,
@@ -1240,15 +1637,14 @@ def _generic_python_import(
         return item
 
     rewrite_python_type_expr(expression, remember_symbol)
-    return {
-        "module": origin.__module__,
-        "name": origin.__name__,
-        "x-python-type": _transport_python_type_expr(expression, expression_collector),
-        "symbols": symbols,
-    }
+    return _reused_definition(
+        origin.__module__,
+        origin.__name__,
+        **{"x-python-type": _transport_python_type_expr(expression, expression_collector), "symbols": symbols},
+    )
 
 
-def _filter_defs_by_strategy(  # ruff: ignore[too-many-branches, too-many-arguments, too-many-positional-arguments]
+def _filter_defs_by_strategy(  # ruff: ignore[too-many-positional-arguments]
     schema: dict[str, Any],
     nested_models: dict[str, type],
     output_family: _OutputModelFamily | None,
@@ -1256,45 +1652,34 @@ def _filter_defs_by_strategy(  # ruff: ignore[too-many-branches, too-many-argume
     expression_collector: PythonTypeExpressionCollector | None = None,
     model_classes: Sequence[type] | None = None,
 ) -> dict[str, Any]:
-    """Filter $defs based on ref strategy, marking reused types with x-python-import."""
-    if strategy == InputModelRefStrategy.RegenerateAll:  # pragma: no cover
-        return schema
+    """Filter $defs of a reuse strategy, marking reused types with x-python-import.
 
-    if "$defs" not in schema:  # pragma: no cover
+    Only ReuseForeign has an output family; it reuses enums and the types of that family, and under
+    --reuse-every-reached-input-model-type also a type the Python type of a field names by its import, of which the
+    output would otherwise hold an unused copy.
+    """
+    if "$defs" not in schema:
         return schema
 
     new_defs: dict[str, Any] = {}
     native_paths = None
 
     for def_name, def_schema in schema["$defs"].items():
-        if def_name not in nested_models:  # pragma: no cover
+        if def_name not in nested_models:
             new_defs[def_name] = def_schema
             continue
 
         nested_type = nested_models[def_name]
-        type_family = _get_type_family(nested_type)
 
-        match strategy:
-            case InputModelRefStrategy.ReuseAll:
-                should_reuse = True
-            case InputModelRefStrategy.ReuseForeign if output_family is not None:
-                should_reuse = _should_reuse_type(type_family, output_family)
-            case _:  # pragma: no cover
-                should_reuse = False  # pragma: no cover
-
-        if should_reuse:
+        if _reuses_type(nested_type, strategy, output_family):
             if metadata := _pydantic_generic_metadata(nested_type):
                 if (expression := _exported_generic_expression(nested_type, None)) is None:
                     if native_paths is None:
                         native_paths = _native_generic_field_paths(model_classes or list(nested_models.values()))
                     if path := native_paths.get(nested_type):
-                        new_defs[def_name] = {
-                            "x-python-import": {
-                                "module": path["module"],
-                                "name": path["qualname"].split(".")[0],
-                                "native-field": path,
-                            }
-                        }
+                        new_defs[def_name] = _reused_definition(
+                            path["module"], path["qualname"].split(".")[0], **{"native-field": path}
+                        )
                         continue
                     modules = list(
                         dict.fromkeys([nested_type.__module__, *(model.__module__ for model in model_classes or ())])
@@ -1305,72 +1690,127 @@ def _filter_defs_by_strategy(  # ruff: ignore[too-many-branches, too-many-argume
                         # Unreachable Python validators cannot be recovered from JSON Schema.
                         new_defs[def_name] = def_schema
                         continue
-                new_defs[def_name] = {
-                    "x-python-import": _generic_python_import(metadata["origin"], expression_collector, expression)
-                }
+                new_defs[def_name] = _reused_generic_definition(metadata["origin"], expression_collector, expression)
                 continue
-            new_defs[def_name] = {
-                "x-python-import": {
-                    "module": nested_type.__module__,
-                    "name": nested_type.__name__,
-                },
-            }
-            if "." in (qualname := nested_type.__qualname__) and _has_qualified_type_export(nested_type, qualname):
-                new_defs[def_name]["x-python-import"]["qualname"] = qualname
+            qualname = _qualified_type_export(nested_type)
+            new_defs[def_name] = _reused_definition(
+                nested_type.__module__, nested_type.__name__, **({"qualname": qualname} if qualname else {})
+            )
         else:
             new_defs[def_name] = def_schema
 
     return {**schema, "$defs": new_defs}
 
 
+_CONFIG_MODULE_MODELS = (
+    frozenset({"GenerateConfig", "ParserConfig", "ParseConfig"}),
+    ("DataModel", "DataModelFieldBase", "DataTypeManager", "StrictTypes", "UnionMode"),
+)
+_CONFIG_MODEL_NAMES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "datamodel_code_generator.config": _CONFIG_MODULE_MODELS,
+    "config": _CONFIG_MODULE_MODELS,
+    "datamodel_code_generator.__main__": (frozenset({"Config"}), ("UnionMode", "StrictTypes")),
+}
+"""The deferred config models of each module and the config type names they are rebuilt with."""
+
+
 def _try_rebuild_model(obj: type) -> None:
     """Try to rebuild a Pydantic model, handling config models specially."""
-    module = getattr(obj, "__module__", "")
-    class_name = getattr(obj, "__name__", "")
-    config_classes = {"GenerateConfig", "ParserConfig", "ParseConfig"}
-    main_config_classes = {"Config"}
-    if module in {"datamodel_code_generator.config", "config"} and class_name in config_classes:
-        from datamodel_code_generator.config import _rebuild_config_model  # noqa: PLC0415
-        from datamodel_code_generator.enums import UnionMode  # noqa: PLC0415
-        from datamodel_code_generator.model.base import DataModel, DataModelFieldBase  # noqa: PLC0415
-        from datamodel_code_generator.types import DataTypeManager, StrictTypes  # noqa: PLC0415
+    classes, names = _CONFIG_MODEL_NAMES.get(getattr(obj, "__module__", ""), (frozenset(), ()))
+    if getattr(obj, "__name__", "") in classes:
+        from datamodel_code_generator.config import _config_types_namespace, _rebuild_config_model  # noqa: PLC0415
 
-        types_namespace = {
-            "DataModel": DataModel,
-            "DataModelFieldBase": DataModelFieldBase,
-            "DataTypeManager": DataTypeManager,
-            "StrictTypes": StrictTypes,
-            "UnionMode": UnionMode,
-        }
-        _rebuild_config_model(obj, types_namespace)  # ty: ignore[invalid-argument-type]
-    elif module == "datamodel_code_generator.__main__" and class_name in main_config_classes:  # pragma: no cover
-        from datamodel_code_generator.config import _rebuild_config_model  # noqa: PLC0415
-        from datamodel_code_generator.enums import UnionMode  # noqa: PLC0415
-        from datamodel_code_generator.types import StrictTypes  # noqa: PLC0415
-
-        types_namespace = {
-            "UnionMode": UnionMode,
-            "StrictTypes": StrictTypes,
-        }
-        _rebuild_config_model(obj, types_namespace)  # ty: ignore[invalid-argument-type]
+        _rebuild_config_model(obj, _config_types_namespace(*names))  # ty: ignore[invalid-argument-type]
     else:
-        obj.model_rebuild()  # ty: ignore[unresolved-attribute]
+        obj.model_rebuild()  # ty: ignore[missing-attribute]
+
+
+class _PythonTypedSchema(NamedTuple):
+    """The JSON Schema of a root class and the definitions Pydantic merged from distinct types while writing it."""
+
+    schema: dict[str, Any]
+    merged_names: frozenset[str]
+
+
+def _model_schema_with_python_types(
+    model: type,
+    schema_generator: type[GenerateJsonSchema],
+    expression_collector: PythonTypeExpressionCollector | None,
+    generic_definitions: dict[str, type | str] | None,
+    schema_types: dict[str, type | str],
+) -> _PythonTypedSchema:
+    """Generate the JSON Schema of a root class and add the Python types it cannot express.
+
+    ``schema_generator`` is the input-model generator. A Pydantic model takes it, and so does a dataclass or TypedDict
+    on the reuse path (``generic_definitions``), which keeps the forms it was released with
+    (``_add_python_type_for_unserializable``). Any other dataclass or TypedDict takes Pydantic's standard generator, as
+    released, and only a root that generator cannot write, which never generated, takes ``schema_generator``: the
+    generation of a Pydantic model (row legacy-typed-root-standard-schema). Under
+    ``--keep-typed-input-model-root-python-types`` (``_KEEP_TYPED_ROOT_PYTHON_TYPES``) every dataclass or TypedDict
+    root takes ``schema_generator`` and keeps the Python types of a Pydantic model root on either path. The result
+    names the definitions Pydantic merged from distinct types in the generation that wrote the schema.
+    """
+    if _model_class(model):
+        write_schema = model.model_json_schema
+    else:
+        from pydantic import TypeAdapter  # noqa: PLC0415
+
+        write_schema = TypeAdapter(model).json_schema
+    generator, schema = schema_generator, None
+    released_typed_root = not _model_class(model) and not _KEEP_TYPED_ROOT_PYTHON_TYPES.get()
+    if generic_definitions is None and released_typed_root:
+        standard = _get_input_model_json_schema_class(schema_types, use_standard_schema=True)
+        try:
+            schema = write_schema(schema_generator=standard)
+        except PydanticInvalidForJsonSchema:
+            schema_types.clear()
+        else:
+            generator = standard
+    if schema is None:
+        schema = _add_python_type_for_unserializable(
+            write_schema(schema_generator=schema_generator),
+            model,
+            schema_types,
+            expression_collector,
+            released_typed_root_forms=generic_definitions is not None and released_typed_root,
+        )
+    return _PythonTypedSchema(
+        _add_python_type_info(
+            schema,
+            model,
+            expression_collector,
+            generic_definitions,
+            schema_types,
+            clear_field_names=getattr(generator, "has_field_schema_owners", False),
+        ),
+        frozenset(getattr(generator, "merged_definition_names", frozenset())),
+    )
 
 
 def _get_base_model_parents(model_class: type) -> list[type[BaseModel]]:
     """Get parent classes that are BaseModel subclasses (excluding BaseModel itself)."""
-    return [p for p in model_class.__bases__ if isinstance(p, type) and issubclass(p, BaseModel) and p is not BaseModel]
+    return [p for p in model_class.__bases__ if _model_class(p) and p is not BaseModel]
 
 
 def _partition_inherited_fields(
     schema: dict[str, object],
     model_class: type[BaseModel],
     parent_fields: dict[str, Any],
-    parent_properties: dict[str, object],
-    parent_required: frozenset[str],
+    parent: _ParentSchema,
+    released_schema: dict[str, object],
 ) -> tuple[dict[str, object], list[str], dict[str, str]]:
-    """Keep effective replacements separate from unchanged inherited properties."""
-    original_props = cast("dict[str, object]", schema.get("properties", {}))
+    """Keep effective replacements separate from unchanged inherited properties.
+
+    ``released_schema`` and the last item of ``parent`` are the schemas of the model and of the parent as 0.100.0
+    named their definitions, before reuse named them by class (``_allocate_reused_definitions``). A field they name by
+    different definitions, which Pydantic does where the model reaches another class of the name, stays redeclared as
+    in 0.100.0, so the module reaches the classes in the same order and binds each plain import name to the same class.
+    """
+    _, parent_properties, parent_required, released_parent_schema = parent
+    original_props, released_props, released_parent_props = (
+        cast("dict[str, object]", properties.get("properties", {}))
+        for properties in (schema, released_schema, released_parent_schema)
+    )
     original_required = cast("list[str]", schema.get("required", []))
     required_names = frozenset(original_required)
     inherited_names: set[str] = set()
@@ -1382,11 +1822,13 @@ def _partition_inherited_fields(
         if child_wire in original_props and (
             parent_wire != child_wire
             or original_props[child_wire] != parent_properties.get(parent_wire)
+            or released_props.get(child_wire) != released_parent_props.get(parent_wire)
             or (child_wire in required_names) != (parent_wire in parent_required)
         ):
             overrides[child_wire] = parent_wire
-        elif child_wire in parent_fields:
+        else:
             inherited_names.add(child_wire)
+    inherited_names -= overrides.keys()
     return (
         {k: v for k, v in original_props.items() if k not in inherited_names},
         [name for name in original_required if name not in inherited_names],
@@ -1394,7 +1836,7 @@ def _partition_inherited_fields(
     )
 
 
-def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
+def _transform_single_model_to_inheritance(  # noqa: PLR0917
     schema: dict[str, object],
     model_class: type[BaseModel],
     schema_generator: type[GenerateJsonSchema],
@@ -1402,9 +1844,16 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
     expression_collector: PythonTypeExpressionCollector | None = None,
     definitions: _InputModelDefinitions | None = None,
     generic_definitions: dict[str, type | str] | None = None,
-    schema_types: dict[str, type | str] | None = None,
+    *,
+    schema_types: dict[str, type | str],
+    identify_definitions: Callable[[dict[str, object]], dict[str, object]] | None = None,
+    released_schema: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Transform a single model's schema to use allOf inheritance structure."""
+    """Transform a single model's schema to use allOf inheritance structure.
+
+    ``identify_definitions`` names the definitions of each parent's schema as the root's are named;
+    ``released_schema`` is ``schema`` before that (``_partition_inherited_fields``), ``schema`` when it is not given.
+    """
     if getattr(model_class, "__pydantic_root_model__", False):
         return schema
     if processed_parents is None:
@@ -1422,22 +1871,14 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
 
     if parent not in processed_parents:
         _try_rebuild_model(parent)
-        parent_schema = parent.model_json_schema(schema_generator=schema_generator)
-        parent_schema = _add_python_type_for_unserializable(
-            parent_schema,
-            parent,
-            expression_collector=expression_collector,
-        )
-        parent_schema = _add_python_type_info(
-            parent_schema,
-            parent,
-            expression_collector,
-            generic_definitions,
-            schema_types,
-            clear_field_names=getattr(schema_generator, "has_field_schema_owners", False),
-        )
+        parent_schema = _model_schema_with_python_types(
+            parent, schema_generator, expression_collector, generic_definitions, schema_types
+        ).schema
+        released_parent_schema = parent_schema
+        if identify_definitions is not None:
+            parent_schema = identify_definitions(parent_schema)
         if definitions is not None:
-            parent_schema = definitions.normalize(parent_schema, parent)
+            parent_schema = released_parent_schema = definitions.normalize(parent_schema, parent)
         parent_properties = cast("dict[str, object]", parent_schema.get("properties", {}))
         parent_required = frozenset(cast("list[str]", parent_schema.get("required", [])))
         parent_schema = _transform_single_model_to_inheritance(
@@ -1448,10 +1889,12 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
             expression_collector,
             definitions,
             generic_definitions,
-            schema_types,
+            schema_types=schema_types,
+            identify_definitions=identify_definitions,
+            released_schema=released_parent_schema,
         )
-        processed_parents[parent] = parent_schema, parent_properties, parent_required
-    parent_schema, parent_properties, parent_required = processed_parents[parent]
+        processed_parents[parent] = parent_schema, parent_properties, parent_required, released_parent_schema
+    parent_schema = processed_parents[parent][0]
 
     if "$defs" in parent_schema:
         parent_defs = cast("dict[str, object]", parent_schema["$defs"])
@@ -1462,10 +1905,14 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
     defs[parent_name] = parent_def
 
     child_props, child_required, overrides = _partition_inherited_fields(
-        schema, model_class, parent.model_fields, parent_properties, parent_required
+        schema,
+        model_class,
+        parent.model_fields,
+        processed_parents[parent],
+        schema if released_schema is None else released_schema,
     )
 
-    new_schema: dict[str, object] = {"$defs": defs, "allOf": [{"$ref": f"#/$defs/{parent_name}"}]}
+    new_schema: dict[str, object] = {"$defs": defs, "allOf": [{"$ref": definition_ref("$defs", parent_name)}]}
     if child_props:
         new_schema["properties"] = child_props
     if child_required:
@@ -1473,9 +1920,7 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
     new_schema["title"] = schema.get("title")
     new_schema["type"] = "object"
     if overrides:
-        from datamodel_code_generator.input_model_result import PythonModelBases  # noqa: PLC0415
-
-        new_schema["allOf"] = PythonModelBases(f"#/$defs/{parent_name}", overrides)
+        new_schema["allOf"] = PythonModelBases(definition_ref("$defs", parent_name), overrides)
 
     new_schema.update({
         key: value
@@ -1489,12 +1934,12 @@ def _transform_single_model_to_inheritance(  # noqa: PLR0913, PLR0917
 class _InputModelDefinitions:
     """Allocate merged definition names by runtime identity, preserving ordinary names."""
 
-    def __init__(self, models: list[type[BaseModel]]) -> None:
-        self.current_types: dict[str, type | str] = {}
+    def __init__(self, models: list[type[BaseModel]], current_types: dict[str, type | str] | None = None) -> None:
+        self.current_types: dict[str, type | str] = {} if current_types is None else current_types
         self.nested_types: dict[str, type] = {}
         self.names: dict[type | str, str] = {}
         self.owners: dict[str, type | str] = {}
-        self.next_suffixes: dict[str, int] | None = None
+        self.next_positions: dict[str, int] | None = None
         self.reserved = {model.__name__ for model in models}
         for model in models:
             self.reserved.update(_collect_nested_models(model))
@@ -1505,24 +1950,34 @@ class _InputModelDefinitions:
             return name
         name = proposed
         if name in self.owners:
-            if self.next_suffixes is None:
-                self.next_suffixes = {}
-            suffix = self.next_suffixes.get(proposed, 2)
-            while (name := f"{proposed}_{suffix}") in self.owners or name in self.reserved:
-                suffix += 1
+            if self.next_positions is None:
+                self.next_positions = {}
+            name, position = first_free(
+                proposed,
+                lambda name: name in self.owners or name in self.reserved,
+                "underscore-from-2",
+                start=self.next_positions.get(proposed, 1),
+            )
             # Owners and reservations only grow, so earlier suffixes stay occupied.
-            self.next_suffixes[proposed] = suffix + 1
+            self.next_positions[proposed] = position + 1
         self.names[model] = name
         self.owners[name] = model
         return name
 
-    def normalize(self, schema: dict[str, Any], model_class: type) -> dict[str, Any]:
-        if not (defs := schema.get("$defs")):
-            return schema
+    def identify(
+        self, schema: dict[str, object], allocates: Callable[[str, type | str], bool] | None = None
+    ) -> tuple[dict[str, object], dict[str, str]]:
+        """Name the definitions of a schema by their runtime type and rewrite the references of the renamed ones.
+
+        ``allocates`` picks the definitions named so (all by default); the others keep their name. Returns the schema
+        and the renames.
+        """
+        if not (isinstance(defs := schema.get("$defs"), dict) and defs):
+            return schema, {}
         self.reserved.update(defs)
         renames: dict[str, str] = {}
         for old_name in defs:
-            if model := self.current_types.get(old_name):
+            if (model := self.current_types.get(old_name)) and (allocates is None or allocates(old_name, model)):
                 name = self.name(old_name, model)
                 if (
                     isinstance(model, type)
@@ -1534,17 +1989,23 @@ class _InputModelDefinitions:
                     renames[old_name] = name
         if renames:
             # Only schema positions contain references: defaults/examples are user data.
-            from datamodel_code_generator._json_schema import _rewrite_schema_refs  # noqa: PLC0415
 
-            schema = _rewrite_schema_refs(schema, renames, set())
-            schema["$defs"] = {renames.get(name, name): value for name, value in schema["$defs"].items()}
+            rewritten = _rewrite_schema_refs(schema, renames, set())
+            rewritten["$defs"] = {renames.get(name, name): value for name, value in rewritten["$defs"].items()}
+            return rewritten, renames
+        return schema, renames
+
+    def normalize(self, schema: dict[str, Any], model_class: type) -> dict[str, Any]:
+        if not schema.get("$defs"):
+            return schema
+        schema, _ = self.identify(schema)
         if "$ref" in schema or "allOf" in schema:
             name = self.name(model_class.__name__, model_class)
-            root_ref = {"$ref": f"#/$defs/{name}"}
+            root_ref = {"$ref": definition_ref("$defs", name)}
             wrapper = {key: value for key, value in schema.items() if key != "$defs"}
-            if wrapper in (root_ref, {"allOf": [root_ref]}):
+            if wrapper in (root_ref, {"allOf": [root_ref]}) and isinstance(defs := schema["$defs"], dict):
                 # A recursive root's wrapper must not overwrite its real definition.
-                schema = {**schema["$defs"][name], "$defs": schema["$defs"]}
+                schema = {**defs[name], "$defs": defs}
         return schema
 
 
@@ -1553,19 +2014,25 @@ def load_model_schema(
     input_file_type: InputFileType,
     ref_strategy: InputModelRefStrategy | None = None,
     output_model_type: DataModelType | None = None,
+    *,
+    read_dataclass_fields_by_alias: bool = False,
+    reuse_every_reached_type: bool = False,
 ) -> dict[str, object]:
-    """Load and merge schemas from Python import paths with inheritance support.
+    """Load and merge schemas from 'module.path:ObjectName' import paths with inheritance support.
 
-    Args:
-        input_models: List of import paths in 'module.path:ObjectName' format
-        input_file_type: Current input file type setting for validation
-        ref_strategy: Strategy for handling referenced types
-        output_model_type: Target output model type for reuse-foreign strategy
-
-    Returns:
-        Merged schema dict with anyOf referencing all root models
+    Several import paths merge into one schema whose anyOf references every root model.
+    ``read_dataclass_fields_by_alias`` gives an aliased field of a Pydantic dataclass its Python type too.
+    ``reuse_every_reached_type`` makes a reuse strategy reach types through the fields of every model kind and reuse a
+    type the Python type of a field names by its import instead of writing a copy of it.
     """
-    return _load_model_schema_isolated(input_models, input_file_type, ref_strategy, output_model_type)
+    return _load_model_schema_isolated(
+        input_models,
+        input_file_type,
+        ref_strategy,
+        output_model_type,
+        read_dataclass_fields_by_alias=read_dataclass_fields_by_alias,
+        reuse_every_reached_type=reuse_every_reached_type,
+    )
 
 
 def _load_model_schema_with_python_type_expressions(
@@ -1573,6 +2040,10 @@ def _load_model_schema_with_python_type_expressions(
     input_file_type: InputFileType,
     ref_strategy: InputModelRefStrategy | None = None,
     output_model_type: DataModelType | None = None,
+    *,
+    read_dataclass_fields_by_alias: bool = False,
+    reuse_every_reached_type: bool = False,
+    keep_typed_root_python_types: bool = False,
 ) -> LoadedInputModelSchema:
     """Load the CLI-only schema transport without rendering runtime expressions."""
     expression_collector = PythonTypeExpressionCollector()
@@ -1582,19 +2053,39 @@ def _load_model_schema_with_python_type_expressions(
         ref_strategy,
         output_model_type,
         expression_collector,
+        read_dataclass_fields_by_alias=read_dataclass_fields_by_alias,
+        reuse_every_reached_type=reuse_every_reached_type,
+        keep_typed_root_python_types=keep_typed_root_python_types,
     )
     return expression_collector.loaded_schema(schema)
 
 
-def _load_model_schema(  # noqa: PLR0912, PLR0914, PLR0915
+def _load_config_input_model(config: Any) -> LoadedInputModelSchema:
+    """Load the ``--input-model`` schema of a command-line configuration, with the settings that change how it loads.
+
+    An error loading it is a ``datamodel_code_generator.Error``.
+    """
+    try:
+        return _load_model_schema_with_python_type_expressions(
+            config.input_model,
+            config.input_file_type,
+            config.input_model_ref_strategy,
+            config.output_model_type,
+            read_dataclass_fields_by_alias=config.read_input_model_dataclass_fields_by_alias,
+            reuse_every_reached_type=config.reuse_every_reached_input_model_type,
+            keep_typed_root_python_types=config.keep_typed_input_model_root_python_types,
+        )
+    except Error as e:
+        raise GenerationError(str(e)) from e
+
+
+def _load_model_schema(  # noqa: PLR0914
     input_models: list[str],
     input_file_type: InputFileType,
     ref_strategy: InputModelRefStrategy | None,
     output_model_type: DataModelType | None,
     expression_collector: PythonTypeExpressionCollector | None = None,
 ) -> dict[str, object]:
-    from datamodel_code_generator import InputFileType  # noqa: PLC0415
-
     output_family: _OutputModelFamily | None = None
     if ref_strategy is InputModelRefStrategy.ReuseForeign:
         output_family = _get_output_model_family(output_model_type)
@@ -1614,42 +2105,18 @@ def _load_model_schema(  # noqa: PLR0912, PLR0914, PLR0915
 
     try:
         for input_model in input_models:
-            modname, qualname = _split_input_model(input_model)
-
-            if modname not in loaded_modules:
-                module, module_state = _load_input_model_module(modname)
-                if module_state is not None:
-                    path_module_states.append(module_state)
-                loaded_modules[modname] = module
-            else:
-                module = loaded_modules[modname]
-
-            try:
-                obj = getattr(module, qualname)
-            except AttributeError as e:
-                msg = f"Module {modname!r} has no attribute {qualname!r}"
-                raise Error(msg) from e
-
-            if not (isinstance(obj, type) and issubclass(obj, BaseModel)):
+            _, obj = _load_input_model_object(input_model, loaded_modules, path_module_states)
+            if not _model_class(obj):
                 msg = f"Multiple --input-model only supports Pydantic v2 BaseModel classes, got {type(obj).__name__}"
                 raise Error(msg)
-
             model_classes.append(obj)
 
-        if input_file_type not in {InputFileType.Auto, InputFileType.JsonSchema}:
-            msg = (
-                f"--input-file-type must be 'jsonschema' (or omitted) "
-                f"when --input-model points to Pydantic models, "
-                f"got '{input_file_type.value}'"
-            )
-            raise Error(msg)
-
+        _require_json_schema_input(input_file_type, "Pydantic models")
         for model_class in model_classes:
             _try_rebuild_model(model_class)
         definitions = _InputModelDefinitions(model_classes)
         schema_generator = _get_input_model_json_schema_class(
             definitions.current_types,
-            model_classes,
             preserve_type_identity=ref_strategy is InputModelRefStrategy.ReuseAll,
             preserve_generic_identity=_reuses_pydantic_generics(ref_strategy, output_family),
         )
@@ -1661,20 +2128,9 @@ def _load_model_schema(  # noqa: PLR0912, PLR0914, PLR0915
         processed_parents: dict[type[BaseModel], _ParentSchema] = {}
 
         for model_class in model_classes:
-            schema = model_class.model_json_schema(schema_generator=schema_generator)
-            schema = _add_python_type_for_unserializable(
-                schema,
-                model_class,
-                expression_collector=expression_collector,
-            )
-            schema = _add_python_type_info(
-                schema,
-                model_class,
-                expression_collector,
-                generic_definitions,
-                definitions.current_types,
-                clear_field_names=getattr(schema_generator, "has_field_schema_owners", False),
-            )
+            schema = _model_schema_with_python_types(
+                model_class, schema_generator, expression_collector, generic_definitions, definitions.current_types
+            ).schema
             schema = definitions.normalize(schema, model_class)
             model_name = definitions.name(model_class.__name__, model_class)
 
@@ -1686,22 +2142,21 @@ def _load_model_schema(  # noqa: PLR0912, PLR0914, PLR0915
                 expression_collector,
                 definitions,
                 generic_definitions,
-                definitions.current_types,
+                schema_types=definitions.current_types,
             )
 
             if "$defs" in schema:
                 schema_defs = cast("dict[str, object]", schema["$defs"])
                 for k, v in schema_defs.items():
-                    new_is_base = _is_input_model_base_schema(v)
-                    existing = merged_defs.get(k)
-                    existing_is_base = _is_input_model_base_schema(existing) if existing is not None else False
-                    if k not in merged_defs or (new_is_base and not existing_is_base):
+                    if k not in merged_defs or (
+                        _is_input_model_base_schema(v) and not _is_input_model_base_schema(merged_defs[k])
+                    ):
                         merged_defs[k] = v
 
             model_def = {k: v for k, v in schema.items() if k != "$defs"}
             merged_defs[model_name] = model_def
 
-            root_refs.append({"$ref": f"#/$defs/{model_name}"})
+            root_refs.append({"$ref": definition_ref("$defs", model_name)})
 
         final_schema: dict[str, object] = {"$defs": merged_defs, "anyOf": root_refs}
 
@@ -1716,39 +2171,17 @@ def _load_model_schema(  # noqa: PLR0912, PLR0914, PLR0915
             _restore_path_module(state)
 
 
-def _load_single_model_schema(  # ruff: ignore[too-many-branches, too-many-locals, too-many-statements]
+def _load_single_model_schema(
     input_model: str,
     input_file_type: InputFileType,
     ref_strategy: InputModelRefStrategy | None,
     output_family: _OutputModelFamily | None,
     expression_collector: PythonTypeExpressionCollector | None = None,
 ) -> dict[str, object]:
-    """Load schema from a Python import path.
-
-    Args:
-        input_model: Import path in 'module.path:ObjectName' format
-        input_file_type: Current input file type setting for validation
-        ref_strategy: Strategy for handling referenced types
-        output_family: Target output compatibility family for reuse-foreign strategy
-
-    Returns:
-        Schema dict
-
-    Raises:
-        Error: If format invalid, object cannot be loaded, or input_file_type invalid
-    """
-    from datamodel_code_generator import InputFileType  # noqa: PLC0415
-
-    modname, qualname = _split_input_model(input_model)
-
-    module, path_module_state = _load_input_model_module(modname)
-
+    """Load the schema of one dict, Pydantic model, dataclass or TypedDict import path."""
+    path_module_states: list[_ModuleRestoreState] = []
     try:
-        try:
-            obj = getattr(module, qualname)
-        except AttributeError as e:
-            msg = f"Module {modname!r} has no attribute {qualname!r}"
-            raise Error(msg) from e
+        qualname, obj = _load_input_model_object(input_model, {}, path_module_states)
 
         if isinstance(obj, dict):
             if input_file_type == InputFileType.Auto:
@@ -1759,49 +2192,38 @@ def _load_single_model_schema(  # ruff: ignore[too-many-branches, too-many-local
             # Dict schemas contain no runtime IR. Preserve the former CLI JSON
             # round trip exactly: it both isolates module state and performs
             # JSON key coercion/validation before parser construction.
-            import json  # noqa: PLC0415
 
             return cast("dict[str, object]", json.loads(json.dumps(obj)))
 
-        if isinstance(obj, type) and issubclass(obj, BaseModel):
-            if input_file_type not in {InputFileType.Auto, InputFileType.JsonSchema}:
-                msg = (
-                    f"--input-file-type must be 'jsonschema' (or omitted) "
-                    f"when --input-model points to a Pydantic model, "
-                    f"got '{input_file_type.value}'"
-                )
-                raise Error(msg)
+        model = cast("type", obj)
+        if _model_class(obj):
+            _require_json_schema_input(input_file_type, "a Pydantic model")
             _try_rebuild_model(obj)
             nested_models, definition_types = _prepare_reused_model_types(obj, ref_strategy, output_family)
             schema_types = definition_types if definition_types is not None else {}
             schema_generator = _get_input_model_json_schema_class(
                 schema_types,
-                [obj],
                 preserve_type_identity=ref_strategy is InputModelRefStrategy.ReuseAll,
                 preserve_generic_identity=_reuses_pydantic_generics(ref_strategy, output_family),
             )
-            schema = obj.model_json_schema(schema_generator=schema_generator)
-            identified_types = _colliding_definition_types(definition_types) if definition_types else None
-            if definition_types is not None:
-                cast("dict[str, type]", nested_models).update(
-                    (name, cast("type", model))
-                    for name, model in definition_types.items()
-                    if _pydantic_generic_metadata(model)
+            schema = _model_schema_with_python_types(
+                obj, schema_generator, expression_collector, definition_types, schema_types
+            ).schema
+            _add_reused_definitions(nested_models, definition_types, identify=True)
+            released_schema = schema
+            identify_definitions = (
+                None
+                if nested_models is None
+                else partial(
+                    _allocate_reused_definitions,
+                    definitions=_InputModelDefinitions([obj], schema_types),
+                    nested_models=nested_models,
+                    schema_generator=schema_generator,
+                    reuses=partial(_reuses_type, strategy=ref_strategy, output_family=output_family),
                 )
-            schema = _add_python_type_for_unserializable(
-                schema,
-                obj,
-                expression_collector=expression_collector,
             )
-            schema = _add_python_type_info(
-                schema,
-                obj,
-                expression_collector,
-                definition_types,
-                schema_types,
-                clear_field_names=getattr(schema_generator, "has_field_schema_owners", False),
-            )
-
+            if identify_definitions is not None:
+                schema = identify_definitions(schema)
             schema = _transform_single_model_to_inheritance(
                 schema,
                 obj,
@@ -1809,63 +2231,37 @@ def _load_single_model_schema(  # ruff: ignore[too-many-branches, too-many-local
                 expression_collector=expression_collector,
                 generic_definitions=definition_types,
                 schema_types=schema_types,
+                identify_definitions=identify_definitions,
+                released_schema=released_schema,
             )
-
-            if ref_strategy and nested_models is not None:
-                if identified_types:
-                    nested_models.update(identified_types)
-                model_name = getattr(obj, "__name__", None)
-                if model_name and model_name in cast("dict[str, object]", schema.get("$defs", {})):  # pragma: no cover
-                    nested_models[model_name] = obj
-                schema = _filter_defs_by_strategy(
-                    schema, nested_models, output_family, ref_strategy, expression_collector, [obj]
-                )
-
-            return schema
-
-        is_typed_dict = isinstance(obj, type) and hasattr(obj, "__required_keys__")
-        if is_dataclass(obj) or is_typed_dict:
-            if input_file_type not in {InputFileType.Auto, InputFileType.JsonSchema}:
-                msg = (
-                    f"--input-file-type must be 'jsonschema' (or omitted) "
-                    f"when --input-model points to a dataclass or TypedDict, "
-                    f"got '{input_file_type.value}'"
-                )
-                raise Error(msg)
-            from pydantic import TypeAdapter  # noqa: PLC0415
-
-            obj_type = cast("type", obj)
-            nested_models, definition_types = _prepare_reused_model_types(obj_type, ref_strategy, output_family)
+        elif _typed_fields_family(obj) not in {None, _OutputModelFamily.MSGSPEC}:
+            _require_json_schema_input(input_file_type, "a dataclass or TypedDict")
+            nested_models, definition_types = _prepare_reused_model_types(model, ref_strategy, output_family)
             schema_types = definition_types if definition_types is not None else {}
-            schema = TypeAdapter(obj).json_schema(
-                schema_generator=_get_input_model_json_schema_class(
-                    schema_types,
-                    [obj_type],
-                    use_standard_schema=definition_types is None,
-                    preserve_generic_identity=definition_types is not None,
-                )
+            schema_generator = _get_input_model_json_schema_class(
+                schema_types, preserve_generic_identity=definition_types is not None
             )
-            schema = _add_python_type_info(schema, obj, expression_collector, definition_types, schema_types)
+            schema, merged_names = _model_schema_with_python_types(
+                model, schema_generator, expression_collector, definition_types, schema_types
+            )
+            _add_reused_definitions(nested_models, definition_types)
+            _identify_reused_definitions(nested_models, schema_types, merged_names)
+        else:
+            msg = (
+                f"{stable_repr(qualname)} is not a supported type. "
+                "Supported: dict, Pydantic v2 BaseModel, dataclass, TypedDict"
+            )
+            raise Error(msg)
 
-            if ref_strategy and ref_strategy != InputModelRefStrategy.RegenerateAll:
-                nested_models = cast("dict[str, type]", nested_models)
-                if definition_types is not None:
-                    nested_models.update(
-                        (name, cast("type", model))
-                        for name, model in definition_types.items()
-                        if _pydantic_generic_metadata(model)
-                    )
-                obj_name = getattr(obj, "__name__", None)
-                if obj_name and "$defs" in schema and obj_name in schema["$defs"]:  # pragma: no cover
-                    nested_models[obj_name] = obj
-                schema = _filter_defs_by_strategy(
-                    schema, nested_models, output_family, ref_strategy, expression_collector, [obj_type]
-                )
-
-            return schema
-
-        msg = f"{qualname!r} is not a supported type. Supported: dict, Pydantic v2 BaseModel, dataclass, TypedDict"
-        raise Error(msg)
+        if ref_strategy and nested_models is not None:
+            model_name = getattr(obj, "__name__", None)
+            defs = cast("dict[str, object]", schema.get("$defs", {}))
+            if model_name and model_name in defs:
+                nested_models[model_name] = model
+            schema = _filter_defs_by_strategy(
+                schema, nested_models, output_family, ref_strategy, expression_collector, [model]
+            )
+        return schema
     finally:
-        if path_module_state is not None:
-            _restore_path_module(path_module_state)
+        for state in path_module_states:
+            _restore_path_module(state)

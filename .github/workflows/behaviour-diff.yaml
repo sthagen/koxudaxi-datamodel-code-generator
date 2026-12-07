@@ -1,0 +1,232 @@
+name: Behaviour diff
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/behaviour-diff.yaml'
+      - 'docs/data/migration/**'
+      - 'pyproject.toml'
+      - 'scripts/__init__.py'
+      - 'scripts/_behaviour_*.py'
+      - 'scripts/_cell_catalog.py'
+      - 'scripts/_change_records.py'
+      - 'scripts/_change_units.py'
+      - 'scripts/_source_model.py'
+      - 'scripts/_stored_module.py'
+      - 'scripts/_template_compiler/*.py'
+      - 'scripts/compile_builtin_templates.py'
+      - 'scripts/declared_changes.py'
+      - 'scripts/fact_tables.py'
+      - 'scripts/os_selection.py'
+      - 'scripts/behaviour_diff.py'
+      - 'scripts/behaviour_diff_allowlist.toml'
+      - 'scripts/build_behaviour_docs.py'
+      - 'scripts/check_generation_store_usage.py'
+      - 'scripts/build_migration_docs.py'
+      - 'scripts/compare_release.py'
+      - 'scripts/record_prs.py'
+      - 'scripts/select_ci_test_shard.py'
+      - 'src/**'
+      - 'tests/data/**'
+      - 'tests/main/shape_families/**'
+      - 'uv.lock'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/behaviour-diff.yaml'
+      - 'docs/data/migration/**'
+      - 'pyproject.toml'
+      - 'scripts/__init__.py'
+      - 'scripts/_behaviour_*.py'
+      - 'scripts/_cell_catalog.py'
+      - 'scripts/_change_records.py'
+      - 'scripts/_change_units.py'
+      - 'scripts/_source_model.py'
+      - 'scripts/_stored_module.py'
+      - 'scripts/_template_compiler/*.py'
+      - 'scripts/compile_builtin_templates.py'
+      - 'scripts/declared_changes.py'
+      - 'scripts/fact_tables.py'
+      - 'scripts/os_selection.py'
+      - 'scripts/behaviour_diff.py'
+      - 'scripts/behaviour_diff_allowlist.toml'
+      - 'scripts/build_behaviour_docs.py'
+      - 'scripts/check_generation_store_usage.py'
+      - 'scripts/build_migration_docs.py'
+      - 'scripts/compare_release.py'
+      - 'scripts/record_prs.py'
+      - 'scripts/select_ci_test_shard.py'
+      - 'src/**'
+      - 'tests/data/**'
+      - 'tests/main/shape_families/**'
+      - 'uv.lock'
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Tier to run on every shard"
+        required: false
+        default: release
+        type: choice
+        options:
+          - release
+          - nightly
+
+concurrency:
+  group: behaviour-diff-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BEHAVIOUR_DIFF_CACHE: ${{ github.workspace }}/.cache/behaviour-diff
+  UV_PYTHON_PREFERENCE: "only-managed"
+
+jobs:
+  pr-tier:
+    name: PR tier
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-suffix: behaviour-diff
+      - name: Resolve the base release
+        id: base
+        run: echo "tag=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
+      - name: Restore base outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BEHAVIOUR_DIFF_CACHE }}
+          key: behaviour-diff-pr-${{ steps.base.outputs.tag }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('tests/data/**', 'tests/main/shape_families/**') }}
+          restore-keys: |
+            behaviour-diff-pr-${{ steps.base.outputs.tag }}-${{ hashFiles('uv.lock') }}-
+      - name: Setup environment
+        run: uv sync --locked --python 3.14.6 --extra all --group dev
+      - name: Run the PR tier
+        env:
+          BASE: ${{ steps.base.outputs.tag }}
+        run: |
+          set -o pipefail
+          .venv/bin/python scripts/behaviour_diff.py gate "$BASE" --tier pr --check \
+            --cache-dir "$BEHAVIOUR_DIFF_CACHE" --json behaviour-diff-pr.jsonl | tee behaviour-diff-pr.txt
+      - name: Check the upgrade guide's keep claims
+        run: .venv/bin/python scripts/build_migration_docs.py --verify -j 4
+      - name: Write job summary
+        if: always()
+        run: |
+          [ -f behaviour-diff-pr.txt ] || exit 0
+          {
+            echo "## Behaviour diff (PR tier)"
+            echo
+            echo '```text'
+            awk '/^violation: /{p=1; print; next} /^    /{if (p) print; next} {p=0} /^(allowlist|summary|cells): /{print}' \
+              behaviour-diff-pr.txt | head -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload PR tier cells
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-diff-pr
+          path: |
+            behaviour-diff-pr.jsonl
+            behaviour-diff-pr.txt
+          if-no-files-found: ignore
+
+  sharded:
+    name: ${{ github.event_name == 'schedule' && 'nightly' || inputs.tier }} tier (shard ${{ matrix.shard }})
+    if: (github.event_name == 'schedule' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env:
+      TIER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.tier }}
+      SHARDS: "12"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          cache-suffix: behaviour-diff
+      - name: Resolve the base release
+        id: base
+        run: echo "tag=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
+      - name: Restore base outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.BEHAVIOUR_DIFF_CACHE }}
+          key: behaviour-diff-${{ env.TIER }}-${{ steps.base.outputs.tag }}-${{ hashFiles('uv.lock') }}-${{ matrix.shard }}-${{ hashFiles('tests/data/**', 'tests/main/shape_families/**') }}
+          restore-keys: |
+            behaviour-diff-${{ env.TIER }}-${{ steps.base.outputs.tag }}-${{ hashFiles('uv.lock') }}-${{ matrix.shard }}-
+      - name: Setup environment
+        run: uv sync --locked --python 3.14.6 --extra all --group dev
+      - name: Run the shard
+        env:
+          BASE: ${{ steps.base.outputs.tag }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -o pipefail
+          .venv/bin/python scripts/behaviour_diff.py gate "$BASE" --tier "$TIER" --shard "$SHARD/$SHARDS" --check \
+            --cache-dir "$BEHAVIOUR_DIFF_CACHE" --json "behaviour-diff-$SHARD.jsonl" | tee "behaviour-diff-$SHARD.txt"
+      - name: Upload shard cells
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-diff-shard-${{ matrix.shard }}
+          path: |
+            behaviour-diff-${{ matrix.shard }}.jsonl
+            behaviour-diff-${{ matrix.shard }}.txt
+          if-no-files-found: ignore
+
+  combine:
+    name: Combine shards
+    needs: sharded
+    if: always() && needs.sharded.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download shard cells
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: behaviour-diff-shard-*
+          path: shards
+          merge-multiple: true
+      - name: Combine cells and write job summary
+        env:
+          TIER: ${{ github.event_name == 'schedule' && 'nightly' || inputs.tier }}
+        run: |
+          set -euo pipefail
+          cat shards/*.jsonl > behaviour-diff.jsonl
+          {
+            echo "## Behaviour diff ($TIER tier)"
+            echo
+            echo '```text'
+            for report in shards/*.txt; do
+              awk '/^violation: /{p=1; print; next} /^    /{if (p) print; next} {p=0} /^(allowlist|summary|cells): /{print}' \
+                "$report"
+            done | head -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload combined cells
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: behaviour-diff
+          path: behaviour-diff.jsonl
+          if-no-files-found: error

@@ -1,89 +1,305 @@
-"""Reject parser mutations that bypass GenerationStore."""
+"""Check the attribute-to-fact table against the sources.
+
+The checker reads Python through ``scripts/_source_model.py``, so it never imports the package. It reads two tables:
+the store mutation API
+(``GENERATION_STORE_MUTATION_METHODS``, the names of ``SITE_EFFECTS`` and ``NO_SITE_EFFECT`` in
+``parser/generation.py``) and the attribute-to-fact table (``ATTRIBUTE_FACTS`` in ``scripts/fact_tables.py``, whose rows
+name the ``Phase`` members of ``parser/_facts.py``). It reports a row that names a store operation the store does not
+have, and an attribute a model-graph class declares without a row: heki can judge a write only of an attribute some
+row names. A row whose kind, facts or access contradict each other is refused when ``scripts/fact_tables.py`` builds
+it, and its freeze point is derived there.
+
+heki checks the writes themselves: ``scripts/build_heki_contracts.py`` turns the rows into the ``write-owners``
+contracts of ``scripts/heki.toml``, and ``scripts/heki_baseline.toml`` records the writes outside store operations that
+exist today. A row that names nothing its owner declares, an attribute only a base class declares included, is heki's
+(``unmatched-contract-entries`` with ``inherited-contract-entries``). The ``__dict__`` keys are heki's alone: a write of
+a key no row names is a finding (``unlisted-dict-keys``). A ``cached_property``, which writes its own name into
+``__dict__``, is heki's too: the cache contract forbids one on every class the table describes and the classes deriving
+from them.
+"""
 
 from __future__ import annotations
 
 import argparse
 import ast
+import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
-from typing import TypeAlias
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
+    from scripts._source_model import Reference
+    from scripts._source_model import Scope as ModelScope
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts._source_model import SourceModelError, SourceModule, Unreadable
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DEFAULT_TARGET = Path("src/datamodel_code_generator/parser")
-GENERATION_STORE_MODULE = Path("src/datamodel_code_generator/parser/generation.py")
+SOURCE_ROOT = Path("src/datamodel_code_generator")
+GENERATION_STORE_MODULE = SOURCE_ROOT / "parser" / "generation.py"
+FACTS_MODULE = Path("scripts/fact_tables.py")
+PHASE_MODULE = SOURCE_ROOT / "parser" / "_facts.py"
+DECLARATION_MODULES = (SOURCE_ROOT / "types.py", SOURCE_ROOT / "reference.py", SOURCE_ROOT / "model")
+COMPILED_TEMPLATE_DIRECTORY = "_compiled_templates"
 
-MUTATION_ATTRIBUTES = frozenset({"base_classes", "data_type", "fields", "reference"})
-MODEL_COLLECTION_ATTRIBUTES = frozenset({"models", "results"})
-MODEL_COLLECTION_HELPERS = {"append": "register_model"}
-REFERENCE_METHODS = frozenset(
-    {
-        "_invalidate_after_mutation",
-        "_refresh_after_mutation",
-        "remove_reference",
-        "replace_children_in_models",
-        "replace_children_references",
-        "replace_data_type",
-        "replace_reference",
-        "refresh_after_mutation",
-        "set_reference_path",
-    },
-)
-SEQUENCE_MUTATORS = frozenset({"append", "clear", "extend", "insert", "pop", "remove"})
-SequenceOwner: TypeAlias = str
+SETATTR_ORIGINS = frozenset({"builtins.setattr", "builtins.object.__setattr__"})
+"""What a call writes an attribute through, by origin: aliases of them, at any level, are the same call."""
+
+PARSER_STATE_OWNERS = frozenset({"ModuleContext", "Parser"})
+"""Owners whose rows describe parser run state: the declarations of the model graph skip them."""
+
+GRAPH_ROOT_CLASSES = frozenset({"DataModel", "DataModelFieldBase", "DataType", "Reference"})
+PACKAGE = "datamodel_code_generator"
+
+ROW_ENUMS = {"access": frozenset({"Access"})}
+ITEM_ATTRIBUTE = re.compile(r'(\w+)\["([^"]+)"\]')
 
 
-def _literal_string_set(node: ast.AST) -> frozenset[str]:
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "frozenset" and node.args:
-        node = node.args[0]
-    if not isinstance(node, ast.Set):
-        msg = "GENERATION_STORE_MUTATION_METHODS must be a literal frozenset of strings"
+_MODELS: dict[tuple[Path, str], SourceModule] = {}
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _module_name(path: Path) -> str:
+    """Return the dotted name of a repository module (``src/`` dropped), or none for a file outside the repository."""
+    try:
+        relative = path.resolve().relative_to(ROOT)
+    except ValueError:
+        return ""
+    parts = relative.with_suffix("").parts
+    parts = parts[1:] if parts[:1] == ("src",) else parts
+    return ".".join(parts[:-1] if parts[-1:] == ("__init__",) else parts)
+
+
+def read_model(path: Path) -> SourceModule:
+    """Return the source model of a file; it raises `SourceModelError` for a module the model cannot read."""
+    text = path.read_text(encoding="utf-8")
+    key = (path.resolve(), text)
+    if (model := _MODELS.get(key)) is None:
+        model = _MODELS[key] = SourceModule(text, _display_path(path), _module_name(path))
+    return model
+
+
+def _model_or_error(path: Path) -> SourceModule | SourceModelError:
+    try:
+        return read_model(path)
+    except SourceModelError as error:
+        return error
+
+
+def _module_value(model: SourceModule, name: str) -> ast.expr | None:
+    """Return the value of the first module-level assignment of ``name``."""
+    return next((item.value for item in model.bindings(name, model.module_scope) if item.value is not None), None)
+
+
+def _literal_names(model: SourceModule, name: str) -> frozenset[str]:
+    """Return the strings of the literal set, or the keys of the literal dict, that a module binds ``name`` to once.
+
+    The literal may be built with ``frozenset(...)``, ``dict(...)`` or ``MappingProxyType(...)``.
+    """
+    if isinstance(value := model.constant(name), Unreadable) and not model.bindings(name, model.module_scope):
+        msg = f"{name} was not found"
+        raise RuntimeError(msg)
+    if isinstance(value, Unreadable) or not isinstance(value, (set, frozenset, Mapping)):
+        msg = f"{name} must be a literal set or dict of strings"
         raise TypeError(msg)
-
-    values: set[str] = set()
-    for item in node.elts:
-        if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
-            msg = "GENERATION_STORE_MUTATION_METHODS must contain only literal strings"
-            raise TypeError(msg)
-        values.add(item.value)
-    return frozenset(values)
+    if not all(isinstance(item, str) for item in value):
+        msg = f"{name} must contain only literal strings"
+        raise TypeError(msg)
+    return frozenset(value)
 
 
 def _load_generation_store_mutation_methods() -> frozenset[str]:
-    generation_store_module = ROOT / GENERATION_STORE_MODULE
-    tree = ast.parse(generation_store_module.read_text(), filename=str(generation_store_module))
-    for node in tree.body:
-        if (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == "GENERATION_STORE_MUTATION_METHODS"
-            and node.value is not None
-        ):
-            return _literal_string_set(node.value)
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "GENERATION_STORE_MUTATION_METHODS":
-                    return _literal_string_set(node.value)
-    msg = "GENERATION_STORE_MUTATION_METHODS was not found"
-    raise RuntimeError(msg)
+    """Return the store mutations: the keys of ``SITE_EFFECTS`` and the names of ``NO_SITE_EFFECT``."""
+    model = read_model(ROOT / GENERATION_STORE_MODULE)
+    return _literal_names(model, "SITE_EFFECTS") | _literal_names(model, "NO_SITE_EFFECT")
 
 
 GENERATION_STORE_MUTATION_METHODS = _load_generation_store_mutation_methods()
 
 
+def _ensure_generation_store_api(method_name: str) -> str:
+    if method_name not in GENERATION_STORE_MUTATION_METHODS:
+        msg = f"{method_name!r} is not a registered GenerationStore mutation API"
+        raise RuntimeError(msg)
+    return method_name
+
+
+@dataclass(frozen=True)
+class FactRow:
+    """What the checker reads of one ``ATTRIBUTE_FACTS`` row; an enum value keeps its member name.
+
+    The row refuses its own contradictions when ``scripts/fact_tables.py`` builds it.
+    """
+
+    owner: str
+    attribute: str
+    store_ops: tuple[str, ...]
+    access: str
+
+    @property
+    def item(self) -> tuple[str, str] | None:
+        """Return ``(attribute, key)`` for a row of one dict entry."""
+        match = ITEM_ATTRIBUTE.fullmatch(self.attribute)
+        return (match.group(1), match.group(2)) if match else None
+
+    @property
+    def declared_name(self) -> str:
+        """Return the attribute a class declares for this row."""
+        return item[0] if (item := self.item) else self.attribute
+
+
+def _module_classes(model: SourceModule) -> list[ModelScope]:
+    return [scope for scope in model.scopes if scope.kind == "class" and scope.parent is model.module_scope]
+
+
+def _enum_members(model: SourceModule) -> dict[str, tuple[str, ...]]:
+    """Return the members of each module-level ``enum.Enum`` subclass: the names its body assigns, in order."""
+    return {
+        scope.code_name: tuple(binding.name for binding in model.bindings(scope=scope) if binding.kind == "assign")
+        for scope in _module_classes(model)
+        if any(model.origin(base) == "enum.Enum" for base in scope.node.bases)
+    }
+
+
+def _not_an_argument(value: ast.expr | None) -> bool:
+    """Return whether a field's default is ``field(init=False)``: the row derives it, a call does not pass it."""
+    return isinstance(value, ast.Call) and any(
+        keyword.arg == "init" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
+        for keyword in value.keywords
+    )
+
+
+def _row_fields(model: SourceModule) -> tuple[list[str], dict[str, ast.expr]]:
+    for scope in _module_classes(model):
+        if scope.code_name == "AttributeFact":
+            fields = [
+                binding
+                for binding in model.bindings(scope=scope)
+                if binding.kind in {"annassign", "annotation-only"} and not _not_an_argument(binding.value)
+            ]
+            return [binding.name for binding in fields], {
+                binding.name: binding.value for binding in fields if binding.value is not None
+            }
+    msg = "AttributeFact was not found"
+    raise RuntimeError(msg)
+
+
+def _row_value(model: SourceModule, node: ast.expr, field_name: str, enums: dict[str, tuple[str, ...]]) -> object:
+    match node:
+        case ast.Constant(value=str() | None as literal):
+            return literal
+        case ast.Tuple(elts=items):
+            return tuple(_row_value(model, item, field_name, enums) for item in items)
+        case ast.Attribute(value=receiver, attr=member) if (enum_name := model.source(receiver)) in ROW_ENUMS.get(
+            field_name, frozenset()
+        ) and member in enums.get(enum_name, ()):
+            return f"{enum_name}.{member}"
+    msg = f"ATTRIBUTE_FACTS field {field_name!r} must be a literal of its type: {ast.unparse(node)}"
+    raise TypeError(msg)
+
+
+def _strings(value: object, field_name: str) -> tuple[str, ...]:
+    if isinstance(value, tuple) and all(isinstance(item, str) for item in value):
+        return value
+    msg = f"ATTRIBUTE_FACTS field {field_name!r} must be a tuple"
+    raise TypeError(msg)
+
+
+def _string(value: object, field_name: str) -> str:
+    if isinstance(value, str):
+        return value
+    msg = f"ATTRIBUTE_FACTS field {field_name!r} must be a string or an enum member"
+    raise TypeError(msg)
+
+
+def _member(value: str) -> str:
+    return value.partition(".")[2]
+
+
+def _make_row(values: dict[str, object]) -> FactRow:
+    row = FactRow(
+        owner=_string(values["owner"], "owner"),
+        attribute=_string(values["attribute"], "attribute"),
+        store_ops=_strings(values["store_ops"], "store_ops"),
+        access=_member(_string(values["access"], "access")),
+    )
+    for store_op in row.store_ops:
+        _ensure_generation_store_api(store_op)
+    return row
+
+
+def _vocabulary(model: SourceModule) -> dict[str, tuple[str, ...]]:
+    """Return the members of every enum of a module and of ``Phase`` in ``parser/_facts.py``, the module's first."""
+    return {**_enum_members(read_model(ROOT / PHASE_MODULE)), **_enum_members(model)}
+
+
+def fact_vocabulary(path: Path | None = None) -> dict[str, tuple[str, ...]]:
+    """Return the members of every enum of the fact tables, ``Phase`` included, in declaration order."""
+    return _vocabulary(read_model(path or ROOT / FACTS_MODULE))
+
+
+def load_attribute_facts(path: Path | None = None) -> tuple[FactRow, ...]:
+    """Read ``ATTRIBUTE_FACTS`` from ``scripts/fact_tables.py`` without importing it."""
+    model = read_model(path or ROOT / FACTS_MODULE)
+    enums = _vocabulary(model)
+    names, defaults = _row_fields(model)
+    if not isinstance(table := _module_value(model, "ATTRIBUTE_FACTS"), ast.Tuple):
+        msg = "ATTRIBUTE_FACTS must be a literal tuple"
+        raise TypeError(msg)
+    rows: list[FactRow] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in table.elts:
+        if not (isinstance(entry, ast.Call) and model.source(entry.func) == "AttributeFact"):
+            msg = f"ATTRIBUTE_FACTS rows must be AttributeFact(...) calls: {ast.unparse(entry)}"
+            raise TypeError(msg)
+        arguments = {
+            **dict(zip(names, entry.args, strict=False)),
+            **{keyword.arg: keyword.value for keyword in entry.keywords if keyword.arg is not None},
+        }
+        if missing := [name for name in names if name not in arguments and name not in defaults]:
+            msg = f"ATTRIBUTE_FACTS row {ast.unparse(entry)} misses {', '.join(missing)}"
+            raise TypeError(msg)
+        row = _make_row({
+            name: _row_value(model, arguments.get(name) or defaults[name], name, enums)
+            for name in ("owner", "attribute", "store_ops", "access")
+        })
+        if (row.owner, row.attribute) in seen:
+            msg = f"ATTRIBUTE_FACTS has two rows for {row.owner}.{row.attribute}"
+            raise ValueError(msg)
+        seen.add((row.owner, row.attribute))
+        rows.append(row)
+    return tuple(rows)
+
+
+ATTRIBUTE_FACTS = load_attribute_facts()
+
+
 @dataclass(frozen=True)
 class Violation:
-    """A direct parser mutation that should go through GenerationStore."""
+    """A problem of the table: a row the sources contradict, or a declaration without a row."""
 
     path: Path
     line: int
     column: int
     message: str
+    function: str = "<module>"
+    target: str = ""
 
     def format(self) -> str:
         """Format violation for CLI output."""
-        return f"{self.path}:{self.line}:{self.column}: {self.message}"
+        return f"{self.path.as_posix()}:{self.line}:{self.column}: {self.message} (in {self.function})"
 
 
 def _attribute_chain(node: ast.AST) -> tuple[str, ...]:
@@ -98,142 +314,190 @@ def _attribute_chain(node: ast.AST) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _sequence_owner(node: ast.AST) -> SequenceOwner | None:
-    if isinstance(node, ast.Attribute) and node.attr in {"base_classes", "fields", *MODEL_COLLECTION_ATTRIBUTES}:
-        return node.attr
-    if isinstance(node, ast.Subscript):
-        return _sequence_owner(node.value)
-    return None
+def _bound_targets(target: ast.AST) -> Iterator[ast.AST]:
+    """Yield the targets an assignment binds, looking into tuple, list and starred targets only."""
+    match target:
+        case ast.Tuple(elts=items) | ast.List(elts=items):
+            for item in items:
+                yield from _bound_targets(item)
+        case ast.Starred(value=starred):
+            yield from _bound_targets(starred)
+        case _:
+            yield target
 
 
-class GenerationStoreUsageVisitor(ast.NodeVisitor):
-    """AST visitor for parser code that must use GenerationStore mutation APIs."""
-
-    def __init__(self, path: Path) -> None:
-        """Create a visitor for ``path``."""
-        self.path = path
-        self.violations: list[Violation] = []
-
-    def visit_Assign(self, node: ast.Assign) -> None:
-        """Check assignment targets."""
-        for target in node.targets:
-            self._check_assignment_target(target)
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        """Check annotated assignment targets."""
-        self._check_assignment_target(node.target)
-        self.generic_visit(node)
-
-    def visit_AugAssign(self, node: ast.AugAssign) -> None:
-        """Check augmented assignment targets."""
-        self._check_assignment_target(node.target)
-        self.generic_visit(node)
-
-    def visit_Call(self, node: ast.Call) -> None:
-        """Check direct mutating method calls."""
-        if isinstance(node.func, ast.Attribute):
-            method = node.func.attr
-            owner = _sequence_owner(node.func.value)
-            if owner and method in SEQUENCE_MUTATORS:
-                self._add(
-                    node,
-                    f"use GenerationStore.{self._sequence_helper(owner, method)}() instead of mutating {owner}",
-                )
-            elif method in REFERENCE_METHODS:
-                self._add(node, f"use GenerationStore API instead of {method}()")
-        self.generic_visit(node)
-
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        """Check direct ``Reference.children`` reads."""
-        if node.attr == "children" and isinstance(node.ctx, ast.Load):
-            self._add(node, "use GenerationIndex reverse-edge queries instead of Reference.children")
-        self.generic_visit(node)
-
-    def _check_assignment_target(self, target: ast.AST) -> None:
-        owner = _sequence_owner(target)
-        if owner:
-            helper = self._sequence_helper(owner, "assign")
-            self._add(target, f"use GenerationStore.{helper}() instead of assigning {owner}")
-            return
-
-        if not isinstance(target, ast.Attribute):
-            return
-
-        chain = _attribute_chain(target)
-        if not chain:
-            return
-
-        if target.attr in MUTATION_ATTRIBUTES or (
-            isinstance(target.value, ast.Attribute) and target.value.attr == "reference"
-        ):
-            self._add(target, f"use GenerationStore API instead of assigning {'.'.join(chain[-2:])}")
-
-    def _add(self, node: ast.AST, message: str) -> None:
-        self.violations.append(
-            Violation(
-                path=self.path,
-                line=getattr(node, "lineno", 0),
-                column=getattr(node, "col_offset", 0) + 1,
-                message=message,
-            )
-        )
-
-    @staticmethod
-    def _sequence_helper(owner: SequenceOwner, method: str) -> str:
-        if owner in MODEL_COLLECTION_ATTRIBUTES:
-            helper = MODEL_COLLECTION_HELPERS.get(method, "register_model")
-            return _ensure_generation_store_api(helper)
-        if owner == "fields":
-            helper = {
-                "assign": "set_fields",
-                "append": "append_field",
-                "insert": "insert_field",
-                "remove": "remove_field",
-            }.get(method, "set_fields")
-            return _ensure_generation_store_api(helper)
-        return _ensure_generation_store_api("set_base_classes")
+def _type_names(model: SourceModule, node: ast.expr | None) -> set[str]:
+    """Return the names an annotation gives in its type positions: each name, and the last part of each chain."""
+    return set() if node is None else {ast.unparse(item).rpartition(".")[2] for item in model.type_expressions(node)}
 
 
-def _ensure_generation_store_api(method_name: str) -> str:
-    if method_name not in GENERATION_STORE_MUTATION_METHODS:
-        msg = f"{method_name!r} is not a registered GenerationStore mutation API"
-        raise RuntimeError(msg)
-    return method_name
+@cache
+def _spellings(model: SourceModule) -> dict[ast.AST, Reference]:
+    """Return the name occurrence of each name node of a model's tree."""
+    return {reference.node: reference for reference in model.references}
 
 
-def iter_python_files(paths: list[Path]) -> list[Path]:
-    """Return checked Python files below ``paths``."""
+def _spelled(model: SourceModule, node: ast.AST) -> str | None:
+    """Return the name a node spells when it is a name, else None."""
+    return reference.name if (reference := _spellings(model).get(node)) is not None else None
+
+
+def iter_python_files(paths: Iterable[Path]) -> list[Path]:
+    """Return the Python files below ``paths``, without the compiled templates."""
     files: list[Path] = []
     for path in paths:
         if path.is_dir():
             files.extend(sorted(path.rglob("*.py")))
         elif path.suffix == ".py":
             files.append(path)
-    generation_store_module = GENERATION_STORE_MODULE.resolve()
-    return [path for path in files if path.resolve() != generation_store_module]
+    return [path for path in files if COMPILED_TEMPLATE_DIRECTORY not in path.parts]
 
 
-def check_paths(paths: list[Path]) -> list[Violation]:
-    """Check paths and return all GenerationStore usage violations."""
-    violations: list[Violation] = []
-    for path in iter_python_files(paths):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        visitor = GenerationStoreUsageVisitor(path)
-        visitor.visit(tree)
-        violations.extend(visitor.violations)
-    return violations
+def _unreadable(path: Path, error: SourceModelError) -> Violation:
+    return Violation(path, 0, 0, f"the source model cannot read this module: {error}", target="unreadable-source")
+
+
+@dataclass(frozen=True)
+class _ClassDeclaration:
+    path: Path
+    model: SourceModule
+    scope: ModelScope
+    bases: tuple[str, ...]
+
+
+def _scope_chain(scope: ModelScope | None) -> Iterator[ModelScope]:
+    """Yield ``scope`` and the scopes around it, innermost first."""
+    current = scope
+    while current is not None:
+        yield current
+        current = current.parent
+
+
+def _imported_names(model: SourceModule, declared: ModelScope) -> tuple[set[str], dict[str, str]]:
+    """Return the names a class sees imported from outside the package, and package imports by local name.
+
+    The bases of a class are read where the class is declared: the imports of the scopes around it count, an import
+    inside one of its methods binds no name there.
+    """
+    visible = {id(item) for item in _scope_chain(declared.parent)}
+    external: set[str] = set()
+    internal: dict[str, str] = {}
+    for item in model.imports:
+        if id(item.scope) not in visible or item.bound is None:
+            continue
+        if item.kind == "import":
+            external.add(item.bound)
+        elif item.kind == "from" and item.alias is not None:
+            if not item.level and not str(item.source).startswith(PACKAGE):
+                external.add(item.bound)
+            else:
+                internal[item.bound] = item.alias.name
+    return external, internal
+
+
+def _class_declarations(models: Iterable[tuple[Path, SourceModule]]) -> dict[str, list[_ClassDeclaration]]:
+    declarations: dict[str, list[_ClassDeclaration]] = {}
+    for path, model in models:
+        for scope in model.scopes:
+            if scope.kind == "class":
+                external, internal = _imported_names(model, scope)
+                bases = tuple(
+                    internal.get(chain[-1], chain[-1])
+                    for base in scope.node.bases
+                    if (chain := _attribute_chain(base)) and chain[0] not in external
+                )
+                declarations.setdefault(scope.code_name, []).append(_ClassDeclaration(path, model, scope, bases))
+    return declarations
+
+
+def _graph_ancestry(name: str, declarations: dict[str, list[_ClassDeclaration]]) -> tuple[str, ...]:
+    ancestry: list[str] = []
+    pending = [name]
+    while pending:
+        if (current := pending.pop()) in ancestry:
+            continue
+        ancestry.append(current)
+        for declaration in declarations.get(current, ()):
+            pending.extend(declaration.bases)
+    return tuple(ancestry) if GRAPH_ROOT_CLASSES & set(ancestry) else ()
+
+
+def _declared_attributes(declaration: _ClassDeclaration) -> Iterator[tuple[str, ast.AST]]:
+    model = declaration.model
+    for statement in declaration.scope.node.body:
+        match statement:
+            case ast.AnnAssign(target=target, annotation=annotation) if (
+                (name := _spelled(model, target)) is not None
+                and not name.isupper()
+                and "ClassVar" not in _type_names(model, annotation)
+            ):
+                yield name, statement
+            case ast.FunctionDef() | ast.AsyncFunctionDef():
+                yield from _self_attribute_writes(model, statement)
+
+
+def _self_attribute_writes(model: SourceModule, function: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    """Yield the attributes a method sets on ``self`` by assignment or by ``setattr`` with a literal name."""
+    for child in ast.walk(function):
+        targets: list[ast.AST] = []
+        match child:
+            case ast.Assign(targets=assigned):
+                targets = [node for target in assigned for node in _bound_targets(target)]
+            case ast.AnnAssign(target=annotated) | ast.AugAssign(target=annotated):
+                targets = [annotated]
+            case ast.Call(func=func, args=[receiver, ast.Constant(value=str() as name), *_]) if (
+                _spelled(model, receiver) == "self" and model.origin(func) in SETATTR_ORIGINS
+            ):
+                yield name, child
+        for target in targets:
+            if isinstance(target, ast.Attribute) and _attribute_chain(target.value) == ("self",):
+                yield target.attr, target
+
+
+def table_problems(
+    *, rows: tuple[FactRow, ...] | None = None, declaration_paths: Iterable[Path] | None = None
+) -> list[Violation]:
+    """Report model-graph attributes without a row.
+
+    A row that names nothing its owner declares is heki's: ``unmatched-contract-entries`` reports it.
+    """
+    table = ATTRIBUTE_FACTS if rows is None else rows
+    paths = [ROOT / path for path in DECLARATION_MODULES] if declaration_paths is None else declaration_paths
+    read = [(path, _model_or_error(path)) for path in iter_python_files(paths)]
+    problems = [_unreadable(path, model) for path, model in read if isinstance(model, SourceModelError)]
+    declarations = _class_declarations((path, model) for path, model in read if isinstance(model, SourceModule))
+    rows_by_owner: dict[str, set[str]] = {}
+    for row in table:
+        rows_by_owner.setdefault(row.owner, set()).add(row.declared_name)
+    for name, entries in sorted(declarations.items()):
+        ancestry = _graph_ancestry(name, declarations)
+        for declaration in entries:
+            for attribute, node in _declared_attributes(declaration):
+                if ancestry and not any(attribute in rows_by_owner.get(owner, ()) for owner in ancestry):
+                    problems.append(
+                        Violation(
+                            path=declaration.path,
+                            line=getattr(node, "lineno", 0),
+                            column=getattr(node, "col_offset", 0) + 1,
+                            message=f"{name}.{attribute} has no ATTRIBUTE_FACTS row in {FACTS_MODULE.as_posix()}",
+                            function=name,
+                            target=attribute,
+                        )
+                    )
+    return problems
+
+
+def check_default_targets() -> list[Violation]:
+    """Check the table against the declarations of the package."""
+    return table_problems()
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="*", type=Path, default=[DEFAULT_TARGET])
-    args = parser.parse_args(argv)
-
-    violations = check_paths(args.paths)
-    if violations:
-        print("GenerationStore usage violations found:", file=sys.stderr)
+    parser.parse_args(argv)
+    if violations := check_default_targets():
+        print("ATTRIBUTE_FACTS problems found:", file=sys.stderr)
         for violation in violations:
             print(violation.format(), file=sys.stderr)
         return 1

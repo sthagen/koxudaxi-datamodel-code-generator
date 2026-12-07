@@ -15,9 +15,9 @@ from tests.conftest import assert_inputs_not_mutated, assert_output
 from tests.data.python.generation_observer import GenerationObserver
 
 DATA = Path(__file__).parents[1] / "data"
-EXPECTED = DATA / "expected/main/generation_platform"
 
 
+@pytest.mark.value_checks
 @pytest.mark.parametrize("backend", list(DataModelType))
 def test_generation_observation(backend: DataModelType, tmp_path: Path) -> None:
     """Freeze bytes, actual engine calls, input immutability, and graph disposal."""
@@ -39,6 +39,7 @@ def test_generation_observation(backend: DataModelType, tmp_path: Path) -> None:
                 read_only_write_only_model_type="all",
                 collapse_root_models=True,
                 reuse_model=True,
+                intersect_allof_keywords=True,
             )
     finally:
         sys.setprofile(previous)
@@ -65,5 +66,4 @@ def test_generation_observation(backend: DataModelType, tmp_path: Path) -> None:
             ))
         ),
     }
-    expected = EXPECTED / ("windows" if sys.platform == "win32" else ".") / f"{backend.name}.txt"
-    assert_output(json.dumps(observation, indent=2) + "\n", expected)
+    assert_output(json.dumps(observation, indent=2) + "\n", varies_with=("windows",))

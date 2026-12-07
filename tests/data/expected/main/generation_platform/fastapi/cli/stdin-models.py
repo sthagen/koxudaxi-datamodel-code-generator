@@ -27,45 +27,47 @@ class Error(BaseModel):
     message: str
 
 
-FieldPetsGetQueryLimitParameter = TypeAliasType(
-    "FieldPetsGetQueryLimitParameter", Annotated[int, Field(ge=1, le=100)]
+PetsGetQueryLimitParameter = TypeAliasType(
+    "PetsGetQueryLimitParameter", Annotated[int, Field(ge=1, le=100)]
 )
 
 
-FieldPetsGetQueryTagsParameter = TypeAliasType("FieldPetsGetQueryTagsParameter", list[str])
+PetsGetQueryTagsParameter = TypeAliasType("PetsGetQueryTagsParameter", list[str])
 
 
-class FieldPetsGetQueryKindParameter(StrEnum):
+class PetsGetQueryKindParameter(StrEnum):
     cat = 'cat'
     dog = 'dog'
 
 
-FieldPetsGetHeaderXRequestIdParameter = TypeAliasType("FieldPetsGetHeaderXRequestIdParameter", UUID)
-
-
-FieldPetsGetQuerySinceParameter = TypeAliasType("FieldPetsGetQuerySinceParameter", AwareDatetime)
-
-
-FieldPetsGetCookieSessionParameter = TypeAliasType("FieldPetsGetCookieSessionParameter", str)
-
-
-class FieldPetsGetResponse(RootModel[list[Pet]]):
-    root: list[Pet]
-
-
-class FieldPetsMineGetResponse(RootModel[list[Pet]]):
-    root: list[Pet]
-
-
-FieldPetsPetIdGetPathPetIdParameter = TypeAliasType(
-    "FieldPetsPetIdGetPathPetIdParameter", Annotated[int, Field(ge=1)]
+PetsGetHeaderXRequestIdParameter = TypeAliasType(
+    "PetsGetHeaderXRequestIdParameter", UUID
 )
 
 
-FieldPetsPetIdDeletePathPetIdParameter = TypeAliasType(
-    "FieldPetsPetIdDeletePathPetIdParameter", Annotated[int, Field(ge=1)]
+PetsGetQuerySinceParameter = TypeAliasType("PetsGetQuerySinceParameter", AwareDatetime)
+
+
+PetsGetCookieSessionParameter = TypeAliasType("PetsGetCookieSessionParameter", str)
+
+
+class PetsGetResponse(RootModel[list[Pet]]):
+    root: list[Pet]
+
+
+class PetsMineGetResponse(RootModel[list[Pet]]):
+    root: list[Pet]
+
+
+PetsPetIdGetPathPetIdParameter = TypeAliasType(
+    "PetsPetIdGetPathPetIdParameter", Annotated[int, Field(ge=1)]
 )
 
 
-class FieldStoreInventoryGetResponse(RootModel[dict[str, int]]):
+PetsPetIdDeletePathPetIdParameter = TypeAliasType(
+    "PetsPetIdDeletePathPetIdParameter", Annotated[int, Field(ge=1)]
+)
+
+
+class StoreInventoryGetResponse(RootModel[dict[str, int]]):
     root: dict[str, int]

@@ -9,7 +9,7 @@ from contextlib import AbstractAsyncContextManager
 from functools import cached_property
 from typing import Literal
 
-from ... import _operations
+from ..._operations import OPERATION_3
 from ..._runtime.client.client import AsyncClientCore
 from ...options import UNSET, RequestOptions
 from ...responses import AsyncRawResponse, Response
@@ -21,6 +21,7 @@ class AsyncNestedResource:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -48,12 +49,14 @@ class AsyncNestedResource:
         """
         Call GET /nested.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_3,
-            (cursor,),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_3,
+                (cursor,),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
 
 class AsyncNestedWithResponse:
@@ -61,6 +64,7 @@ class AsyncNestedWithResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def list_nested(
@@ -74,7 +78,7 @@ class AsyncNestedWithResponse:
         Call GET /nested.
         """
         return await self._core.execute(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (cursor,),
             options=options,
             response_media_type=response_media_type,
@@ -86,6 +90,7 @@ class AsyncNestedWithRawResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def list_nested(
@@ -99,7 +104,7 @@ class AsyncNestedWithRawResponse:
         Call GET /nested.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (cursor,),
             options=options,
             response_media_type=response_media_type,
@@ -111,6 +116,7 @@ class AsyncNestedWithStreamingResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     def list_nested(
@@ -124,7 +130,7 @@ class AsyncNestedWithStreamingResponse:
         Call GET /nested.
         """
         return self._core.stream(
-            _operations.OPERATION_3,
+            OPERATION_3,
             (cursor,),
             options=options,
             response_media_type=response_media_type,

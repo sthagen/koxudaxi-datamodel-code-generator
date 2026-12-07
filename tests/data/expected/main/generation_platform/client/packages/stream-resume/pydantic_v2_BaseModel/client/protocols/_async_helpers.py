@@ -28,6 +28,7 @@ class AsyncProtocolHelpers:
 
     def __init__(self, core: AsyncClientCore_1) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = AsyncClientCore.from_client(core)
 
     @cached_property
@@ -71,6 +72,7 @@ class AsyncSearchesProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -89,6 +91,7 @@ class AsyncFeedProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -107,6 +110,7 @@ class AsyncEventsProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -130,6 +134,7 @@ class AsyncRoomsProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -143,6 +148,7 @@ class AsyncRecordsProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -156,6 +162,7 @@ class AsyncTopicsProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -169,6 +176,7 @@ class AsyncMarksProtocols:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core its helpers send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -202,6 +210,7 @@ class AsyncSearchesTicksSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -252,6 +261,7 @@ class AsyncFeedLiveSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -302,6 +312,7 @@ class AsyncEventsLiveSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -348,6 +359,7 @@ class AsyncEventsPlainSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -374,6 +386,7 @@ class AsyncEventsTrackedSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -416,6 +429,7 @@ class AsyncRoomsLiveSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -462,6 +476,7 @@ class AsyncRecordsAllNdjson:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -504,6 +519,7 @@ class AsyncFeedTicksSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -554,6 +570,7 @@ class AsyncTopicsMarksSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -600,6 +617,7 @@ class AsyncMarksScopedSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -607,7 +625,7 @@ class AsyncMarksScopedSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.MarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -626,7 +644,7 @@ class AsyncMarksScopedSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.MarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -646,6 +664,7 @@ class AsyncMarksNamedSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -653,7 +672,7 @@ class AsyncMarksNamedSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldNamedMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.NamedMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -672,7 +691,7 @@ class AsyncMarksNamedSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldNamedMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.NamedMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -692,6 +711,7 @@ class AsyncMarksDeepSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -699,7 +719,7 @@ class AsyncMarksDeepSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldDeepMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.DeepMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -718,7 +738,7 @@ class AsyncMarksDeepSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldDeepMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.DeepMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -738,6 +758,7 @@ class AsyncMarksBoundSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -745,7 +766,7 @@ class AsyncMarksBoundSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.MarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -764,7 +785,7 @@ class AsyncMarksBoundSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.MarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -784,6 +805,7 @@ class AsyncMarksDeepboundSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(
@@ -791,7 +813,7 @@ class AsyncMarksDeepboundSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldDeepMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.DeepMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -810,7 +832,7 @@ class AsyncMarksDeepboundSse:
         *,
         tag: str | UNSET = UNSET,
         Last_Event_ID: str | UNSET = UNSET,
-        scope: models.FieldDeepMarksGetQueryScopeParameter | UNSET = UNSET,
+        scope: models.DeepMarksGetQueryScopeParameter | UNSET = UNSET,
         stream_options: StreamOptions | None = None,
         options: RequestOptions | None = None,
     ) -> AsyncEventStream[models.Mark]:
@@ -830,6 +852,7 @@ class AsyncSearchesKeyedSse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the helper sends through."""
+        super().__init__()
         self._core = core
 
     async def open(

@@ -85,6 +85,16 @@ When:
 
 datamodel-code-generator emits precise tuple annotations.
 
+With `--use-tuple-for-closed-arrays`, the length bounds of a `prefixItems` array may also fix its length: for example
+with `items: false` (or `unevaluatedItems: false`) and a `minItems` equal to the number of prefix entries. Positions
+beyond the prefix entries take the `items` schema.
+When bounds other than equal `minItems` and `maxItems` fix the length, the array stays a list with its length
+constraints if the list's item schemas (the allowed positions and the `items` schema) accept the same values; that
+list is exact as well. They are compared without annotations (`title`, `description`, `examples`, `example`,
+`default`, `deprecated`, `readOnly`, `writeOnly`, `$comment`) and `x-` keys, with a `$ref` entry read as its target
+and `type: [T]` read as `type: T`. A tuple cannot hold `uniqueItems`: with `--use-unique-items-as-set` it stays a
+tuple and a warning names the field generated without uniqueness, unless `--generate-schema-validators` checks it.
+
 ### Example
 
 ```json
@@ -218,15 +228,53 @@ This allows you to set a default base class with `--base-class`, override specif
 | `format` values | Mapped to Python/Pydantic types where supported |
 | Custom extensions | `customBasePath` and related options can steer generated base classes |
 
+## Tagged unions without a discriminator keyword
+
+Typed languages write an internally tagged enum, such as a Rust `#[serde(tag = "type")]` enum described by schemars,
+as a `oneOf` whose every branch requires one property holding one value, a `const` or a one-value `enum`, with no
+`discriminator` keyword:
+
+```json
+{
+  "title": "Notification",
+  "oneOf": [
+    {"type": "object", "properties": {"channel": {"const": "email"}, "address": {"type": "string"}}, "required": ["channel", "address"]},
+    {"type": "object", "properties": {"channel": {"const": "push"}}, "required": ["channel"]}
+  ]
+}
+```
+
+By default such a union is a plain union, which Pydantic validates by trying every branch. With
+[`--infer-union-discriminators`](cli-reference/field-customization.md#infer-union-discriminators) it is written as a
+discriminated union, as a `discriminator` keyword writes it:
+
+```python
+class Notification(RootModel[Notification1 | Notification2]):
+    root: Notification1 | Notification2 = Field(..., discriminator="channel", title="Notification")
+```
+
+The tag is read from the branch, the schema its local `$ref` names and its `allOf` members; a `null` branch stays the
+`None` of the union. A union is left as it is where a branch leaves the tag out, two branches share a value, a branch
+is no object with the tag, or the tag is no string or integer. Valid payloads parse to the same values, except that
+in Pydantic output a tag written as a one-value enum class becomes its `Literal` value, as
+`--use-single-value-enum-as-const` writes it (the dated presets already do). With `--use-one-literal-as-default`, a
+payload without the tag is rejected, because the schema requires it. An invalid payload reports the errors of the
+branch its tag names.
+
 ## Regular Expression Patterns
 
 Pydantic v2 validates `pattern` with pydantic-core's Rust regex engine by default, and pydantic-core compiles the
 pattern when the model class is created. Some syntax that Python's `re` accepts is rejected by every
 pydantic-core release, so a model that uses it fails at import. For Pydantic v2 output from JSON Schema and
 OpenAPI, the generator detects this syntax statically and sets `regex_engine="python-re"` on the model that owns
-the pattern. The decision depends only on the pattern text and `--target-python-version`. It does not depend on
-the installed pydantic-core or on the Python running the generator, and it is the same for every
-`--target-pydantic-version`.
+the pattern. The decision depends only on the pattern text. It does not depend on the installed pydantic-core, on
+the Python running the generator or on `--target-python-version`, and for a string pattern it is the same for every
+`--target-pydantic-version` (a `bytes` pattern follows the target, see below). `regex_engine` needs Pydantic 2.9:
+Pydantic 2.5 to 2.8 check a `python-re` pattern only at the start of the value, so they reject a value whose match
+starts later, and on 2.0 to 2.4 such a model fails at import whatever the target. The generation warns when the target
+is older. A pattern in a type alias has no model that owns it, so the alias carries a compiled pattern, or, with
+`--target-pydantic-version 2`, every generated model that reaches the alias selects the engine (see
+[Targeting a Pydantic version](output-model-types.md#targeting-a-pydantic-version)).
 
 | Pattern syntax | Example | Generated model |
 |----------------|---------|-----------------|
@@ -240,26 +288,50 @@ the installed pydantic-core or on the Python running the generator, and it is th
 | Backspace in a character class | `[\b]` | `python-re` |
 | ASCII flag | `(?a)`, `(?a:x)`, `(?ia)` | `python-re` |
 | Braces that cannot start a counted repetition | `a{,3}`, `{[a-z]+}` | `python-re` |
-| Atomic groups | `(?>a+)` | `python-re` with `--target-python-version` 3.11 or later; unchanged for 3.10 |
+| Counted repetitions whose minimum exceeds their maximum | `a{ 3 , 2 }`, `a{3,2}` | `python-re`; Python's `re` reads the first as text, and rejects the second as Rust does (it still fails at import) |
+| Atomic groups | `(?>a+)` | `python-re`; Python's `re` parses them from 3.11 on |
 | Escaped characters and character class members | `\\1`, `\(\?>`, `[(?>{]` | Rust engine (default); the lookaround check still matches `(?=` and `(?<!` even when escaped or inside a class |
 | Rust-only syntax | `a{2, 3}`, `\p{L}`, `\x{41}`, `\b{start}`, `[[a-z]{]`, `(?P<ids[]>x)` | Rust engine |
-| Syntax both engines reject | `(?L)`, `([a-z])\1\p{L}` | `python-re`; still fails at import, with Python's error |
+| Syntax both engines reject | `(?L)`, `a{99999999999}` | `python-re`; still fails at import, with Python's error |
+| Syntax both engines are known to reject | `\p{Print}`, `[\w- ]`, `([a-z])\1\p{L}` | the `pattern` is left out, with a warning |
+| A `[` inside a class that leaves the class open for Rust | `[[A-Z0-9]{1,18}` | written `[\[A-Z0-9]{1,18}`, which both engines read as Python's `re` reads the pattern; Rust engine |
 | Possessive quantifiers | `a++`, `a*+` | Rust engine; pydantic-core accepts them as nested repetitions |
 | Syntax only Pydantic 2.0.0-2.0.2 rejects | `\/`, `\:`, `(?<name>x)`, `[a&&b]` | Rust engine |
-| Patterns over Rust's compiled size limit | `[\w.-]{1,256}` | Rust engine; not detectable from the syntax |
-| Verbose patterns | `(?x) a b` | Rust engine; the scan does not model verbose whitespace and comments |
+| Counted repetitions past Rust's compiled size limit | `[\w.-]{1,256}`, `\S{1,8192}`, `.{0,262144}`, `^[\w-]{1,128}:[\w-]{1,128}$`, `^[\w\s-]{1,255}$`, `[^\p{C}]{1,2048}`, `^\p{L}{1,256}$`, `^.{0,10240}$`, `^[^<>]{1,10000}$`, `[\p{L}\p{N}_-]{1,256}`, `user-[\w-]{1,128}\|group-[\w-]{1,128}` | `python-re` where one repetition reaches the copies from which pydantic-core 2.10 to 2.50 refuse its atom alone (the reading since 0.92.0), or where the repetitions together pass the limit by 1 % at the least size that every release compiles them to: repetitions of `\w \W \d \D \s \S` (also the property of decimal digits, which is `\d`), `.`, a major general category (`\p{L}`, `\P{C}`) or a class of one of them and ASCII characters (also `[\w\d]` and `[\w\s]`, which count as `\w`), with each optional copy; where no flag `i` folds case, also each run of ASCII characters that a copy matches (`\w` has four: `0-9`, `A-Z`, `_`, `a-z`), a negated class of ASCII characters (every character), `\p{Lu}`, `\p{Ll}` and the unions of general categories that schemas write (`[\p{L}\p{N}]`, `[\p{L}\p{Z}\p{N}]`, `[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Z}]`, `[\p{L}\d]`, `[\p{L}\p{N}\s]`, ...). A single copy counts where another part follows it (`(\w-){110}`). The sum counts in a pattern that starts with `^`, ends with `$`, holds no alternation, no lazy quantifier and no flag `U`, or in which every branch holds at least one copy of these atoms outside a group. A pattern Python's `re` rejects too (`\p{...}`) is left out, with a warning. Nothing else is counted: a pattern that passes the limit by anything else (a class with a character beyond ASCII, a count within 1 % of the limit) keeps the Rust engine and fails at import |
+| Verbose patterns that start with `(?x)` | `(?x) ([a-z])\1`, `(?x) a b # note \1` | `python-re` for the first; the Rust engine for the second, whose comment runs to the end of the line |
+| Other verbose patterns | `a(?x) b`, `(?x:a) b`, `(?x) a (?-x) b` | Rust engine; the scan reads no other flag group that mentions `x` |
 
 Apart from the lookaround check, the scan follows the Rust grammar of every pydantic-core release from 2.3.0 on,
-so a pattern pydantic-core accepts is never switched. A switched pattern that also contains syntax the target
-Python's `re` does not parse keeps the default engine: possessive quantifiers need Python 3.11 and `\z` needs
-Python 3.14. The generator does not compile the pattern with Python's `re`. Lookaround keeps its existing detection
+so a pattern pydantic-core accepts is never switched. A switched pattern that also contains syntax Python's `re`
+does not parse before a later release (atomic groups and possessive quantifiers need Python 3.11, `\z` needs
+Python 3.14) imports on the Pythons that parse it and fails on the older ones with Python's error, as it fails on
+every Python with the Rust engine. The generator does not compile the pattern with Python's `re`. Lookaround keeps its existing detection
 for every field. The other rules apply only to patterns emitted for string fields, including unions of strings such
-as `type: ["string", "null"]`: a `pattern` on `format: uri` (`AnyUrl`) is not emitted, and Pydantic ignores a
-`pattern` on `bytes`.
+as `type: ["string", "null"]`: a `pattern` on `format: uri` (`AnyUrl`) is not emitted. A `pattern` on `bytes`
+(`format: binary`) is written only with `--field-constraints` or `--use-annotated`. On plain and optional `bytes`
+fields Pydantic 2.0 to 2.10 rejects any such pattern at import, Pydantic 2.11 to 2.13 ignores it, and Pydantic 2.14
+compiles it like a string pattern, so the rules also apply to it with `--target-pydantic-version 2.14`. With an
+unset or older target the model keeps the default engine for its other patterns, and a `bytes` pattern that the Rust
+engine rejects fails at import on Pydantic 2.14. Pydantic 2.12 also compiles the pattern of a `bytes | MISSING`
+field (`--use-missing-sentinel`), so such a pattern fails at import there too. A union that has a string member
+beside `bytes`, such as `str | bytes`, follows the string rules for every target. With a target older than `2.14`
+the generation warns about every `bytes` pattern it writes (see
+[Targeting a Pydantic version](output-model-types.md#targeting-a-pydantic-version)).
+msgspec output validates with Python's `re` alone, so it leaves out, with the same warning, a `pattern` that the
+static check shows Python's `re` rejects, such as `\p{L}`; a pattern it does not recognize as invalid, such as the
+reversed range `[z-a]`, stays and fails when a payload is first decoded. Standard-library outputs write no pattern.
 Because `regex_engine` is a model setting, every pattern in that model then uses Python's `re` semantics, for
 example `$` also matches before a trailing newline. Python's `re` is a backtracking engine without the Rust engine's
 linear-time guarantee: review such patterns, and bound input length (for example with `maxLength`) when they
 validate untrusted input.
+
+A Pydantic model merges the config of its bases into its own. A Pydantic dataclass applies only its own config, or
+the config of its first dataclass base when it has none, so a dataclass that writes a config of its own, such as the
+engine its own patterns select or `populate_by_name=True`, stops applying its base's, such as `extra='forbid'`. By
+default that config holds only the dataclass's own items, as 0.103.0 writes it, and
+[`--keep-inherited-dataclass-config`](cli-reference/model-customization.md#keep-inherited-dataclass-config) also
+writes the items of the base that the dataclass does not set. A dataclass without a config of its own keeps them
+either way where the patterns of its bases select the engine.
 
 ## Limitations
 
@@ -277,3 +349,4 @@ schema keywords are represented as type hints or field metadata rather than full
 - 🏷️ [CLI Reference: Field Customization](cli-reference/field-customization.md) - Field naming and constraint options
 - 📊 [Supported Data Types](supported-data-types.md) - JSON Schema data type support
 - 🏗️ [CLI Reference: Model Customization](cli-reference/model-customization.md) - Base class and model customization options
+- ☸️ [Kubernetes Schemas](kubernetes.md) - CRD schemas and the x-kubernetes extensions

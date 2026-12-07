@@ -7,28 +7,50 @@ values that do not decode as their declared model DecodeError; these classes cov
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
-from ..client.errors import SDKError
+from typing_extensions import override
+
+from ..client.errors import MAX_ERROR_BODY_BYTES as MAX_RAW_PREFIX
+from ..client.errors import ConfigurationError, KnownReasonError
 from ..client.responses import ResponseInfo  # noqa: TC001 - Public annotations support get_type_hints().
 from .records import ProtocolProgress, RequestTarget, Selector  # noqa: TC001 - Public annotations support get_type_hints().
 from .references import OperationRef  # noqa: TC001 - Public annotations support get_type_hints().
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 __all__ = (
     "HELPER_ERRORS",
     "MAX_CLOSE_REASON",
     "MAX_RAW_PREFIX",
+    "DataRule",
     "ProtocolDataError",
+    "Refuse",
     "SessionLimitError",
     "StreamInterruptedError",
     "WebSocketClosedError",
+    "configuration_error",
+    "data_error",
+    "data_refusal",
+    "state_error",
 )
 
-MAX_RAW_PREFIX: Final = 65536
 MAX_CLOSE_REASON: Final = 123
+DataRule: TypeAlias = Literal["missing", "null", "type", "value", "malformed", "inconsistent"]
+Refuse: TypeAlias = "Callable[[Selector, DataRule], ProtocolDataError]"
+_Refusal: TypeAlias = Literal[
+    "invalid_value",
+    "invalid_state",
+    "missing_metadata",
+    "wrong_capability",
+    "binding_mismatch",
+    "source_changed",
+    "expired",
+]
 
 
-class ProtocolDataError(SDKError):
+class ProtocolDataError(KnownReasonError[str]):
     """Received protocol data a helper cannot use, or a failure the server reports through it.
 
     `reason` is `missing`, `null`, `type`, `value`, `malformed`, `inconsistent` or `too_large` for data that breaks
@@ -38,8 +60,6 @@ class ProtocolDataError(SDKError):
     webhook that failed verification. `data` is the value the server sent with it: the final poll's data or the
     event's, decoded as declared.
     """
-
-    reason: str
 
     def __init__(  # noqa: PLR0913
         self,
@@ -61,15 +81,13 @@ class ProtocolDataError(SDKError):
         self.data = data
 
 
-class SessionLimitError(SDKError):
+class SessionLimitError(KnownReasonError[str]):
     """A finite cap of a helper session reached while the operation goes on; partial progress is never a success.
 
     `reason` names the cap: `pages`, `items`, `polls`, `reconnects` or `parts`, or `wait` or `deadline` for a
     server-required wait, kept in `required_wait`, longer than the allowed wait or the remaining deadline. The handle's
     checkpoint continues it.
     """
-
-    reason: str
 
     def __init__(  # noqa: PLR0913
         self,
@@ -92,17 +110,16 @@ class SessionLimitError(SDKError):
         self.progress: ProtocolProgress = MappingProxyType(dict(progress or {}))
         self.required_wait = required_wait
 
+    @override
     def _details(self) -> tuple[tuple[str, object], ...]:
         return (*super()._details(), ("limit", self.limit))
 
 
-class StreamInterruptedError(SDKError):
+class StreamInterruptedError(KnownReasonError[str]):
     """A stream that ended (`eof`) or failed (`transport`) before its declared termination.
 
     `sequence` is the last record delivered.
     """
-
-    reason: str
 
     def __init__(  # noqa: PLR0913
         self,
@@ -121,18 +138,17 @@ class StreamInterruptedError(SDKError):
         self.operation = operation
         self.sequence = sequence
 
+    @override
     def _details(self) -> tuple[tuple[str, object], ...]:
         return (*super()._details(), ("sequence", self.sequence))
 
 
-class WebSocketClosedError(SDKError):
+class WebSocketClosedError(KnownReasonError[str]):
     """A WebSocket connection that closed: the close code and reason received, and whether the closure was normal.
 
     A normal closure ends a session's iteration; receive raises this class either way. The reason never appears in
     messages.
     """
-
-    reason: str
 
     def __init__(  # noqa: PLR0913
         self,
@@ -153,8 +169,37 @@ class WebSocketClosedError(SDKError):
         self.code = code
         self.clean = clean
 
+    @override
     def _details(self) -> tuple[tuple[str, object], ...]:
         return (("operation_id", self.operation_id), ("code", self.code), ("clean", self.clean))
 
 
 HELPER_ERRORS: Final = (ProtocolDataError, SessionLimitError, StreamInterruptedError, WebSocketClosedError)
+
+
+def configuration_error(
+    helper_id: str, field_path: tuple[str, ...], reason: _Refusal = "invalid_value"
+) -> ConfigurationError:
+    """Return a helper's refusal of a setting, an argument, or a call, by its field path and the rule it broke."""
+    return ConfigurationError(field_path=field_path, reason=reason, helper_id=helper_id)
+
+
+def state_error(helper_id: str, action: str, state: str) -> ConfigurationError:
+    """Return a helper's refusal of an action the state of its handle, pager, stream, or session forbids."""
+    return configuration_error(helper_id, (action, state), "invalid_state")
+
+
+def data_error(
+    helper_id: str,
+    operation: OperationRef | None,
+    info: ResponseInfo | None,
+    reason: str,
+    location: Selector | RequestTarget | None,
+) -> ProtocolDataError:
+    """Return a helper's refusal of data an operation's response gave, by the rule it broke and where it was read."""
+    return ProtocolDataError(reason=reason, location=location, helper_id=helper_id, operation=operation, info=info)
+
+
+def data_refusal(helper_id: str, operation: OperationRef | None, info: ResponseInfo | None) -> Refuse:
+    """Return how a helper refuses data a response gave: by where it was read and the rule it broke."""
+    return lambda location, reason: data_error(helper_id, operation, info, reason, location)

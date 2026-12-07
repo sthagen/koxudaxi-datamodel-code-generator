@@ -7,16 +7,13 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TypedDict, cast
 
 import pytest
 
 from datamodel_code_generator import DataModelType
 from scripts.measure_generation_memory import main as measure_generation_memory
-from scripts.measure_generation_memory import normalize_peak_rss_bytes
-
-if TYPE_CHECKING:
-    from _pytest.tmpdir import TempPathFactory
+from tests.capabilities import needs
 
 CATASTROPHIC_PEAK_RSS_LIMIT_BYTES = 768 * 1024 * 1024
 MINIMUM_LARGE_SCHEMA_BYTES = 700 * 1024
@@ -48,20 +45,7 @@ def _append_step_summary(report_line: str, summary_path: str | None) -> None:
 
 
 @pytest.mark.allow_direct_assert
-@pytest.mark.parametrize(
-    ("ru_maxrss", "platform", "expected_bytes"),
-    [
-        pytest.param(123_456, "darwin", 123_456, id="macos-bytes"),
-        pytest.param(123_456, "linux", 123_456 * 1024, id="linux-kib"),
-    ],
-)
-def test_normalize_peak_rss_bytes(ru_maxrss: int, platform: str, expected_bytes: int) -> None:
-    """Normalize the platform-specific ru_maxrss units without a 1024x mismatch."""
-    assert normalize_peak_rss_bytes(ru_maxrss, platform) == expected_bytes
-
-
-@pytest.mark.allow_direct_assert
-@pytest.mark.skipif(sys.platform == "win32", reason="resource.getrusage is unavailable on Windows")
+@needs("posix")
 def test_measure_generation_memory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Run the measurement entry point and emit complete machine-readable metrics."""
     input_path = tmp_path / "schema.json"
@@ -100,10 +84,10 @@ def test_append_step_summary(tmp_path: Path) -> None:
 
 @pytest.mark.perf
 @pytest.mark.allow_direct_assert
-@pytest.mark.skipif(sys.platform == "win32", reason="resource.getrusage is unavailable on Windows")
+@needs("posix")
 @pytest.mark.parametrize("output_model_type", MEMORY_MODEL_TYPES)
 def test_perf_extreme_large_schema_peak_rss(
-    tmp_path_factory: TempPathFactory,
+    tmp_path_factory: pytest.TempPathFactory,
     extreme_large_schema: Path,
     output_model_type: str,
 ) -> None:

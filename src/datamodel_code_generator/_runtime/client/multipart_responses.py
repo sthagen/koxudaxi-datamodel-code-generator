@@ -12,51 +12,28 @@ from email.policy import compat32
 from functools import partial
 from typing import TYPE_CHECKING, Final, Generic, cast
 
-from typing_extensions import TypeIs, TypeVar
+from typing_extensions import TypeIs, TypeVar, override
 
 from ..model_codecs.errors import CodecError, MalformedError
-from ..model_codecs.media import json_value, typed
-from .media import charset
-from .operations import BodyFramingError, BodyValueError, Branch, InvalidBodyError, read_branch
+from ..model_codecs.media import LENIENT_QUOTED, essence, json_value, media_kind, typed, unquoted
+from .media import charset_text
+from .multipart import OrderedParts
+from .operations import BodyFramingError, BodyValueError, Branch, InvalidBodyError, coded, read_branch
 from .responses import HeadersView
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from email.message import Message
-    from typing import Protocol
 
-    from ..model_codecs.media import JSONValue, LexicalKind
-    from .multipart import PartKind, PartPlan
+    from ..model_codecs.media import JSONScalar, JSONValue, LexicalKind
     from .operations import InboundModelCodec
+    from .parts import PartKind, PartPlan
     from .responses import ResponseInfo
 
 T = TypeVar("T")
 T_co = TypeVar("T_co", covariant=True)
 
-if TYPE_CHECKING:
-
-    class ValueCodec(Protocol[T_co]):
-        """The codec of a received member's values."""
-
-        def decode(self, content: bytes) -> T_co:
-            """Return the value of received JSON bytes."""
-            ...
-
-        def text(self, value: object) -> T_co:
-            """Return the value of a parsed text value."""
-            ...
-
-        @property
-        def errors(self) -> tuple[type[Exception], ...]:
-            """Return the failures of the codec's backend."""
-            ...
-
-        def malformed(self, error: Exception) -> bool:
-            """Return whether a failure of the codec's backend is received bytes that are not JSON."""
-            ...
-
-
-_PARAMETERS: Final = r';\s*([^\s;=]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;]*))'
+_PARAMETERS: Final = rf";\s*([^\s;=]+)\s*=\s*(?:({LENIENT_QUOTED})|([^\s;]*))"
 _BROKEN: Final = "A multipart body must hold its boundary and parts with headers, each part ending at the next boundary"
 
 
@@ -72,6 +49,7 @@ class DecodedPart(Generic[T_co]):
         self, name: str | None, value: T_co, filename: str | None, content_type: str | None, headers: HeadersView
     ) -> None:
         """Keep the part as it arrived, with its value decoded."""
+        super().__init__()
         self._name = name
         self._value = value
         self._filename = filename
@@ -103,14 +81,17 @@ class DecodedPart(Generic[T_co]):
         """Return the part's headers in their order, duplicates included."""
         return self._headers
 
+    @override
     def __eq__(self, other: object) -> bool:
         """Compare the parts field by field."""
         return _is_part(other) and self._fields() == other._fields()
 
+    @override
     def __hash__(self) -> int:
         """Hash the part's fields."""
         return hash(self._fields())
 
+    @override
     def __repr__(self) -> str:
         """Name the part and its media type only."""
         return f"DecodedPart(name={self._name!r}, content_type={self._content_type!r})"
@@ -119,28 +100,22 @@ class DecodedPart(Generic[T_co]):
         return self._name, self._value, self._filename, self._content_type, self._headers
 
 
-class MultipartData(Generic[T_co]):
+class MultipartData(OrderedParts[DecodedPart[T_co]]):
     """The parts of a multipart response in their order; its representation counts them and shows nothing else."""
 
-    __slots__ = ("_parts",)
+    __slots__ = ()
 
-    def __init__(self, parts: tuple[DecodedPart[T_co], ...]) -> None:
-        """Keep the parts in their order."""
-        self._parts = parts
-
-    @property
-    def parts(self) -> tuple[DecodedPart[T_co], ...]:
-        """Return the parts in their order."""
-        return self._parts
-
+    @override
     def __eq__(self, other: object) -> bool:
         """Compare the parts in their order."""
         return _is_data(other) and self._parts == other._parts
 
+    @override
     def __hash__(self) -> int:
         """Hash the parts in their order."""
         return hash(self._parts)
 
+    @override
     def __repr__(self) -> str:
         """Count the parts."""
         return f"MultipartData(<{len(self._parts)} parts>)"
@@ -157,8 +132,9 @@ def _is_data(value: object) -> TypeIs[MultipartData[object]]:
 def _parameter(value: str, name: str) -> str | None:
     """Return a parameter of a header value: a token, or a quoted string with its escapes removed."""
     for found in re.finditer(_PARAMETERS, value):
-        if found[1].lower() == name:
-            return found[3] if found[2] is None else re.sub(r"\\(.)", r"\1", found[2])
+        key, quoted, token = found.groups(None)
+        if key is not None and key.lower() == name:
+            return token if quoted is None else unquoted(quoted)
     return None
 
 
@@ -198,15 +174,22 @@ def parse_multipart(body: bytes, content_type: str | None) -> tuple[DecodedPart[
     return tuple(_part(part) for part in cast("list[Message]", message.get_payload()))
 
 
-def _json_part(part: DecodedPart[bytes]) -> bool:
-    media = (part.content_type or "").partition(";")[0].strip().lower()
-    return media == "application/json" or media.endswith("+json")
+def _text_kind(part: DecodedPart[bytes], kind: PartKind) -> LexicalKind | None:
+    """Return the lexical kind a part's text is read in, or None when it is read as JSON.
+
+    A part is JSON when its member is of the JSON kind or it names a JSON media type.
+    """
+    return None if kind == "json" or media_kind(essence(part.content_type or "").strip().lower()) == "json" else kind
+
+
+def _typed_text(part: DecodedPart[bytes], kind: LexicalKind) -> JSONScalar:
+    return typed(charset_text(part.value, part.content_type), kind)
 
 
 def _part_value(part: DecodedPart[bytes], kind: PartKind) -> JSONValue:
-    if kind == "json" or _json_part(part):
+    if (lexical := _text_kind(part, kind)) is None:
         return json_value(part.value)
-    return typed(part.value.decode(charset(part.content_type or "")), kind)
+    return _typed_text(part, lexical)
 
 
 def decode_parts(
@@ -233,24 +216,6 @@ def decode_parts(
     return result
 
 
-class PartSyntaxError(Exception):
-    """A received part that is not text of its member's kind, or not JSON."""
-
-    def __init__(self, cause: BaseException) -> None:
-        """Keep the failure of reading the part."""
-        super().__init__()
-        self.cause = cause
-
-
-class PartValueError(Exception):
-    """A received part whose value its member's codec refuses."""
-
-    def __init__(self, cause: BaseException) -> None:
-        """Keep the codec's failure."""
-        super().__init__()
-        self.cause = cause
-
-
 class PartDecoder(Generic[T_co]):
     """How the parts of one member of a form-data response with file parts are read, and whether they repeat.
 
@@ -272,6 +237,7 @@ class PartDecoder(Generic[T_co]):
 
         A member the direction excludes, write-only in a response, has no part to read.
         """
+        super().__init__()
         self.name = name
         self._read = read
         self.repeated = repeated
@@ -279,7 +245,7 @@ class PartDecoder(Generic[T_co]):
         self.excluded = excluded
 
     def read(self, part: DecodedPart[bytes]) -> T_co:
-        """Return the value of one part, raising PartSyntaxError when it is not text of its kind."""
+        """Return the value of one part, raising InvalidBodyError when it is not text of its kind."""
         return self._read(part)
 
 
@@ -296,26 +262,21 @@ def file_part(
 
 def _part_text(part: DecodedPart[bytes], kind: LexicalKind) -> JSONValue:
     try:
-        return typed(part.value.decode(charset(part.content_type or "")), kind)
+        return _typed_text(part, kind)
     except ValueError as error:
-        raise PartSyntaxError(error) from None
+        raise InvalidBodyError(error) from None
 
 
-def _decoded(codec: ValueCodec[T], kind: PartKind, part: DecodedPart[bytes]) -> T:
-    try:
-        if kind == "json" or _json_part(part):
-            return codec.decode(part.value)
-        return codec.text(_part_text(part, kind))
-    except codec.errors as error:
-        if codec.malformed(error):
-            raise PartSyntaxError(error) from None
-        raise PartValueError(error) from None
+def _decoded(codec: InboundModelCodec[T], kind: PartKind, part: DecodedPart[bytes]) -> T:
+    if (lexical := _text_kind(part, kind)) is None:
+        return coded(codec, partial(codec.decode, part.value))
+    return coded(codec, lambda: codec.text(_part_text(part, lexical)))
 
 
 def value_part(  # noqa: PLR0913
     name: str,
     kind: PartKind,
-    codec: ValueCodec[T],
+    codec: InboundModelCodec[T],
     *,
     repeated: bool = False,
     required: bool = False,
@@ -362,6 +323,7 @@ class PartsReader(Generic[T]):
 
     def __init__(self, parts: tuple[PartDecoder[T], ...], additional: PartDecoder[T] | None = None) -> None:
         """Keep the decoder of each declared member and of any other part."""
+        super().__init__()
         self._declared = {part.name: part for part in parts}
         self._additional = additional
 
@@ -377,13 +339,7 @@ class PartsReader(Generic[T]):
             if name in seen and not plan.repeated:
                 raise InvalidBodyError(MalformedError("A form-data body repeats a single-valued member"))
             seen.add(name)
-            try:
-                value = plan.read(part)
-            except PartSyntaxError as error:
-                raise InvalidBodyError(error.cause) from None
-            except PartValueError as error:
-                raise BodyValueError(error.cause) from None
-            parts.append(DecodedPart(name, value, part.filename, part.content_type, part.headers))
+            parts.append(DecodedPart(name, plan.read(part), part.filename, part.content_type, part.headers))
         for plan in self._declared.values():
             if plan.required and plan.name not in seen:
                 raise BodyValueError(MalformedError("A required form-data member has no part"))

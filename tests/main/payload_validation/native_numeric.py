@@ -85,3 +85,8 @@ def pydantic_payload_result(adapter: TypeAdapter[Any], payload: Any) -> tuple[An
         return adapter.validate_python(payload), []
     except ValidationError as exc:
         return None, exc.errors(include_url=False)
+
+
+def pydantic_payload_dump(adapter: TypeAdapter[object], value: object) -> object:
+    """Dump a validated payload as the JSON values the source schema checks."""
+    return adapter.dump_python(value, mode="json", by_alias=True, exclude_unset=True)

@@ -10,12 +10,12 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import fields, replace
 from decimal import Decimal
 from enum import Enum, auto
 from fractions import Fraction
 from functools import cache, lru_cache
-from itertools import chain, repeat
+from itertools import chain, repeat, starmap
 from re import Pattern
 from types import MappingProxyType
 from typing import (
@@ -23,10 +23,16 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
+    Literal,
+    NamedTuple,
     Optional,
     Protocol,
+    TypeAlias,
     TypeVar,
     Union,
+    cast,
+    final,
     runtime_checkable,
 )
 
@@ -45,15 +51,38 @@ from pydantic import (
     field_validator,
 )
 from pydantic_core import core_schema
-from typing_extensions import TypeIs
+from typing_extensions import TypeIs, assert_never, override
 
+from datamodel_code_generator import _constraint_applicability as _applicability
+from datamodel_code_generator import imports as generator_imports
+from datamodel_code_generator._container_kinds import (
+    ARRAYS,
+    CONTAINER_FLAGS,
+    CONTAINERS,
+    GENERIC_CONTAINERS,
+    GIVEN_CONTAINERS,
+    MAPPINGS,
+    SLOT_CLASSES,
+    WRITTEN_CONTAINERS,
+    GivenContainerName,
+    given_container_of,
+    written_container,
+)
 from datamodel_code_generator._format_types import (
     DateClassType,
     DatetimeClassType,
     PythonVersion,
     PythonVersionMin,
 )
-from datamodel_code_generator.enums import DefaultValueType
+from datamodel_code_generator._graph_links import add_child, drop_child, link_members, type_children
+from datamodel_code_generator._lazy_exports import module_hooks as _module_hooks
+from datamodel_code_generator._model_keys import NodeKey
+from datamodel_code_generator._module_paths import dotted_name
+from datamodel_code_generator._parse_memo import PARSE_MEMO, rendering_memo
+from datamodel_code_generator._python_syntax import call_text, keyword_argument, subscript_text
+from datamodel_code_generator._records import record
+from datamodel_code_generator._requirements import pydantic_target_meets
+from datamodel_code_generator.enums import DefaultValueType, TargetPydanticVersion
 from datamodel_code_generator.imports import (
     IMPORT_ABC_MAPPING,
     IMPORT_ABC_SEQUENCE,
@@ -71,10 +100,20 @@ from datamodel_code_generator.imports import (
     IMPORT_TUPLE,
     IMPORT_UNION,
     Import,
+    _import_key,
+    _import_path,
 )
-from datamodel_code_generator.python_literal import represent_python_value
-from datamodel_code_generator.reference import Reference, _BaseModel
-from datamodel_code_generator.util import create_module_getattr
+from datamodel_code_generator.python_literal import represent_python_value, stable_repr
+from datamodel_code_generator.reference import (
+    _JSON_NUMBER_KEY,
+    BINARY_CONTENT_KEY,
+    ENUM_LITERAL_KEY,
+    SUBTYPE_REF_KEY,
+    TYPE_ORIGIN_KEY,
+    UNIQUE_ITEMS_KEY,
+    Reference,
+    _BaseModel,
+)
 
 T = TypeVar("T")
 SourceT = TypeVar("SourceT")
@@ -85,15 +124,26 @@ OPTIONAL_PREFIX = f"{OPTIONAL}["
 _RUNTIME_EXPRESSION_IMPORTS_DATA_TYPE_KEY = "_runtime_expression_imports"
 _ENUM_MEMBER_LITERAL_REFERENCE_DATA_TYPE_KEY = "_enum_member_literal_reference"
 _FORWARD_REFERENCE_DATA_TYPE_KEY = "_is_forward_reference"
+_TYPE_NULL_DATA_TYPE_KEY = "_type_null"
+_LITERAL_IMPORT_DATA_TYPE_KEY = "_literal_import"
+_UNTYPED_VALUE_DATA_TYPE_KEY = "_untyped_value_name"
+"""The name an untyped value is written as under --untyped-value-type, on the ``Any`` type that stands for it."""
+_DEEP_COPY_LEAVES_OUT: Final = frozenset({_LITERAL_IMPORT_DATA_TYPE_KEY})
+"""The private state of a type that a deep copy leaves out and every other copy keeps: the ``Literal`` import alias."""
+_RenderStateWrite: TypeAlias = Literal["reference-null", "member-null", "null-moved-to-union"]
 
 
 class DefaultValueRecipe(Enum):
     """Describe how a serialized schema value becomes a runtime expression."""
 
     Decimal = auto()
+    Bytes = auto()
+    Date = auto()
+    Time = auto()
+    DateTime = auto()
 
 
-@dataclass(frozen=True, slots=True)
+@record
 class DefaultValueDescriptor:
     """Backend-declared semantics for one generated scalar type.
 
@@ -127,6 +177,27 @@ UNION_PATTERN: Pattern[str] = re.compile(r"\s*,\s*")
 UNION_OPERATOR_DELIMITER = " | "
 UNION_OPERATOR_PATTERN: Pattern[str] = re.compile(r"\s*\|\s*")
 NONE = "None"
+JSON_SCALAR_VALUE_TYPES: Mapping[str, tuple[type, ...]] = MappingProxyType({
+    "str": (str,),
+    "int": (int,),
+    "float": (int, float),
+    "bool": (bool,),
+    NONE: (type(None),),
+})
+"""The Python types of the JSON values that each scalar type takes, as a default or ``msgspec.convert`` reads them."""
+
+
+def _takes_json_scalar(node: Any, value: object) -> bool:
+    """Return whether a type without members takes a JSON value: one of its ``Literal`` values, of the same Python type.
+
+    A type without literals takes the values of its JSON kind (``JSON_SCALAR_VALUE_TYPES``), and any other type any
+    value.
+    """
+    if node.literals:
+        return any(type(literal) is type(value) and literal == value for literal in node.literals)
+    return (kinds := JSON_SCALAR_VALUE_TYPES.get(node.type or "")) is None or type(value) in kinds
+
+
 ANY = "Any"
 LITERAL = "Literal"
 SEQUENCE = "Sequence"
@@ -152,24 +223,46 @@ NOT_REQUIRED_PREFIX = f"{NOT_REQUIRED}["
 READ_ONLY = "ReadOnly"
 READ_ONLY_PREFIX = f"{READ_ONLY}["
 
-__getattr__ = create_module_getattr(
-    __name__,
-    {
-        "StrictTypes": ("datamodel_code_generator.enums", "StrictTypes"),
-    },
-)
+_LAZY_EXPORTS = {"StrictTypes": "datamodel_code_generator.enums"}
+__getattr__, __dir__ = _module_hooks(__name__, _LAZY_EXPORTS)
 
 if TYPE_CHECKING:
     import builtins
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from types import ModuleType
 
+    from datamodel_code_generator._parse_memo import ParseMemo
+    from datamodel_code_generator._python_type_annotation import PythonTypeExpr
     from datamodel_code_generator._python_type_binding import BoundPythonType
+    from datamodel_code_generator._requirements import PydanticConstruct
     from datamodel_code_generator.enums import StrictTypes
+    from datamodel_code_generator.model._decisions.nullability import NullSource, TypeNull
+    from datamodel_code_generator.model._decisions.union_assembly import MemberRole, MergedMembers, UnionRow
+    from datamodel_code_generator.reference import SchemaLocation
 
     class DataModelFieldBase(Protocol):
         """Type-checking contract for a field that owns a DataType."""
 
         data_type: DataType
+
+    class _ReferencedModel(Protocol):
+        """Type-checking contract for the model a reference names, as the keywords read it (``DataModel``)."""
+
+        @property
+        def form(self) -> ModelForm:
+            """How the model holds its value."""
+
+        @property
+        def fields(self) -> Sequence[DataModelFieldBase]:
+            """The fields of the model."""
+
+        @property
+        def value_base(self) -> str | None:
+            """The builtin type an enum subclasses for the values of its members."""
+
+        @property
+        def has_length(self) -> bool:
+            """Whether the instance of the model has a length."""
 
     _BoundPythonTypeField = BoundPythonType
 
@@ -182,13 +275,9 @@ else:
 
 
 def _preserve_float_constraint_precision(value: Any, handler: ValidatorFunctionWrapHandler) -> Any:
-    """Retain legacy floats except when conversion would lose integer precision."""
-    if isinstance(value, int) and not isinstance(value, bool):
-        try:
-            float_value = float(value)
-        except OverflowError:
-            return value
-        return float_value if float_value == value else value
+    """Retain legacy floats except when conversion would lose integer precision (``exact_float``)."""
+    if _applicability.json_integer(value):
+        return value if (float_value := _applicability.exact_float(value)) is None else float_value
     return handler(value)
 
 
@@ -212,7 +301,7 @@ class UnionIntFloat:
         """Initialize with an int or float value."""
         self.value: int | float = value
 
-    def __int__(self) -> int:  # pragma: no cover
+    def __int__(self) -> int:
         """Convert value to int."""
         return int(self.value)
 
@@ -243,9 +332,9 @@ class UnionIntFloat:
     @classmethod
     def validate(cls, v: Any) -> UnionIntFloat:
         """Validate and convert value to UnionIntFloat."""
-        if isinstance(v, UnionIntFloat):  # pragma: no cover
+        if isinstance(v, UnionIntFloat):
             return v
-        if not isinstance(v, (int, float)):  # pragma: no cover
+        if not isinstance(v, (int, float)):
             try:
                 int(v)
                 return cls(v)
@@ -274,19 +363,21 @@ def _contains_decimal(value: Any) -> bool:
             return False
 
 
-def _get_fraction_floor(value: Fraction) -> int:
-    return value.numerator // value.denominator
-
-
-def _get_fraction_ceil(value: Fraction) -> int:
-    return -(-value.numerator // value.denominator)
-
-
 def _get_constraint_number(value: Any) -> Any:
     return value.value if isinstance(value, UnionIntFloat) else value
 
 
-def normalize_integer_constraint(constraint: str, value: Any) -> tuple[str, Any] | None:  # noqa: PLR0911
+def _float_constraint(value: Any) -> float:
+    """Return a number constraint as a float (``saturating_float``)."""
+    return _applicability.saturating_float(_get_constraint_number(value))
+
+
+def _non_finite_as_written(value: Any, *, as_float: bool) -> float | None:
+    """Return a number constraint as the infinity or NaN that a type writes it as (``non_finite_written``)."""
+    return _applicability.non_finite_written(_get_constraint_number(value), as_float=as_float)
+
+
+def normalize_integer_constraint(constraint: str, value: Any) -> tuple[str, Any] | None:
     """Return an integer-safe pydantic constraint for a numeric schema constraint."""
     number = _get_constraint_number(value)
     try:
@@ -301,14 +392,29 @@ def normalize_integer_constraint(constraint: str, value: Any) -> tuple[str, Any]
             return constraint, abs(fraction.numerator)
         case _ if fraction.denominator == 1:
             return constraint, int(fraction)
-        case "ge":
-            return "ge", _get_fraction_ceil(fraction)
-        case "gt":
-            return "ge", _get_fraction_floor(fraction) + 1
-        case "le":
-            return "le", _get_fraction_floor(fraction)
-        case "lt":
-            return "le", _get_fraction_ceil(fraction) - 1
+    if (bound := _applicability.integer_bound(constraint, number, arithmetic="exact")) is not None:
+        return bound
+    return constraint, value
+
+
+def strict_number_constraint(
+    output: _applicability.OutputKeywords, constraint: str, value: Any, *, is_float_type: bool, is_int_type: bool
+) -> tuple[str, Any] | None:
+    """Return a number constraint of a field normalized for the field's numeric type, or None when it is left out.
+
+    A bound with no finite float is left out where the output drops it (``OutputKeywords.drops_non_finite_bounds``),
+    else it stays as the float or the infinity it is written as.
+    """
+    if value is None or constraint not in _applicability.NUMBER_FIELD_KEYWORDS:
+        return constraint, value
+    if output.drops_non_finite_bounds and _applicability.is_non_finite(_get_constraint_number(value)):
+        return None
+    if is_float_type:
+        return constraint, _float_constraint(value)
+    if is_int_type:
+        return normalize_integer_constraint(constraint, value)
+    if isinstance(value, float) and value.is_integer():
+        return constraint, int(value)
     return constraint, value
 
 
@@ -471,7 +577,7 @@ def _remove_none_from_union(type_: str, *, use_union_operator: bool) -> str:  # 
     part = current_part.strip()
     if current_part and part != NONE:
         # only UNION_PREFIX might be nested but not union_operator
-        if not use_union_operator and part.startswith(UNION_PREFIX):  # pragma: no cover
+        if not use_union_operator and part.startswith(UNION_PREFIX):  # pragma: no cover - not proven unreachable
             part = _remove_none_from_union(part, use_union_operator=False)
         parts.append(part)
 
@@ -483,7 +589,7 @@ def _remove_none_from_union(type_: str, *, use_union_operator: bool) -> str:  # 
     if use_union_operator:
         return UNION_OPERATOR_DELIMITER.join(parts)
 
-    return f"{UNION_PREFIX}{UNION_DELIMITER.join(parts)}]"
+    return subscript_text(UNION, parts)
 
 
 @lru_cache(maxsize=4096)
@@ -495,7 +601,130 @@ def get_optional_type(type_: str, use_union_operator: bool) -> str:  # noqa: FBT
         return NONE
     if use_union_operator:
         return f"{type_} | {NONE}"
-    return f"{OPTIONAL_PREFIX}{type_}]"
+    return subscript_text(OPTIONAL, (type_,))
+
+
+@cache
+def _nullability_core() -> ModuleType:
+    """Return the rendered nullability decision, imported once; ``model`` imports this module, so not at its top."""
+    from datamodel_code_generator.model._decisions import nullability  # noqa: PLC0415
+
+    return nullability
+
+
+@cache
+def _union_core() -> ModuleType:
+    """Return the union assembly decision, imported once; ``model`` imports this module, so not at its top."""
+    from datamodel_code_generator.model._decisions import union_assembly  # noqa: PLC0415
+
+    return union_assembly
+
+
+def build_union(
+    data_type: type[DataType],
+    members: Sequence[DataType],
+    row: UnionRow = "declared",
+    /,
+    *,
+    nullable: bool = False,
+    roles: Sequence[MemberRole] = (),
+    **values: Any,
+) -> DataType:
+    """Build the union of ``members`` that the ``row`` of ``union_assembly.UnionRow`` assembles, with ``data_type``.
+
+    ``nullable`` tells that the builder found that the union admits null, ``roles`` gives each member its role (all
+    plain members when empty), and ``values`` go to the constructor.
+    """
+    union = _union_core()
+    plan = union.assemble_union(
+        tuple(map(union.MemberFacts, roles)) if roles else (union.MEMBER,) * len(members),
+        union.UnionPolicy(row, nullable),
+    )
+    kept = [members[index] for index in plan.members]
+    if plan.one_member_is_type and len(kept) == 1:
+        return kept[0]
+    if plan.nullable:
+        values["is_optional"] = True
+    if plan.preserve_order:
+        values["preserve_union_member_order"] = True
+    return data_type(data_types=kept, **values)
+
+
+def _sole_member(members: Sequence[DataType]) -> DataType | None:
+    """Return the one member of a union that does not write ``None``, or None where it has another number of them.
+
+    A default is read by that member (``required_fields_a_default_lacks``, the defaults deserialized where Pydantic
+    validates them); which member of a union of several takes a value is Pydantic's choice.
+    """
+    rest = [member for member in members if not member._renders_none]  # noqa: SLF001
+    return rest[0] if len(rest) == 1 else None
+
+
+def _union_members(data_type: DataType) -> Sequence[DataType]:
+    """Return the members of the union a type is at its top level, or nothing when it is no union there.
+
+    A container of several items is no union at its top level: it writes the union of its items inside it.
+    """
+    if len(data_type.data_types) < 2 or data_type in CONTAINERS:  # noqa: PLR2004
+        return ()
+    return data_type.data_types
+
+
+def _written_union_members(data_types: Iterable[DataType]) -> Iterator[DataType]:
+    """Yield the members of a union as written, spreading each member that is a union at its top level."""
+    for data_type in data_types:
+        if members := _union_members(data_type):
+            yield from _written_union_members(members)
+        else:
+            yield data_type
+
+
+def _writes_nothing(data_type: DataType) -> bool:
+    """Return whether the type writes no text, names no model and is no container, so only its members write."""
+    return data_type._writes_nothing_of_its_own  # noqa: SLF001
+
+
+def _written_member(data_type: DataType) -> DataType:
+    """Return the member a type is written as: the type, or the member of a type that only holds one member."""
+    while _writes_nothing(data_type) and len(data_type.data_types) == 1:
+        data_type = data_type.data_types[0]
+    return data_type
+
+
+def _groups_members(data_type: DataType) -> bool:
+    """Return whether the type groups its members and writes nothing else, by the facts final at B1.
+
+    The decision of ``parser/_union_member_order.py`` spreads such a member of a union; render preparation spreads it
+    when it is no forward reference either (``render_prep._only_groups_members``).
+    """
+    return (
+        bool(data_type.data_types)
+        and _writes_nothing(data_type)
+        and not (
+            data_type.is_func
+            or data_type.kwargs
+            or data_type.python_type
+            or data_type.literals
+            or data_type.enum_member_literals
+            or data_type.dict_key
+            or data_type.discriminator
+            or data_type.use_serialize_as_any
+            or data_type.is_custom_type
+        )
+    )
+
+
+def union_members(data_type: DataType) -> Sequence[DataType]:
+    """Return the members of the union a type is at its top level, or nothing when it is no union there.
+
+    A container of several items is no union at its top level: it writes the union of its items inside it.
+    """
+    return _union_members(data_type)
+
+
+def written_union_members(data_types: Iterable[DataType]) -> Iterator[DataType]:
+    """Yield the members of a union as written, spreading each member that is a union at its top level."""
+    return _written_union_members(data_types)
 
 
 def is_data_model_field(obj: object) -> TypeIs[DataModelFieldBase]:
@@ -523,7 +752,16 @@ class Nullable(Protocol):
         raise NotImplementedError
 
 
-class DataType(_BaseModel):
+def reference_names_nullable(reference: Reference | None) -> bool:
+    """Return whether a reference names a model that now admits null and is not a type alias (``reference_null``)."""
+    return (
+        reference is not None
+        and not getattr(source := reference.source, "is_alias", False)
+        and bool(getattr(source, "nullable", False))
+    )
+
+
+class DataType(_BaseModel):  # noqa: PLR0904
     """Represents a type in generated code with imports and references."""
 
     model_config = ConfigDict(
@@ -532,12 +770,12 @@ class DataType(_BaseModel):
         defer_build=True,
     )
 
-    type: Optional[str] = None  # noqa: UP045
-    reference: Optional[Reference] = None  # noqa: UP045
+    type: Optional[str] = None
+    reference: Optional[Reference] = None
     data_types: list[DataType] = Field(default_factory=list)
     is_func: bool = False
-    kwargs: Optional[dict[str, Any]] = None  # noqa: UP045
-    import_: Optional[Import] = None  # noqa: UP045
+    kwargs: Optional[dict[str, Any]] = None
+    import_: Optional[Import] = None
     python_type: _BoundPythonTypeField | None = Field(default=None, exclude=True, repr=False)
     python_version: PythonVersion = PythonVersionMin
     is_optional: bool = False
@@ -549,15 +787,36 @@ class DataType(_BaseModel):
     is_sequence: bool = False
     is_tuple: bool = False
     tuple_item_count: int | None = Field(default=None, ge=0)
+    given_container: Optional[GivenContainerName] = None
     is_custom_type: bool = False
-    literals: list[Union[StrictBool, StrictInt, StrictStr]] = Field(default_factory=list)  # noqa: UP007
+    needs_arbitrary_types: bool = False
+    """Whether the type names a class that Pydantic is assumed to build only with ``arbitrary_types_allowed``.
+
+    An input model's class, or with ``--use-root-model-any-for-custom-type-path`` a class named by ``customTypePath``.
+    """
+    names_unknown_class: bool = False
+    """Whether the type is an ``x-python-type`` text on an object schema that names a class the generator does not know.
+
+    Like a class named by ``customTypePath`` (``names_class_by_text``), the class is unknown without importing it, so
+    a model that builds it, a root model excepted, assumes it needs ``arbitrary_types_allowed``.
+    """
+    is_object_python_type_root: bool = False
+    """Whether the type is the root of a class that held only an ``x-python-type`` text on an object schema.
+
+    0.105.0 assumed such a class needs ``arbitrary_types_allowed`` and wrote its root as a class under
+    ``--use-root-model-type-alias``, which keeps that class where the class is one Pydantic builds.
+    """
+    literals: list[Union[StrictBool, StrictInt, StrictStr]] = Field(default_factory=list)
     enum_member_literals: list[tuple[str, str]] = Field(default_factory=list)  # [(EnumClassName, member_name), ...]
+    enum_member_tag_values: tuple[Union[StrictBool, StrictInt, StrictStr], ...] = ()
+    """The values written after ``enum_member_literals``, ``Literal[Kind.a, 'a']``: the tags a payload carries for
+    members of a plain Enum, which equal no value (``parser/_tag_plan.py:writes_member_values``)."""
     use_standard_collections: bool = False
     use_generic_container: bool = False
     use_union_operator: bool = False
     preserve_union_member_order: bool = False
-    alias: Optional[str] = None  # noqa: UP045
-    parent: Union[DataModelFieldBase, DataType, None] = None  # noqa: UP007
+    alias: Optional[str] = None
+    parent: Union[DataModelFieldBase, DataType, None] = None
 
     @field_validator("python_type")
     @classmethod
@@ -574,16 +833,22 @@ class DataType(_BaseModel):
 
     children: list[DataType] = Field(default_factory=list)
     strict: bool = False
-    dict_key: Optional[DataType] = None  # noqa: UP045
+    dict_key: Optional[DataType] = None
     treat_dot_as_module: bool = False
     use_serialize_as_any: bool = False
-    discriminator: Optional[str] = None  # noqa: UP045
+    discriminator: Optional[str] = None
 
     _exclude_fields: ClassVar[set[str]] = {"parent", "children"}
     _pass_fields: ClassVar[set[str]] = {"parent", "children", "data_types", "reference"}
 
+    @override
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> DataType:
-        """Create a deep copy handling circular references in parent/children fields."""
+        """Create a deep copy handling circular references in parent/children fields.
+
+        The copy keeps the private state of the type except the one key ``_DEEP_COPY_LEAVES_OUT`` names, the
+        ``Literal`` import alias (``_literal_import``), which a deep copy has always dropped; the None that render
+        preparation marked as rendered is not rendered on it yet.
+        """
         if memo is None:
             memo = {}
 
@@ -594,13 +859,10 @@ class DataType(_BaseModel):
         cls = self.__class__
         model_fields = cls.model_fields
 
-        shallow_kwargs: dict[str, Any] = {}
-        for field_name in model_fields:
-            value = getattr(self, field_name)
-            if field_name in self._exclude_fields:
-                shallow_kwargs[field_name] = None
-            else:
-                shallow_kwargs[field_name] = value
+        shallow_kwargs: dict[str, Any] = {
+            field_name: None if field_name in self._exclude_fields else getattr(self, field_name)
+            for field_name in model_fields
+        }
 
         new_obj: DataType = cls.model_construct(**shallow_kwargs)
         memo[obj_id] = new_obj
@@ -610,15 +872,29 @@ class DataType(_BaseModel):
                 value = getattr(self, field_name)
                 copied_value = deepcopy(value, memo)
                 object.__setattr__(new_obj, field_name, copied_value)
-        new_obj._set_runtime_expression_imports(self.runtime_expression_imports)
-        new_obj._set_forward_reference(self._is_forward_reference)
-        if (enum_member_literal_reference := self._enum_member_literal_reference) is not None:
-            new_obj._set_enum_member_literal_reference(enum_member_literal_reference)
+        for key, value in self.__dict__.items():
+            if key not in model_fields and key not in _DEEP_COPY_LEAVES_OUT:
+                new_obj.__dict__[key] = value
+        if (null := self.__dict__.get(_TYPE_NULL_DATA_TYPE_KEY)) is not None:
+            new_obj._set_type_null(replace(null, rendered=False))
 
         return new_obj
 
+    def _context_class(self, name: str, base: builtins.type[DataType]) -> builtins.type[DataType]:
+        """Return the context class ``name`` over ``base`` with the six context flags of this data type."""
+        return _create_context_data_type(
+            name,
+            base,
+            self.python_version,
+            use_standard_collections=self.use_standard_collections,
+            use_generic_container=self.use_generic_container,
+            use_union_operator=self.use_union_operator,
+            treat_dot_as_module=self.treat_dot_as_module,
+            use_serialize_as_any=self.use_serialize_as_any,
+        )
+
     @classmethod
-    def from_import(  # noqa: PLR0913
+    def from_import(
         cls: builtins.type[DataTypeT],
         import_: Import,
         *,
@@ -654,28 +930,24 @@ class DataType(_BaseModel):
 
     def replace_reference(self, reference: Reference | None) -> None:
         """Replace this DataType's reference with a new one."""
-        if not self.reference:  # pragma: no cover
+        if not self.reference:
             msg = f"`{self.__class__.__name__}.replace_reference()` can't be called when `reference` field is empty."
             raise Exception(msg)  # noqa: TRY002
-        self_id = id(self)
-        self.reference.children = [c for c in self.reference.children if id(c) != self_id]
+        drop_child(self.reference, self)
         self.reference = reference
         if reference:
-            reference.children.append(self)
+            add_child(reference, self)
 
     def register_reference(self) -> None:
         """Register this newly copied type with its existing reference."""
         if self.reference:
-            self.reference.children.append(self)
+            add_child(self.reference, self)
 
     def unregister_reference(self) -> None:
         """Detach this temporary type from reverse-reference tracking without losing its target."""
         if not self.reference:
             return
-        children = self.reference.children
-        for index in range(len(children) - 1, -1, -1):
-            if children[index] is self:
-                children.pop(index)
+        drop_child(self.reference, self)
 
     def remove_reference(self) -> None:
         """Remove the reference from this DataType."""
@@ -689,11 +961,11 @@ class DataType(_BaseModel):
         """
         parent = self.parent
         self.parent = None
-        if parent is not None:  # pragma: no cover
+        if parent is not None:
             new_data_type.parent = parent
             if is_data_model_field(parent):
                 parent.data_type = new_data_type
-            elif isinstance(parent, DataType):  # pragma: no cover
+            else:
                 parent.data_types = [new_data_type if d is self else d for d in parent.data_types]
 
     @property
@@ -701,15 +973,12 @@ class DataType(_BaseModel):
         """Return the module name from the reference source."""
         if self.reference and (module_name := getattr(self.reference.source, "module_name", None)) is not None:
             return module_name
-        return None  # pragma: no cover
+        return None
 
     @property
     def full_name(self) -> str:
         """Return the fully qualified name including module."""
-        module_name = self.module_name
-        if module_name:
-            return f"{module_name}.{self.reference.short_name if self.reference else ''}"
-        return self.reference.short_name if self.reference else ""
+        return dotted_name(self.module_name, self.reference.short_name) if self.reference else ""
 
     @property
     def all_data_types(self) -> Iterator[DataType]:
@@ -733,20 +1002,19 @@ class DataType(_BaseModel):
             return
         visited.add(node_id)
         visitor(self)
-        for child in self.data_types:
+        children: tuple[DataType, ...] = type_children(self)
+        for child in children:
             child.walk(visitor, visited)
-        if self.dict_key:
-            self.dict_key.walk(visitor, visited)
 
     def find_source(self, source_type: type[SourceT]) -> SourceT | None:  # ty: ignore[invalid-type-form]
         """Find the first reference source matching the given type from all nested data types."""
         for data_type in self.all_data_types:
-            if not data_type.reference:  # pragma: no cover
+            if not data_type.reference:
                 continue
             source = data_type.reference.source
-            if isinstance(source, source_type):  # pragma: no cover
+            if isinstance(source, source_type):
                 return source
-        return None  # pragma: no cover
+        return None
 
     @property
     def all_imports(self) -> Iterator[Import]:
@@ -755,33 +1023,29 @@ class DataType(_BaseModel):
             yield from data_type.all_imports
         yield from self.imports
 
-    def _conditional_imports(self) -> Iterator[tuple[bool, Import]]:
-        """Yield (condition, import) pairs in the order they may be emitted."""
+    def _conditional_imports(self) -> list[Import]:
+        """Return the imports the form of this data type writes, in the order they are emitted."""
+        imports: list[Import] = []
+        use_union_operator = self.use_union_operator
         use_standard_collections = self.use_standard_collections
-        yield (self.is_optional and not self.use_union_operator, IMPORT_OPTIONAL)
-        yield (len(self.data_types) > 1 and not self.use_union_operator, IMPORT_UNION)
-        yield ((bool(self.literals) or bool(self.enum_member_literals)) and not self.alias, IMPORT_LITERAL)
-        yield (bool(self.discriminator), IMPORT_ANNOTATED)
-        yield (self.is_frozen_set and not use_standard_collections, IMPORT_FROZEN_SET)
-        yield (self.is_mapping and use_standard_collections, IMPORT_ABC_MAPPING)
-        yield (self.is_mapping and not use_standard_collections, IMPORT_MAPPING)
-        yield (self.is_sequence and use_standard_collections, IMPORT_ABC_SEQUENCE)
-        yield (self.is_sequence and not use_standard_collections, IMPORT_SEQUENCE)
-        if self.use_generic_container:
-            if use_standard_collections:
-                # frozenset is builtin, no import needed for is_set
-                yield (self.is_list, IMPORT_ABC_SEQUENCE)
-                yield (self.is_dict, IMPORT_ABC_MAPPING)
-            else:  # pragma: no cover
-                yield (self.is_list, IMPORT_SEQUENCE)
-                yield (self.is_set, IMPORT_FROZEN_SET)
-                yield (self.is_dict, IMPORT_MAPPING)
-                yield (self.is_tuple, IMPORT_TUPLE)
-        elif not use_standard_collections:
-            yield (self.is_list, IMPORT_LIST)
-            yield (self.is_set, IMPORT_SET)
-            yield (self.is_dict, IMPORT_DICT)
-            yield (self.is_tuple, IMPORT_TUPLE)
+        if self.admits_none and not use_union_operator:
+            imports.append(IMPORT_OPTIONAL)
+        if len(self.data_types) > 1 and not use_union_operator:
+            imports.append(IMPORT_UNION)
+        if (self.literals or self.enum_member_literals) and not self.alias:
+            imports.append(self._literal_import)
+        if self.discriminator:
+            imports.append(IMPORT_ANNOTATED)
+        container_imports = _STANDARD_CONTAINER_IMPORTS if use_standard_collections else _TYPING_CONTAINER_IMPORTS
+        imports.extend(
+            import_
+            for container in _CONTAINER_IMPORT_ORDER
+            if (name := _container_name(self, container)) is not None
+            and (import_ := container_imports.get(name)) is not None
+        )
+        if self.is_tuple and not use_standard_collections:
+            imports.append(IMPORT_TUPLE)
+        return imports
 
     @property
     def runtime_expression_imports(self) -> tuple[Import, ...]:
@@ -796,14 +1060,41 @@ class DataType(_BaseModel):
         self.__dict__.pop(_RUNTIME_EXPRESSION_IMPORTS_DATA_TYPE_KEY, None)
 
     @property
+    def _literal_import(self) -> Import:
+        """Return the import that ``Literal`` is written through."""
+        return self.__dict__.get(_LITERAL_IMPORT_DATA_TYPE_KEY, IMPORT_LITERAL)
+
+    @property
+    def _literal_name(self) -> str:
+        """Return the name that ``Literal`` is written as."""
+        import_ = self.__dict__.get(_LITERAL_IMPORT_DATA_TYPE_KEY)
+        return LITERAL if import_ is None else import_.binding_name
+
+    @property
+    def _annotation_texts(self) -> tuple[str | None, ...]:
+        """Return the texts of its own the type is written with, whose typing names its imports need.
+
+        They are its alias, and its type name unless a Python type writes it.
+        """
+        return (self.alias,) if self.python_type else (self.alias, self.type)
+
+    def _set_literal_import(self, import_: Import) -> None:
+        """Write ``Literal`` through an import bound under another name, as when a model of the module holds it."""
+        self.__dict__[_LITERAL_IMPORT_DATA_TYPE_KEY] = import_
+
+    @property
+    def _is_quoted_reference(self) -> bool:
+        """Return whether the referenced model is written as a quoted name."""
+        return (reference := self.reference) is not None and self.alias == f'"{reference.short_name}"'
+
+    @property
     def _is_forward_reference(self) -> bool:
         """Return whether the type renders as one quoted forward reference, before any nullability."""
         return self.__dict__.get(_FORWARD_REFERENCE_DATA_TYPE_KEY, False)
 
-    def _set_forward_reference(self, is_forward_reference: bool) -> None:  # noqa: FBT001
+    def _set_forward_reference(self) -> None:
         """Render the type as one string so the names inside it stay unquoted."""
-        if is_forward_reference:
-            self.__dict__[_FORWARD_REFERENCE_DATA_TYPE_KEY] = True
+        self.__dict__[_FORWARD_REFERENCE_DATA_TYPE_KEY] = True
 
     @property
     def _enum_member_literal_reference(self) -> Reference | None:
@@ -817,7 +1108,6 @@ class DataType(_BaseModel):
     @property
     def imports(self) -> Iterator[Import]:
         """Yield imports required by this DataType."""
-        # Add base import if exists
         if self.import_:
             yield self.import_
         if self.python_type:
@@ -827,46 +1117,17 @@ class DataType(_BaseModel):
         if self.kwargs and self.import_ != IMPORT_DECIMAL and _contains_decimal(self.kwargs):
             yield IMPORT_DECIMAL
 
-        # Yield imports based on conditions
-        for field, import_ in self._conditional_imports():
-            if field and import_ is not None and import_ != self.import_:
-                yield import_
+        own = self.import_
+        yield from (import_ for import_ in self._conditional_imports() if import_ != own)
 
-        # Propagate imports from any dict_key type
         if self.dict_key:
             yield from self.dict_key.all_imports
 
     def __init__(self, **values: Any) -> None:
         """Initialize DataType with validation and reference setup."""
-        if not TYPE_CHECKING:  # pragma: no cover
+        if not TYPE_CHECKING:  # pragma: no branch
             super().__init__(**values)
-
-        # Single-pass optimization: detect ANY+optional and non-ANY types together
-        # This is a rare edge case optimization - pragma: no cover
-        any_optional_found = False
-        has_non_any = False
-        for type_ in self.data_types:
-            if type_.type == ANY and type_.is_optional:
-                any_optional_found = True  # pragma: no cover
-            elif type_.type != ANY:
-                has_non_any = True
-            # Early exit if both conditions met
-            if any_optional_found and has_non_any:  # pragma: no cover
-                break
-
-        if any_optional_found and has_non_any:  # pragma: no cover
-            self.is_optional = True
-            self.data_types = [t for t in self.data_types if not (t.type == ANY and t.is_optional)]
-
-        for data_type in self.data_types:
-            if data_type.reference or data_type.data_types:
-                data_type.parent = self
-
-        if self.dict_key and (self.dict_key.reference or self.dict_key.data_types):
-            self.dict_key.parent = self
-
-        if self.reference:
-            self.reference.children.append(self)
+        _link_parts(self)
 
     def _get_wrapped_reference_type_hint(self, type_: str) -> str:  # noqa: PLR6301
         """Wrap reference type name if needed (override in subclasses, e.g., for SerializeAsAny).
@@ -879,6 +1140,10 @@ class DataType(_BaseModel):
         """
         return type_
 
+    def _get_wrapped_alias_type_hint(self, alias: str) -> str:  # noqa: PLR6301
+        """Wrap the expression a reference type names its model by, its alias, as subclasses decide; here never."""
+        return alias
+
     @staticmethod
     def _wrap_discriminator_type_hint(type_: str, discriminator: str) -> str:
         """Preserve the historical discriminator rendering for direct DataType users.
@@ -886,262 +1151,320 @@ class DataType(_BaseModel):
         Output-specific DataType subclasses should override this compatibility
         fallback so their generated syntax remains owned by the output backend.
         """
-        return f"Annotated[{type_}, Field(discriminator={discriminator!r})]"
+        return subscript_text("Annotated", (type_, f"Field(discriminator={stable_repr(discriminator)})"))
 
-    _TYPE_HINT_CONTAINER_ORDER: ClassVar[tuple[str, ...]] = (
-        "frozen_set",
-        "set",
-        "sequence",
-        "list",
-        "mapping",
-        "dict",
-    )
+    _TYPE_HINT_CONTAINER_ORDER: ClassVar[tuple[str, ...]] = WRITTEN_CONTAINERS
     _BASE_TYPE_HINT_CONTAINER_ORDER: ClassVar[tuple[str, ...]] = ("list", "set", "dict")
 
-    def _render_nested_type_hint(
-        self,
-        *,
-        use_base_type_hint: bool,
-        wrap_discriminator: bool,
-    ) -> str:
-        if self.is_tuple:
-            tuple_type = STANDARD_TUPLE if self.use_standard_collections else TUPLE
-            if self.tuple_item_count == 0:
-                type_ = f"{tuple_type}[()]"
-            elif self.tuple_item_count is not None:
-                item_type = ANY
-                if self.data_types:
-                    item = self.data_types[0]
-                    item_type = (item.base_type_hint if use_base_type_hint else item.type_hint) or ANY
-                type_ = f"{tuple_type}[{', '.join(repeat(item_type, self.tuple_item_count))}]"
+    @property
+    def _type_null(self) -> TypeNull:
+        """Return where the None of the type comes from, as the generation store recorded it."""
+        return self.__dict__.get(_TYPE_NULL_DATA_TYPE_KEY) or _nullability_core().NO_TYPE_NULL
+
+    def _set_type_null(self, null: TypeNull) -> None:
+        """Keep ``null`` as the record of where the None of the type comes from; a type without one holds none."""
+        if null == _nullability_core().NO_TYPE_NULL:
+            self.__dict__.pop(_TYPE_NULL_DATA_TYPE_KEY, None)
+        else:
+            self.__dict__[_TYPE_NULL_DATA_TYPE_KEY] = null
+
+    def _update_type_null(self, **changes: bool | None) -> None:
+        """Change the record of where the None of the type comes from: the one writer the generation store calls."""
+        self._set_type_null(replace(self._type_null, **changes))
+
+    def _names_nullable_target(self) -> bool:
+        """Return whether the model the type names now admits null and is not a type alias."""
+        return reference_names_nullable(self.reference)
+
+    @property
+    def names_nullable_model(self) -> bool:
+        """Return whether the type admits the None of the schema it names (``nullability.reference_null``).
+
+        That is the null of the model it names, which must not be a type alias; a type that named a model rejecting
+        null keeps rejecting it after merging that model into an equal one that admits null
+        (``GenerationStore.redirect_reference_users``).
+        """
+        null = self._type_null
+        return _nullability_core().reference_null(
+            named=null.named, names_nullable=self._names_nullable_target(), keeps_named=null.keeps_named
+        )
+
+    @property
+    def names_none_alias(self) -> bool:
+        """Return whether the type hint is the name of a ``TypeAlias`` whose value is None, which ``|`` cannot join."""
+        return self._alias_value_kind(()) == "none"
+
+    @property
+    def names_string_alias(self) -> bool:
+        """Return whether the type hint is the name of a ``TypeAlias`` whose value is a string, which ``|`` cannot join.
+
+        The value is a string where the alias writes a quoted name, or the name of another such alias, and holds no
+        None (``Optional["Event"]`` is a typing object). The name may be written through its module (``a.EventRef``).
+        """
+        return self._alias_value_kind(()) == "string"
+
+    @property
+    def is_quoted_text(self) -> bool:
+        """Return whether the type hint is written as quoted text: a quoted name or one forward-reference string.
+
+        Quoted text is a string at runtime, so a union above it, containers included, cannot use ``|``. The unquoted
+        name of a string ``TypeAlias`` is not quoted text: a container holding it joins ``|``.
+        """
+        return self._writes_quoted_text or self._is_forward_reference
+
+    def _alias_value_kind(self, chain: tuple[Reference, ...]) -> _AliasValueKind:
+        """Return what the type hint is at runtime as the name of a ``TypeAlias``: None, a string or another type.
+
+        It follows the aliases of ``chain`` once, so aliases that name each other end. The types it reads are walked
+        with a stack of their own, so a chain of aliases of any length is read: a union is None where a member names
+        an alias of None and every other member does or is None, an alias is what the value of its field, which writes
+        the value and nothing else (no annotation, no call), names or is; a string only where the alias holds no None
+        (``DataModel.holds_null``).
+        """
+        if isinstance(read := self._none_alias_parts(chain), bool):
+            return "other"
+        pending: list[tuple[DataType, tuple[Reference, ...], tuple[_NoneAliasRead, ...] | None]] = [(self, chain, read)]
+        pending.extend((part, part_chain, None) for part, part_chain in reversed(read))
+        kinds: list[_AliasValueKind] = []
+        while pending:
+            data_type, data_type_chain, parts = pending.pop()
+            if parts is None:
+                if isinstance(read := data_type._none_alias_parts(data_type_chain), bool):  # noqa: SLF001
+                    kinds.append("other")
+                    continue
+                pending.append((data_type, data_type_chain, read))
+                pending.extend((part, part_chain, None) for part, part_chain in reversed(read))
+                continue
+            read_kinds = kinds[len(kinds) - len(parts) :]
+            del kinds[len(kinds) - len(parts) :]
+            own = [part._own_value_kind for part, _ in parts]  # noqa: SLF001
+            if (reference := data_type.reference) is not None:
+                value_kind = own[0] if read_kinds[0] == "other" else read_kinds[0]
+                kinds.append(
+                    "other" if value_kind == "string" and getattr(reference.source, "holds_null", False) else value_kind
+                )
+            elif "none" in read_kinds and all(
+                "none" in {kind, own_kind} for kind, own_kind in zip(read_kinds, own, strict=True)
+            ):
+                kinds.append("none")
             else:
-                inner_types = [
-                    (item.base_type_hint if use_base_type_hint else item.type_hint) or ANY for item in self.data_types
-                ]
-                type_ = f"{tuple_type}[{', '.join(inner_types)}]" if inner_types else f"{tuple_type}[()]"
-        elif self.is_union:
-            type_ = self._render_union_type_hint(
-                use_base_type_hint=use_base_type_hint,
-                wrap_discriminator=wrap_discriminator,
+                kinds.append("other")
+        return kinds[0]
+
+    def _none_alias_parts(self, chain: tuple[Reference, ...]) -> bool | tuple[_NoneAliasRead, ...]:
+        """Return False where ``_alias_value_kind`` reads no other type, else the types it reads, with their chain.
+
+        A type that names its model by an expression of its own (``a.EventRef``, an import's binding) is that model at
+        runtime, as its name is; a quoted name is a string of its own. The fieldless alias that ``--reuse-model`` makes
+        of a duplicate reads as no other type here, as released.
+        """
+        reference = self.reference
+        if (own_text := self._own_text) and (reference is None or own_text != self.alias or self._writes_quoted_text):
+            return False
+        if reference is not None and (
+            self.data_types
+            or any(named is reference for named in chain)
+            or not getattr(reference.source, "writes_evaluated_alias", False)
+        ):
+            return False
+        if self._is_container:
+            return False
+        if reference is None:
+            return tuple((member, chain) for member in self.data_types)
+        if not getattr(reference.source, "fields", ()) or (value := _evaluated_alias_value(reference.source)) is None:
+            return False
+        return ((value, (*chain, reference)),)
+
+    @property
+    def _own_value_kind(self) -> _AliasValueKind:
+        """Return what the type is at runtime where an alias's value writes it: None, a quoted name or another type."""
+        if self._is_bare_none:
+            return "none"
+        return "string" if self._writes_quoted_text else "other"
+
+    @property
+    def _writes_quoted_text(self) -> bool:
+        """Return whether the type writes a quoted text of its own, such as a forward reference: a string at runtime."""
+        return (alias := self.alias) is not None and alias[:1] in {'"', "'"}
+
+    @property
+    def _is_container(self) -> bool:
+        """Return whether the type is a dict, list, set, frozen set, mapping, sequence or tuple."""
+        return self in CONTAINERS
+
+    @property
+    def _own_text(self) -> str | None:
+        """Return the text the type writes of its own: its alias, else its type; none when its members write it.
+
+        An untyped value under --untyped-value-type keeps the type ``Any`` and writes the name of the type it is
+        written as (``untyped_value_data_type``).
+        """
+        return self.alias or self.__dict__.get(_UNTYPED_VALUE_DATA_TYPE_KEY) or self.type
+
+    @property
+    def _writes_nothing_of_its_own(self) -> bool:
+        """Return whether the type writes no text, names no model and is no container, so only its members write."""
+        return not (self._own_text or self.reference or self._is_container)
+
+    @property
+    def _renders_none(self) -> bool:
+        """Return whether the type writes ``None``: the type None, or a type whose one member writes it."""
+        if self._is_container or self.alias or self.reference or self.literals or self.enum_member_literals:
+            return False
+        if self.type == NONE:
+            return not self.data_types
+        return len(self.data_types) == 1 and self.data_types[0]._renders_none  # noqa: SLF001
+
+    @property
+    def _wraps_one_list(self) -> bool:
+        """Return whether the type is not a list and holds one member, which is a list."""
+        return not self.is_list and len(self.data_types) == 1 and self.data_types[0].is_list
+
+    @property
+    def _is_bare_none(self) -> bool:
+        return self.type == NONE and not (self.alias or self.reference or self.data_types or self.is_func)
+
+    def _optional_hint(self, type_: str, *, use_union_operator: bool) -> str:
+        """Write the hint with its None, except for the name of an alias of None, which is None already."""
+        if use_union_operator and self.names_none_alias:
+            return type_
+        return get_optional_type(type_, use_union_operator)
+
+    @property
+    def adds_reference_null(self) -> bool:
+        """Return whether the type hint adds the None of the schema it names (``nullability.reference_adds_null``).
+
+        It does not when the model holds null itself and ``--omit-redundant-reference-null`` dropped it at the use.
+        """
+        return _nullability_core().reference_adds_null(
+            null=self._type_null, names_nullable=self._names_nullable_target()
+        )
+
+    @property
+    def has_target_null(self) -> bool:
+        """Whether the type's own None is the one its referenced schema admits (``--omit-redundant-reference-null``)."""
+        return self._type_null.target
+
+    @property
+    def admits_none(self) -> bool:
+        """Return whether the rendered type hint includes None, without the writes that rendering makes.
+
+        The None is the type's own, that of the nullable model it names, or that of a union member whose hint
+        includes None, which the union takes over when it is rendered (``rendered_nullability``).
+        """
+        return self._rendered_null_source() is not None
+
+    @property
+    def items_admit_none(self) -> bool:
+        """Return whether the union a container writes of its several items includes None, inside the container.
+
+        A tuple writes its items one by one, and an item that is the one type of a container holds its own None.
+        """
+        core = _nullability_core()
+        return (
+            self._is_container
+            and not self.is_tuple
+            and core.takes_item_null(
+                keeps_member_order=self.preserve_union_member_order, member_count=len(self.data_types)
             )
-        elif len(self.data_types) == 1:
-            data_type = self.data_types[0]
-            type_ = data_type.base_type_hint if use_base_type_hint else data_type.type_hint
-        elif self.enum_member_literals:
-            parts = [f"{enum_class}.{member}" for enum_class, member in self.enum_member_literals]
-            type_ = f"{LITERAL}[{', '.join(parts)}]"
-        elif self.literals:
-            type_ = f"{LITERAL}[{', '.join(repr(literal) for literal in self.literals)}]"
-        elif self.reference:
-            type_ = self.reference.short_name
-            type_ = self._get_wrapped_reference_type_hint(type_)
-        else:
-            # TODO support strict Any
-            type_ = ""
+            and any(self._member_nulls(core))
+        )
 
-        return type_
+    def _rendered_null_source(self) -> NullSource | None:
+        """Return why the rendered type hint includes None, reading the members of a union only when they decide."""
+        core = _nullability_core()
+        return core.rendered_nullability(
+            own=self.is_optional,
+            reference=self.adds_reference_null,
+            member_nulls=self._member_nulls(core) if self._takes_member_null(core) else (),
+        )
 
-    def _render_union_type_hint(
-        self,
-        *,
-        use_base_type_hint: bool,
-        wrap_discriminator: bool,
-    ) -> str:
-        if self.preserve_union_member_order:
-            return self._render_ordered_union_type_hint(
-                use_base_type_hint=use_base_type_hint,
-                wrap_discriminator=wrap_discriminator,
-            )
+    def _member_nulls(self, core: ModuleType) -> Iterator[bool]:
+        """Return, for each member, whether it gives the union of the members its None (``member_null``)."""
+        return (member._gives_member_null(core) for member in self.data_types)  # noqa: SLF001
 
-        data_types: list[str] = []
-        for data_type in self.data_types:
-            data_type_type = data_type.base_type_hint if use_base_type_hint else data_type.type_hint
-            if not data_type_type or data_type_type in data_types:
-                continue
+    def _takes_member_null(self, core: ModuleType) -> bool:
+        """Return whether the type, as a union, takes over the None of its members."""
+        return core.takes_member_null(
+            is_container=self._is_container,
+            keeps_member_order=self.preserve_union_member_order,
+            member_count=len(self.data_types),
+        )
 
-            if data_type_type == NONE:
-                self.is_optional = True
-                continue
+    def _gives_member_null(self, core: ModuleType) -> bool:
+        """Return whether the type, as a member of a union, gives the union its None (``member_null``)."""
+        verdict = core.member_null(is_none=_is_plain_none(self), is_any=self.type == ANY)
+        return self._rendered_null_source() is not None if verdict is None else verdict
 
-            non_optional_data_type_type = _remove_none_from_union(
-                data_type_type, use_union_operator=self.use_union_operator
-            )
+    def _materialize_render_state(self, write: _RenderStateWrite, /) -> None:
+        """Write what rendering decides about the type: the writer of its render-time state on shared nodes.
 
-            if non_optional_data_type_type != data_type_type:
-                self.is_optional = True
+        ``"reference-null"`` writes the None of the nullable model the type names into ``is_optional`` when the
+        rendered None comes from that model (``rendered_nullability``), marked as not the type's own.
+        ``"member-null"`` writes the None that a union takes over from a member, and ``"null-moved-to-union"`` takes
+        the None off a member whose union writes it now. Before render preparation only union flattening and the
+        imports that L3 collects (row ``legacy-l3-import-nullability``) write nullability; rendering and import
+        collection write none.
+        """
+        null: NullSource | None = None
+        match write:
+            case "reference-null":
+                if (
+                    not (reference := self.adds_reference_null)
+                    or (null := _nullability_core().rendered_nullability(own=self.is_optional, reference=reference))
+                    != "reference"
+                ):
+                    return
+            case "member-null":
+                null = "member"
+            case "null-moved-to-union":
+                self.is_optional = False
+                return
+            case _:  # pragma: no cover - the match covers every write
+                assert_never(write)
+        self.is_optional = True
+        if null == "reference":
+            self._update_type_null(reference_written=True)
 
-            data_types.append(non_optional_data_type_type)
+    def _strip_null(self, *, own: bool) -> None:
+        """Drop the None of the type, for good when it is the type's own rather than its nullable model's.
 
-        if not data_types:
-            type_ = ANY
-            self.import_ = self.import_ or IMPORT_ANY
-        elif len(data_types) == 1:
-            type_ = data_types[0]
-        elif self.use_union_operator:
-            type_ = UNION_OPERATOR_DELIMITER.join(data_types)
-        else:
-            type_ = f"{UNION_PREFIX}{UNION_DELIMITER.join(data_types)}]"
+        A None that only the referenced model admits comes back with the next type hint.
+        """
+        if own or (self.is_optional and not self._type_null.reference_written):
+            self._update_type_null(stripped=True)
+        self.is_optional = False
 
-        if wrap_discriminator and (discriminator := self.discriminator):
-            type_ = self._wrap_discriminator_type_hint(type_, discriminator)
-        return type_
-
-    def _render_ordered_union_type_hint(
-        self,
-        *,
-        use_base_type_hint: bool,
-        wrap_discriminator: bool,
-    ) -> str:
-        data_types: list[str] = []
-        seen_data_types: set[str] = set()
-        for data_type in self.data_types:
-            data_type_type = data_type.base_type_hint if use_base_type_hint else data_type.type_hint
-            if not data_type_type or data_type_type in seen_data_types:
-                continue
-            seen_data_types.add(data_type_type)
-            data_types.append(data_type_type)
-
-        match len(data_types):
-            case 0:
-                type_ = ANY
-                self.import_ = self.import_ or IMPORT_ANY
-            case 1:
-                type_ = data_types[0]
-            case _ if self.use_union_operator:
-                type_ = UNION_OPERATOR_DELIMITER.join(data_types)
-            case _:
-                type_ = f"{UNION_PREFIX}{UNION_DELIMITER.join(data_types)}]"
-
-        if wrap_discriminator and (discriminator := self.discriminator):
-            type_ = self._wrap_discriminator_type_hint(type_, discriminator)
-        return type_
-
-    def _apply_nullable_from_reference(self) -> None:
-        if not self.reference:
-            return
-
-        source = self.reference.source
-        if getattr(source, "is_alias", False):
-            return
-        if getattr(source, "nullable", False):
-            self.is_optional = True
-
-    def _wrap_dict_type_hint(
-        self,
-        type_: str,
-        dict_: str,
-        *,
-        use_base_type_hint: bool,
-    ) -> str:
-        if self.dict_key or type_:
-            key = (
-                (self.dict_key.base_type_hint if use_base_type_hint else self.dict_key.type_hint)
-                if self.dict_key
-                else STR
-            )
-            return f"{dict_}[{key}, {type_ or ANY}]"
-        return dict_
-
-    def _wrap_frozen_set_type_hint(self, type_: str, _use_base_type_hint: bool) -> str:  # noqa: FBT001
-        set_ = STANDARD_FROZEN_SET if self.use_standard_collections else FROZEN_SET
-        return f"{set_}[{type_}]" if type_ else set_
-
-    def _wrap_set_type_hint(self, type_: str, _use_base_type_hint: bool) -> str:  # noqa: FBT001
-        if self.use_generic_container:
-            set_ = STANDARD_FROZEN_SET if self.use_standard_collections else FROZEN_SET
-        elif self.use_standard_collections:
-            set_ = STANDARD_SET
-        else:
-            set_ = SET
-        return f"{set_}[{type_}]" if type_ else set_
-
-    @staticmethod
-    def _wrap_sequence_type_hint(type_: str, _use_base_type_hint: bool) -> str:  # noqa: FBT001
-        return f"{SEQUENCE}[{type_}]" if type_ else SEQUENCE
-
-    def _wrap_list_type_hint(self, type_: str, _use_base_type_hint: bool) -> str:  # noqa: FBT001
-        if self.use_generic_container:
-            list_ = SEQUENCE
-        elif self.use_standard_collections:
-            list_ = STANDARD_LIST
-        else:
-            list_ = LIST
-        return f"{list_}[{type_}]" if type_ else list_
-
-    def _wrap_mapping_type_hint(self, type_: str, use_base_type_hint: bool) -> str:  # noqa: FBT001
-        return self._wrap_dict_type_hint(type_, MAPPING, use_base_type_hint=use_base_type_hint)
-
-    def _wrap_builtin_dict_type_hint(self, type_: str, use_base_type_hint: bool) -> str:  # noqa: FBT001
-        if self.use_generic_container:
-            dict_ = MAPPING
-        elif self.use_standard_collections:
-            dict_ = STANDARD_DICT
-        else:
-            dict_ = DICT
-        return self._wrap_dict_type_hint(type_, dict_, use_base_type_hint=use_base_type_hint)
-
-    def _container_type_hint_renderer(
-        self,
-        container: str,
-    ) -> Callable[[str, bool], str] | None:
-        renderer: Callable[[str, bool], str] | None = None
-        match container:
-            case "frozen_set" if self.is_frozen_set:
-                renderer = self._wrap_frozen_set_type_hint
-            case "set" if self.is_set:
-                renderer = self._wrap_set_type_hint
-            case "sequence" if self.is_sequence:
-                renderer = self._wrap_sequence_type_hint
-            case "list" if self.is_list:
-                renderer = self._wrap_list_type_hint
-            case "mapping" if self.is_mapping:
-                renderer = self._wrap_mapping_type_hint
-            case "dict" if self.is_dict:
-                renderer = self._wrap_builtin_dict_type_hint
-        return renderer
-
-    def _wrap_container_type_hint(
-        self,
-        type_: str,
-        container_order: tuple[str, ...],
-        *,
-        use_base_type_hint: bool,
-    ) -> str:
-        for container in container_order:
-            if renderer := self._container_type_hint_renderer(container):
-                return renderer(type_, use_base_type_hint)
-
-        return type_
+    def _optional_before_render_preparation(self) -> bool:
+        """Return ``is_optional`` without the None that render preparation wrote (rows MS and SK read it)."""
+        return self.is_optional and not self._type_null.rendered
 
     @property
     def type_hint(self) -> str:
         """Generate the Python type hint string for this DataType."""
-        type_: str | None = self.alias or self.type
-        if not type_:
-            type_ = self._render_nested_type_hint(use_base_type_hint=False, wrap_discriminator=True)
-        if self.reference:
-            self._apply_nullable_from_reference()
-        has_collection_container = self.is_frozen_set or self.is_set or self.is_sequence
-        has_mapping_container = self.is_list or self.is_mapping or self.is_dict
-        if has_collection_container or has_mapping_container:
-            type_ = self._wrap_container_type_hint(
-                type_,
-                self._TYPE_HINT_CONTAINER_ORDER,
-                use_base_type_hint=False,
-            )
-        if self.__dict__.get(_FORWARD_REFERENCE_DATA_TYPE_KEY):
-            type_ = repr(type_) if '"' in type_ or "\\" in type_ else f'"{type_}"'
-        if self.is_optional and type_ != ANY:
-            return get_optional_type(type_, self.use_union_operator)
-        if self.is_func and self.kwargs:
-            kwargs: str = ", ".join(f"{k}={represent_python_value(v)}" for k, v in self.kwargs.items())
-            return f"{type_}({kwargs})"
-        return type_
+        return render_type_expr(_build_type_expr(self, base=False))
+
+    def _type_hint_and_null(self, expression: object = None) -> tuple[str, NullSource | None]:
+        """Return ``type_hint`` and why it writes None (``_hint_null``), from one rendering.
+
+        A class that writes its own hint renders it, then the None is asked. ``expression`` is the type's expression
+        (``type_expr_of``) when it is built already; the models pass it on without importing this module's names.
+        """
+        if type(self).type_hint is not DataType.type_hint:
+            return self.type_hint, _hint_null(self)
+        if expression is None:
+            expression = _build_type_expr(self, base=False)
+        return _render_apply(cast("TypeApply", expression))
 
     @property
     def is_union(self) -> bool:
         """Return whether this DataType represents a union of multiple types."""
         return len(self.data_types) > 1
+
+    @property
+    def _consumed_constraints(self) -> frozenset[str]:
+        """The schema keywords the type enforces itself, which a field of the type leaves out of its constraints."""
+        return _applicability.NO_KEYWORDS
 
     # Historical conversion policy retained for direct DataType users and
     # external subclasses. Output backends must declare their own policy.
@@ -1156,35 +1479,458 @@ class DataType(_BaseModel):
         The defaults preserve historical direct DataType and external subclass
         behavior. Output-specific subclasses own the policy ClassVars.
         """
-        if self.is_func and self.kwargs:
-            type_: str | None = self.alias or self.type
-            if type_:  # pragma: no branch
-                base_type = self._CONSTRAINED_TYPE_TO_BASE.get(type_)
-                if base_type is None:
-                    # Preserve the rendered call when the backend policy does not simplify it.
-                    return self.type_hint
-                if self.is_optional and base_type != ANY:  # pragma: no cover
-                    return get_optional_type(base_type, self.use_union_operator)
-                return base_type
-
-        type_: str | None = self.alias or self.type
-        if not type_:
-            type_ = self._render_nested_type_hint(use_base_type_hint=True, wrap_discriminator=False)
-        if self.reference:
-            self._apply_nullable_from_reference()
-        if self.is_list or self.is_set or self.is_dict:
-            type_ = self._wrap_container_type_hint(
-                type_,
-                self._BASE_TYPE_HINT_CONTAINER_ORDER,
-                use_base_type_hint=True,
-            )
-
-        if self.is_optional and type_ != ANY:
-            return get_optional_type(type_, self.use_union_operator)
-        return type_
+        return render_type_expr(_build_type_expr(self, base=True))
 
 
 DataTypeT = TypeVar("DataTypeT", bound=DataType)
+
+
+ModelForm: TypeAlias = Literal["alias", "root", "enum", "object"]
+"""How a model holds its value: a type alias stands for the type of its field, a root model wraps the value of its
+field, an enum is one of its members and any other model holds its fields."""
+
+
+TypeForm: TypeAlias = Literal["written", "base", "single", "union", "tuple", "literal"]
+"""What a data type writes when it has no text of its own (an alias or a type name) when it is rendered.
+
+``written`` writes nothing besides that text; ``base`` writes the base of a constrained call (``base_type_hint``, its
+own text left out); ``single`` its one nested type or the model it names; ``union`` the union of its nested types;
+``tuple`` a tuple of them; ``literal`` a ``Literal`` of its values or of its enum members.
+"""
+
+
+@final
+@record
+class TypeLeaf:
+    """A type written as text: ``code``, or the hint of ``node``, whose class writes its own (a backend's override)."""
+
+    code: str = ""
+    node: DataType | None = None
+    base: bool = False
+
+
+@final
+@record
+class RefLeaf:
+    """The model ``node`` names, written by the name the model has when the expression is rendered."""
+
+    node: DataType
+
+
+@final
+@record
+class TypeApply:
+    """What one data type writes: its ``form`` over ``args``, inside its container, quoted, with its None or its call.
+
+    The container is the first of the data type's container order that it is in, written as ``container``; a mapping
+    writes ``key`` (``str`` when None) before its value type, and a ``variadic`` one, a tuple an ``x-python-type``
+    gives, ``...`` after its item type. A ``base`` expression is that of ``base_type_hint``: it
+    writes no discriminator, no forward-reference quotes and no call. The data type's text of its own, its names, its
+    None and its quotes are read when the expression is rendered, so an expression built before the last rename and
+    the last quote writes the final ones.
+    """
+
+    node: DataType
+    form: TypeForm
+    args: tuple[TypeExpr, ...] = ()
+    container: str | None = None
+    mapping: bool = False
+    key: TypeExpr | None = None
+    base: bool = False
+    variadic: bool = False
+
+
+TypeExpr: TypeAlias = TypeLeaf | RefLeaf | TypeApply
+"""A type expression: the structure of a data type tree, with the nodes whose hooks and names write it."""
+
+
+_NoneAliasRead: TypeAlias = "tuple[DataType, tuple[Reference, ...]]"
+"""A type ``DataType._alias_value_kind`` reads, with the aliases followed to reach it."""
+
+_AliasValueKind: TypeAlias = Literal["none", "string", "other"]
+"""What the name of a ``TypeAlias`` is at runtime (``DataType._alias_value_kind``): None, a string or another type."""
+
+
+def _written_alias_values(
+    references: Iterable[Reference],
+    model_of: Callable[[Reference], object],
+    own: Callable[[Reference], bool],
+    binds: Callable[[str, Reference], bool],
+) -> dict[int, DataType]:
+    """Return the values a hint naming ``references`` writes in place of evaluated aliases, by their reference's ``id``.
+
+    An alias whose value quotes a name (``_alias_quoted_names``) is its value at runtime, a string the hint would
+    resolve where it is evaluated, not in the module of the alias: the hint writes the value with the names unquoted,
+    through the aliases the value names the same way. ``model_of`` gives the model a reference names. An alias of the
+    hint's own module (``own``) is kept, and so is one whose every quoted name the hint's module binds to the model the
+    value names by it (``binds``), where the string resolves to that model. An alias whose value reaches a cycle of
+    such aliases (``A = list["B"]``, ``B = list[A]``) is kept too: its value names an alias of the cycle again, whose
+    quoted name no hint of another module resolves, so writing it would change the hint and fix nothing.
+    """
+    values: dict[int, DataType] = {}
+    pending = list(references)
+    while pending:
+        if id(reference := pending.pop()) in values or own(reference):
+            continue
+        if (
+            not (names := _alias_quoted_names(reference, model_of))
+            or all(starmap(binds, names))
+            or (value := _evaluated_alias_value(model_of(reference))) is None
+        ):
+            continue
+        values[id(reference)] = value
+        pending.extend(held for data_type in value.all_data_types if (held := data_type.reference) is not None)
+    reached = {key: _aliases_reached(key, values) for key in values}
+    cyclic = {key for key, keys in reached.items() if key in keys}
+    return {key: value for key, value in values.items() if not (reached[key] | {key}) & cyclic}
+
+
+def _aliases_reached(start: int, values: Mapping[int, DataType]) -> set[int]:
+    """Return the aliases of ``values`` that the value of ``start`` names, directly or through their own values."""
+    reached: set[int] = set()
+    pending = [start]
+    while pending:
+        for nested in values[pending.pop()].all_data_types:
+            if (reference := nested.reference) is not None and id(reference) in values and id(reference) not in reached:
+                reached.add(id(reference))
+                pending.append(id(reference))
+    return reached
+
+
+def _alias_quoted_names(
+    reference: Reference, model_of: Callable[[Reference], object]
+) -> tuple[tuple[str, Reference], ...]:
+    """Return the names the value of the evaluated ``TypeAlias`` a reference names holds as quoted text at runtime.
+
+    An alias written ``Name: TypeAlias = value`` (``writes_evaluated_alias``) is its value at runtime, so a quoted name
+    in it is a string that a hint naming the alias resolves where the hint is evaluated, not in the module of the alias.
+    ``model_of`` gives the model a reference names; the value is the one it writes (``_evaluated_alias_value``), read
+    with every type it holds and the values of the evaluated aliases those name, each alias once. Each name comes with
+    the reference of the type that quotes it, the model the alias's module binds to the name. Empty where the reference
+    names no such alias or its value quotes no model. An alias's value holds no forward-reference string (the passes
+    that write one prepare class fields and the deferred hints of ``TypeAliasType``), so its quoted text
+    (``is_quoted_text``) of a model is a quoted name.
+    """
+    names: list[tuple[str, Reference]] = []
+    seen: set[int] = set()
+    pending: list[Reference | None] = [reference]
+    while pending:
+        if (current := pending.pop()) is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if (value := _evaluated_alias_value(model_of(current))) is None:
+            continue
+        for held in value.all_data_types:
+            if held.is_quoted_text and (text := held.alias) and (quoted := held.reference) is not None:
+                names.append((text[1:-1], quoted))
+            pending.append(held.reference)
+    return tuple(names)
+
+
+def _evaluated_alias_value(model: object) -> DataType | None:
+    """Return the value an evaluated ``TypeAlias`` writes, where its field writes the value alone; None for any other.
+
+    An alias that ``--reuse-model`` makes of a duplicate has no field and writes the alias it reuses, its base. An alias
+    that holds null (``holds_null``) where its field's type does not admit None writes None around it (a nullable
+    schema: ``Optional[list["Event"]]``): its value is a copy of the type that admits None. An alias whose field writes
+    an annotation or a call around the value is left out.
+    """
+    if not getattr(model, "writes_evaluated_alias", False):
+        return None
+    if not (fields := getattr(model, "fields", ())[:1]):
+        return next(iter(getattr(model, "base_classes", ())), None)
+    if (field := fields[0]).annotated or field.field:
+        return None
+    if (value := field.data_type).admits_none or not getattr(model, "holds_null", False):
+        return value
+    return _copy_data_type(value, register_references=False, link_parents=False).model_copy(
+        update={"is_optional": True}
+    )
+
+
+def _container_name(data_type: DataType, container: str) -> str | None:
+    """Return the name the data type's container ``container`` is written as, or None when it is not in one.
+
+    It is the class an ``x-python-type`` gives the data type (``given_container``), else the class of its slot.
+    """
+    if container not in WRITTEN_CONTAINERS or not getattr(data_type, CONTAINER_FLAGS[container]):
+        return None
+    written = written_container(container, data_type.given_container, generic=data_type.use_generic_container)
+    return written.written.written(standard=data_type.use_standard_collections)
+
+
+def _given_container_imports(*, standard: bool) -> dict[str, Import]:
+    """Return the import of each class an ``x-python-type`` gives a container, by the name a type hint writes."""
+    return {
+        name: Import(from_=module, import_=name)
+        for given in GIVEN_CONTAINERS.values()
+        if (module := given.written.module_of(standard=standard)) is not None
+        and (name := given.written.written(standard=standard))
+    }
+
+
+_CONTAINER_IMPORT_ORDER: Final = ("frozen_set", "mapping", "sequence", "list", "set", "dict")
+_TYPING_CONTAINER_IMPORTS: Final = {
+    **_given_container_imports(standard=False),
+    **{
+        import_.import_: import_
+        for import_ in (IMPORT_FROZEN_SET, IMPORT_MAPPING, IMPORT_SEQUENCE, IMPORT_LIST, IMPORT_SET, IMPORT_DICT)
+    },
+}
+_STANDARD_CONTAINER_IMPORTS: Final = {
+    **_given_container_imports(standard=True),
+    **{import_.import_: import_ for import_ in (IMPORT_ABC_MAPPING, IMPORT_ABC_SEQUENCE)},
+}
+
+
+def type_expr_of(data_type: DataType, *, base: bool = False) -> TypeExpr:
+    """Return the expression of the data type's type hint, or with ``base`` that of its ``base_type_hint``.
+
+    A data type whose class writes its own hint is a leaf written by that hint, as are such data types inside it.
+    """
+    data_type_class = type(data_type)
+    if (
+        data_type_class.base_type_hint is not DataType.base_type_hint
+        if base
+        else data_type_class.type_hint is not DataType.type_hint
+    ):
+        return TypeLeaf(node=data_type, base=base)
+    return _build_type_expr(data_type, base=base)
+
+
+def _build_type_expr(data_type: DataType, *, base: bool) -> TypeExpr:
+    """Return the expression ``DataType.type_hint``, or with ``base`` ``DataType.base_type_hint``, writes.
+
+    The base hint writes a constrained call as the base type the backend's ``_CONSTRAINED_TYPE_TO_BASE`` gives it, or
+    as the type hint when it gives none.
+    """
+    if base and data_type.is_func and data_type.kwargs and (written := data_type._own_text):  # noqa: SLF001
+        if (base_type := data_type._CONSTRAINED_TYPE_TO_BASE.get(written)) is None:  # noqa: SLF001
+            return type_expr_of(data_type, base=False)
+        return TypeApply(data_type, "base", (TypeLeaf(base_type),), base=True)
+    form: TypeForm = "written"
+    args: tuple[TypeExpr, ...] = ()
+    if not data_type._own_text:  # noqa: SLF001
+        members = data_type.data_types
+        if data_type.is_tuple:
+            count = data_type.tuple_item_count
+            form = "tuple"
+            items = members if count is None else members[:1]
+            args = () if count == 0 else tuple(type_expr_of(item, base=base) for item in items)
+        elif len(members) > 1:
+            form, args = "union", tuple(type_expr_of(member, base=base) for member in members)
+        elif members:
+            form, args = "single", (type_expr_of(members[0], base=base),)
+        elif data_type.enum_member_literals or data_type.literals:
+            form = "literal"
+        elif data_type.reference:
+            form, args = "single", (RefLeaf(data_type),)
+    if data_type not in GENERIC_CONTAINERS:
+        return TypeApply(data_type, form, args, base=base)
+    order = data_type._BASE_TYPE_HINT_CONTAINER_ORDER if base else data_type._TYPE_HINT_CONTAINER_ORDER  # noqa: SLF001
+    for container in order:
+        if (name := _container_name(data_type, container)) is not None:
+            mapping = container in MAPPINGS.slots
+            key = type_expr_of(data_type.dict_key, base=base) if mapping and data_type.dict_key else None
+            given = given_container_of(data_type.given_container, container)
+            return TypeApply(data_type, form, args, name, mapping, key, base, given is not None and given.variadic)
+    return TypeApply(data_type, form, args, base=base)
+
+
+def _hint_null(node: DataType, *, reference: bool = True, member_null: bool | None = None) -> NullSource | None:
+    """Return why the hint of a type writes None: the type's own, its nullable model's, or its members' by their hints.
+
+    The rule is ``rendered_nullability`` with the members answering by their hints (row
+    ``legacy-member-null-from-hint-text``; ``DataType.admits_none`` is the row ``structure``): a union takes the None
+    of a member whose hint strips it under the union's operator, unless a container that the hint writes holds the
+    union. ``member_null`` is that answer of the hint ``_render_apply`` is writing, base hints included; without it
+    the members' hints of ``type_hint`` are merged, when neither the type nor its model gives the None.
+    ``reference`` False leaves the model's None out: the base type of a constrained call names no model, and imports
+    collected without a hint pass that None on as the field's.
+    """
+    core = _nullability_core()
+    return core.rendered_nullability(
+        own=node.is_optional,
+        reference=reference and node.adds_reference_null,
+        member_nulls=_hint_member_nulls(node, core) if member_null is None else (member_null,),
+    )
+
+
+def _hint_member_nulls(node: DataType, core: ModuleType) -> Iterator[bool]:
+    """Yield whether ``type_hint`` merges a None out of its members' hints, for a union that it writes in no container.
+
+    ``type_hint`` writes every container but the tuple, which is no union (``_TYPE_HINT_CONTAINER_ORDER``).
+    """
+    if not node._own_text and node._takes_member_null(core):  # noqa: SLF001
+        yield _merge_union_members(
+            node, tuple(type_expr_of(member, base=False) for member in node.data_types)
+        ).takes_null
+
+
+def render_type_expr(expr: TypeExpr, /) -> str:
+    """Write a type expression, through the rendering hooks of the data types that it holds."""
+    if isinstance(expr, TypeApply):
+        return _render_apply(expr)[0]
+    if isinstance(expr, RefLeaf):
+        node = expr.node
+        return node._get_wrapped_reference_type_hint(cast("Reference", node.reference).short_name)  # noqa: SLF001
+    if (node := expr.node) is None:
+        return expr.code
+    return node.base_type_hint if expr.base else node.type_hint
+
+
+def _render_apply(expr: TypeApply) -> tuple[str, NullSource | None]:
+    """Write what one data type writes: its own text or its form, its container, its quotes, its None or its call.
+
+    Return the text and why the hint writes None (``_hint_null``). The members' None is the one its union merged from
+    their hints: a container that is written keeps it inside, and the name of an alias of None writes it already.
+    """
+    node = expr.node
+    text = node._own_text  # noqa: SLF001
+    member_null = merged_null = False
+    if expr.form == "base":
+        text = render_type_expr(expr.args[0])
+    elif not text:
+        text, member_null, merged_null = _render_form(expr)
+    elif node.reference is not None and text == node.alias:
+        text = node._get_wrapped_alias_type_hint(text)  # noqa: SLF001
+    if (container := expr.container) is not None:
+        if member_null:
+            text = node._optional_hint(text, use_union_operator=node.use_union_operator)  # noqa: SLF001
+        member_null = merged_null = False
+        if expr.mapping:
+            key = STR if expr.key is None else render_type_expr(expr.key)
+            text = subscript_text(container, (key, text or ANY)) if expr.key is not None or text else container
+        elif text:
+            text = subscript_text(container, (text, "...") if expr.variadic else (text,))
+        else:
+            text = container
+    if not expr.base and node._is_forward_reference:  # noqa: SLF001
+        text = stable_repr(text) if '"' in text or "\\" in text else f'"{text}"'
+    null = _hint_null(node, reference=expr.form != "base", member_null=merged_null)
+    if null is not None and (member_null or null != "member") and text != ANY:
+        return node._optional_hint(text, use_union_operator=node.use_union_operator), null  # noqa: SLF001
+    if not expr.base and node.is_func and node.kwargs:
+        return call_text(text, (keyword_argument(k, represent_python_value(v)) for k, v in node.kwargs.items())), null
+    return text, null
+
+
+def _render_form(expr: TypeApply) -> tuple[str, bool, bool]:
+    """Write the form of a data type without text of its own, and whether a union takes the None of its members.
+
+    The last item tells whether the members the union merges hold a None, before an alias of None takes it.
+    """
+    node = expr.node
+    text = ""
+    member_null = merged_null = False
+    match expr.form:
+        case "tuple":
+            tuple_type = SLOT_CLASSES["tuple"].written(standard=node.use_standard_collections)
+            if (count := node.tuple_item_count) is not None:
+                items: Iterable[str] = repeat((render_type_expr(expr.args[0]) or ANY) if expr.args else ANY, count)
+            else:
+                items = (render_type_expr(item) or ANY for item in expr.args)
+            text = subscript_text(tuple_type, items)
+        case "union":
+            text, member_null, merged_null = _render_union(node, expr.args, discriminated=not expr.base)
+        case "single":
+            text = render_type_expr(expr.args[0])
+        case "literal":
+            parts = (
+                [
+                    *(f"{enum_class}.{member}" for enum_class, member in node.enum_member_literals),
+                    *map(stable_repr, node.enum_member_tag_values),
+                ]
+                if node.enum_member_literals
+                else [stable_repr(literal) for literal in node.literals]
+            )
+            text = subscript_text(node._literal_name, parts)  # noqa: SLF001
+    return text, member_null, merged_null
+
+
+def _render_union(node: DataType, members: tuple[TypeExpr, ...], *, discriminated: bool) -> tuple[str, bool, bool]:
+    """Write a union of member hints, each once, and whether it takes the None of its members, which it writes no more.
+
+    A union that keeps its member order compares the hints as written and takes no None from them. The last item tells
+    whether the merged members hold a None, before an alias of None takes it (``_drop_none_after_none_alias``).
+    """
+    if node.preserve_union_member_order:
+        union = _union_core()
+        merged = union.merge_members(union.WrittenMember(hint, hint) for hint in _union_member_hints(members) if hint)
+    else:
+        merged = _merge_union_members(node, members)
+    kept, takes_null = merged.kept, merged.takes_null
+    merged_null = takes_null
+    if node.use_union_operator:
+        kept, takes_null = _drop_none_after_none_alias(members, kept, takes_null=takes_null)
+    if not kept:
+        text = ANY
+    elif len(kept) == 1:
+        text = kept[0]
+    else:
+        text = _union_core().join_union(kept, union_operator=node.use_union_operator)
+        if (memo := PARSE_MEMO.get()) is not None:
+            memo.keep_union_members(NodeKey(id(node)), node, text, kept)
+    if discriminated and (discriminator := node.discriminator):
+        text = node._wrap_discriminator_type_hint(text, discriminator)  # noqa: SLF001
+    return text, takes_null, merged_null
+
+
+def _drop_none_after_none_alias(
+    members: tuple[TypeExpr, ...], kept: tuple[str, ...], *, takes_null: bool
+) -> tuple[tuple[str, ...], bool]:
+    """Drop the None that follows the name of an alias of None, which ``|`` cannot join: the alias is None already.
+
+    The names are those of the members that are such aliases; the None is a member written as ``None``, a second such
+    name, or the None the union takes over from its members, which a union of that name alone writes no more.
+    """
+    names = {render_type_expr(member) for member in members if member.node is not None and member.node.names_none_alias}
+    if not names:
+        return kept, takes_null
+    none_valued = {*names, NONE}
+    if len(kept) > 1 and kept[0] in none_valued and kept[1] in none_valued:
+        kept = (kept[0], *(hint for hint in kept[1:] if hint not in none_valued))
+    return kept, takes_null and not (len(kept) == 1 and kept[0] in names)
+
+
+def _merge_union_members(node: DataType, members: tuple[TypeExpr, ...]) -> MergedMembers[str]:
+    """Merge the hints of the union members, taking the None out of each hint that strips it."""
+    union = _union_core()
+    return union.merge_members(
+        union.WrittenMember(
+            hint,
+            kept := NONE
+            if (null := hint == NONE)
+            else _remove_none_from_union(hint, use_union_operator=node.use_union_operator),
+            null=null,
+            strips_null=kept != hint,
+        )
+        for hint in _union_member_hints(members)
+        if hint
+    )
+
+
+def _union_member_hints(members: tuple[TypeExpr, ...]) -> list[str]:
+    """Return the hints of union members, spreading a member union that renders as a plain union.
+
+    A member's rendering keeps the hints it joins in the parse's memo, or outside a parse in the rendering's own.
+    """
+    if (memo := PARSE_MEMO.get()) is not None:
+        return _spread_union_member_hints(memo, members)
+    with rendering_memo() as memo:
+        return _spread_union_member_hints(memo, members)
+
+
+def _spread_union_member_hints(memo: ParseMemo, members: tuple[TypeExpr, ...]) -> list[str]:
+    hints: list[str] = []
+    for member in members:
+        hint = render_type_expr(member)
+        node = cast("DataType", member.node)
+        if spread := memo.union_members(NodeKey(id(node)), node, hint):
+            hints.extend(spread)
+        else:
+            hints.append(hint)
+    return hints
 
 
 class EmptyDataType(DataType):
@@ -1231,18 +1977,173 @@ class Types(Enum):
     null = auto()
     array = auto()
     any = auto()
+    uuid6 = auto()
+    uuid7 = auto()
+    uuid8 = auto()
+
+
+_object_new = object.__new__
+_object_setattr = object.__setattr__
+_LINKED_FIELDS: Final[frozenset[str]] = frozenset({"data_types", "dict_key", "reference"})
+_ValidLayout: TypeAlias = "tuple[dict[str, Any], tuple[tuple[str, Callable[[], Any]], ...], bool, bool]"
+_CONTEXT_LAYOUTS: dict[type[DataType], _ValidLayout] = {}
+"""The default state, default factories and extra/private kinds of each context class over ``DataType``."""
+
+
+def _valid_layout(context_data_type: type[DataType]) -> _ValidLayout:
+    """Return the state of a validated default object of a context class and its default factories."""
+    prototype = context_data_type()
+    factories = tuple(
+        (name, cast("Callable[[], Any]", field.default_factory))
+        for name, field in context_data_type.model_fields.items()
+        if field.default_factory is not None
+    )
+    return (
+        prototype.__dict__,
+        factories,
+        prototype.__pydantic_extra__ is not None,
+        prototype.__pydantic_private__ is not None,
+    )
+
+
+def _build_valid(cls: type[DataTypeT], layout: _ValidLayout, values: dict[str, Any]) -> DataTypeT:
+    """Build ``cls(**values)`` from values with their validated types, leaving the parts unlinked."""
+    defaults, factories, has_extra, has_private = layout
+    state = defaults.copy()
+    for name, factory in factories:
+        state[name] = factory()
+    state.update(values)
+    data_type = _object_new(cls)
+    _object_setattr(data_type, "__dict__", state)
+    _object_setattr(data_type, "__pydantic_fields_set__", set(values))
+    _object_setattr(data_type, "__pydantic_extra__", {} if has_extra else None)
+    _object_setattr(data_type, "__pydantic_private__", {} if has_private else None)
+    return data_type
+
+
+def _link_parts(data_type: DataType) -> None:
+    """Fold an optional ``Any`` union member of ``data_type`` into ``is_optional`` and link its parts to it."""
+    if len(data_type.data_types) > 1:
+        union = _union_core()
+        plan = union.assemble_union(
+            tuple(
+                union.MemberFacts(is_any=type_.type == ANY, null=type_.is_optional) for type_ in data_type.data_types
+            ),
+            union.CONSTRUCTED,
+        )
+        if plan.rule == "optional-any-to-null":
+            data_type.is_optional = True
+            data_type.data_types = [data_type.data_types[index] for index in plan.members]
+
+    for child in type_children(data_type):
+        if child.reference or child.data_types:
+            child.parent = data_type
+
+    if data_type.reference:
+        add_child(data_type.reference, data_type)
+
+
+def _valid_data_type(cls: type[DataTypeT], **values: Any) -> DataTypeT:
+    """Return what ``cls(**values)`` returns, without validating values that already have their validated types.
+
+    Each call builds a fresh object; classes other than the context classes over ``DataType`` validate as usual.
+    """
+    if (layout := _CONTEXT_LAYOUTS.get(cls)) is None:
+        return cls(**values)
+    data_type = _build_valid(cls, layout, values)
+    if not _LINKED_FIELDS.isdisjoint(values):
+        _link_parts(data_type)
+    return data_type
+
+
+def _valid_import_type(
+    cls: type[DataTypeT],
+    import_: Import,
+    *,
+    strict: bool = False,
+    kwargs: dict[str, Any] | None = None,
+) -> DataTypeT:
+    """Return what ``cls.from_import`` returns for these arguments, without validating valid arguments again."""
+    if (layout := _CONTEXT_LAYOUTS.get(cls)) is None:
+        return cls.from_import(import_, strict=strict, kwargs=kwargs)
+    return _build_valid(
+        cls,
+        layout,
+        {
+            "type": import_.import_,
+            "import_": import_,
+            "is_optional": False,
+            "is_dict": False,
+            "is_list": False,
+            "is_set": False,
+            "is_func": bool(kwargs),
+            "is_custom_type": False,
+            "strict": strict,
+            "kwargs": kwargs,
+        },
+    )
+
+
+@final
+class UntypedValue(NamedTuple):
+    """The type --untyped-value-type writes the untyped values as: its name and the import it needs, if any."""
+
+    name: str
+    import_: Import | None
+
+    @classmethod
+    def from_option(cls, value: str) -> UntypedValue:
+        """Read a value of --untyped-value-type: ``Any``, ``object`` or a dotted import path the models import."""
+        match value:
+            case "Any":
+                return cls(ANY, IMPORT_ANY)
+            case "object":
+                return cls("object", None)
+        import_ = Import.from_full_path(value)
+        return cls(import_.import_, import_)
+
+
+def writes_object_for_untyped_items(use_object_type: bool, untyped_value: UntypedValue | None) -> bool:  # noqa: FBT001
+    """Whether the values and items of objects and arrays without types are ``object``: under --use-object-type.
+
+    --untyped-value-type takes precedence: it gives them the type of every untyped value.
+    """
+    return use_object_type and untyped_value is None
+
+
+def untyped_value_data_type(cls: type[DataTypeT], untyped_value: UntypedValue | None) -> DataTypeT:
+    """Return the type of a value the schema leaves untyped: ``Any``, or under --untyped-value-type that type.
+
+    The type stays ``Any`` for every decision that reads it, as without the option; it writes the name and needs the
+    import of the type the option gives.
+    """
+    data_type = _valid_import_type(cls, IMPORT_ANY)
+    if untyped_value is not None:
+        data_type.import_ = untyped_value.import_
+        data_type.__dict__[_UNTYPED_VALUE_DATA_TYPE_KEY] = untyped_value.name
+    return data_type
+
+
+def written_type_name(data_type: DataType) -> str | None:
+    """Return the name of the type a type without an import writes: its type, or the --untyped-value-type name.
+
+    An untyped value keeps the type ``Any`` for every decision and writes the name the option gives
+    (``untyped_value_data_type``), such as ``object``.
+    """
+    return data_type.__dict__.get(_UNTYPED_VALUE_DATA_TYPE_KEY) or data_type.type
 
 
 @cache
-def _create_context_data_type(  # noqa: PLR0913, PLR0917
+def _create_context_data_type(
     model_name: str,
     base: type[DataType],
     python_version: PythonVersion,
-    use_standard_collections: bool,  # noqa: FBT001
-    use_generic_container: bool,  # noqa: FBT001
-    use_union_operator: bool,  # noqa: FBT001
-    treat_dot_as_module: bool | None,  # noqa: FBT001
-    use_serialize_as_any: bool,  # noqa: FBT001
+    *,
+    use_standard_collections: bool,
+    use_generic_container: bool,
+    use_union_operator: bool,
+    treat_dot_as_module: bool | None,
+    use_serialize_as_any: bool,
 ) -> type[DataType]:
     """Create or reuse a DataType subclass with context-specific defaults.
 
@@ -1262,7 +2163,224 @@ def _create_context_data_type(  # noqa: PLR0913, PLR0917
     from datamodel_code_generator.model import _rebuild_model_with_datamodel_namespace  # noqa: PLC0415
 
     _rebuild_model_with_datamodel_namespace(context_data_type)
+    if base is DataType:
+        _CONTEXT_LAYOUTS[context_data_type] = _valid_layout(context_data_type)
     return context_data_type
+
+
+NUMBER_KEYWORDS: frozenset[str] = _applicability.NUMBER_KEYWORDS
+NUMBER_BOUND_KEYWORDS: frozenset[str] = _applicability.NUMBER_BOUND_KEYWORDS
+LENGTH_KEYWORDS: frozenset[str] = _applicability.LENGTH_KEYWORDS
+STRING_KEYWORDS: frozenset[str] = _applicability.STRING_KEYWORDS
+ARRAY_KEYWORDS: frozenset[str] = _applicability.ARRAY_KEYWORDS
+SEQUENCE_KEYWORDS: frozenset[str] = _applicability.SEQUENCE_KEYWORDS
+TYPE_DEPENDENT_KEYWORDS: frozenset[str] = _applicability.TYPE_DEPENDENT_KEYWORDS
+_CONSTRAINT_OPTION_NAMES: Final[tuple[str, ...]] = tuple(
+    field.name for field in fields(_applicability.ConstraintOptions)
+)
+"""The options of the constraint table, which the type manager holds under the same names."""
+_UNION_PATHS: frozenset[str] = frozenset({"typing.Union", "typing.Optional", UNION, OPTIONAL})
+_QUALIFIER_PATHS: frozenset[str] = frozenset({"typing.Annotated", "typing.Final", IMPORT_ANNOTATED.import_, "Final"})
+_LITERAL_VALUE_TYPE_PATHS: Mapping[type, str] = MappingProxyType({
+    str: "str",
+    bytes: "bytes",
+    int: "int",
+    float: "float",
+    bool: "bool",
+})
+_STANDARD_CLASS_PATHS: Mapping[str, str] = MappingProxyType({
+    "typing.Text": "str",
+    "typing.List": "list",
+    "typing.Tuple": "tuple",
+    "typing.Set": "set",
+    "typing.FrozenSet": "frozenset",
+    "typing.AbstractSet": "frozenset",
+    "collections.abc.Set": "frozenset",
+    "typing.Deque": "collections.deque",
+    **{f"typing.{name}": f"collections.abc.{name}" for name in ("Sized", "Iterable", "Generator", "ByteString")},
+    **{
+        f"{module}.{name}": path
+        for module in ("typing", "collections.abc")
+        for name, path in (
+            ("Sequence", "list"),
+            ("MutableSequence", "list"),
+            ("Collection", "list"),
+            ("MutableSet", "set"),
+        )
+    },
+})
+
+
+def _standard_type_path(path: str, target_version: tuple[int, int]) -> str:
+    """Return the path that classifies a type: unprefixed builtins, typing_extensions as typing, resolved aliases."""
+    path = path.removeprefix("builtins.")
+    if path.startswith("typing_extensions."):
+        from datamodel_code_generator._python_type_import_registry import (  # noqa: PLC0415
+            is_known_python_type_path,
+        )
+
+        if is_known_python_type_path(
+            typing_path := f"typing.{path.removeprefix('typing_extensions.')}", target_version
+        ):
+            path = typing_path
+    return _STANDARD_CLASS_PATHS.get(path, path)
+
+
+def _annotation_base_path(expression: PythonTypeExpr, target_version: tuple[int, int]) -> tuple[PythonTypeExpr, str]:
+    """Return the base of an annotation, the type it subscripts or itself, and the path that classifies that base."""
+    from datamodel_code_generator._python_type_annotation import (  # noqa: PLC0415
+        PythonTypeBoundName,
+        PythonTypeSubscript,
+        iter_python_type_expr_qualified_names,
+        python_type_expr_base_name,
+    )
+
+    base = expression.base if isinstance(expression, PythonTypeSubscript) else expression
+    return base, _standard_type_path(
+        dotted_name(base.import_from, base.import_name)
+        if isinstance(base, PythonTypeBoundName) and base.import_from
+        else next(iter_python_type_expr_qualified_names(base), "") or python_type_expr_base_name(base),
+        target_version,
+    )
+
+
+def _qualified_type_path(expression: PythonTypeExpr, target_version: tuple[int, int]) -> str:
+    """Return the path that classifies the type an annotation names, that of the type Annotated or Final qualifies."""
+    from datamodel_code_generator._python_type_annotation import python_type_expr_arguments  # noqa: PLC0415
+
+    base, path = _annotation_base_path(expression, target_version)
+    if base is expression or path not in _QUALIFIER_PATHS:
+        return path
+    return next(
+        (_qualified_type_path(member, target_version) for member in python_type_expr_arguments(expression)[:1]), path
+    )
+
+
+@cache
+def _import_paths(module: ModuleType) -> frozenset[str]:
+    """Return the import path of every type or name a generator imports module declares (a module import names none)."""
+    return frozenset(
+        _import_path(import_) for import_ in vars(module).values() if isinstance(import_, Import) and import_.from_
+    )
+
+
+def _copied_node(data_type: DataType) -> DataType:
+    """Copy one node of a DataType tree with lists and ``kwargs`` of its own and the private state of the original.
+
+    The copy still holds the original's parent, members and dict key; every other value it shares is immutable or
+    shared on purpose (the Reference, the imports and the bound Python type).
+    """
+    copied = data_type.model_copy()
+    copied.children = []
+    copied.literals = list(data_type.literals)
+    copied.enum_member_literals = list(data_type.enum_member_literals)
+    if (kwargs := data_type.kwargs) is not None:
+        copied.kwargs = deepcopy(kwargs)
+    return copied
+
+
+def _copy_data_type(
+    data_type: DataType,
+    *,
+    register_references: bool = True,
+    link_parents: bool = True,
+    replacements: Mapping[int, DataType] | None = None,
+) -> DataType:
+    """Copy a DataType tree without detaching its model references.
+
+    The copy has no parent; ``link_parents`` makes each nested copy the parent of the copies it holds, and
+    ``register_references`` registers every copy with the reference it names. ``replacements`` gives, by the ``id`` of
+    a node of the tree, the node the copy holds in its place.
+    """
+    if replacements and (replacement := replacements.get(id(data_type))) is not None:
+        return replacement
+    copied = _copied_node(data_type)
+    copied.parent = None
+    copied.data_types = [
+        _copy_data_type(
+            child, register_references=register_references, link_parents=link_parents, replacements=replacements
+        )
+        for child in data_type.data_types
+    ]
+    if (dict_key := data_type.dict_key) is not None:
+        copied.dict_key = _copy_data_type(
+            dict_key, register_references=register_references, link_parents=link_parents, replacements=replacements
+        )
+    if link_parents:
+        link_members(copied)
+    if register_references:
+        copied.register_reference()
+    return copied
+
+
+def _with_type_origin(data_type: DataType, location: SchemaLocation | None) -> DataType:
+    """Record that ``data_type``, and each node it holds that no nested build recorded, is built at ``location``.
+
+    A record a nested build made first is kept, with the nodes beneath it: they came from that build's schema
+    (TYPE_ORIGIN, ``reference.py:type_origin_of``).
+    """
+    if location is None:
+        return data_type
+    pending = [data_type]
+    while pending:
+        if TYPE_ORIGIN_KEY in (node := pending.pop()).__dict__:
+            continue
+        node.__dict__[TYPE_ORIGIN_KEY] = location
+        pending.extend(type_children(node))
+    return data_type
+
+
+def _with_binary_content(data_type: DataType) -> DataType:
+    """Record on ``data_type`` that the parser reads the string it is built for as raw octets (BINARY_CONTENT)."""
+    data_type.__dict__[BINARY_CONTENT_KEY] = True
+    return data_type
+
+
+def _with_json_number(data_type: DataType) -> DataType:
+    """Record on ``data_type`` that the parser builds it for an ``integer`` or ``number`` schema (JSON_NUMBER)."""
+    data_type.__dict__[_JSON_NUMBER_KEY] = True
+    return data_type
+
+
+def _with_enum_literal(data_type: DataType) -> DataType:
+    """Record on ``data_type`` that it is the ``Literal`` of the values of an ``enum`` (ENUM_LITERAL)."""
+    data_type.__dict__[ENUM_LITERAL_KEY] = True
+    return data_type
+
+
+def _with_subtype_ref(data_type: DataType, ref: str) -> DataType:
+    """Record on ``data_type`` the ``$ref`` of the subtype it stands for, which --distribute-allof-over-unions reads."""
+    data_type.__dict__[SUBTYPE_REF_KEY] = ref
+    return data_type
+
+
+def _with_unique_items(data_type: DataType, *, unique_items: bool | None) -> DataType:
+    """Record on ``data_type`` that the schema it is built from declares ``uniqueItems: true`` (UNIQUE_ITEMS)."""
+    if unique_items is True:
+        data_type.__dict__[UNIQUE_ITEMS_KEY] = True
+    return data_type
+
+
+def _is_plain_none(data_type: DataType) -> bool:
+    """Return whether a type is the type None with no members of its own, the None that a union member adds."""
+    return data_type.type == NONE and not data_type.data_types
+
+
+def _value_members(data_type: DataType) -> Iterator[DataType]:
+    """Yield the types a value of a type validates as: each member of its union, through types that write only members.
+
+    The plain None of a union is left out.
+    """
+    if data_type._writes_nothing_of_its_own and data_type.data_types:  # noqa: SLF001
+        for member in data_type.data_types:
+            yield from _value_members(member)
+    elif not _is_plain_none(data_type):
+        yield data_type
+
+
+def _is_value_literal(data_type: DataType) -> bool:
+    """Return whether a type is the ``Literal`` of the values of a const or an enum."""
+    return bool(data_type.literals) and not data_type.type and data_type.import_ is None
 
 
 class DataTypeManager(ABC):
@@ -1275,12 +2393,57 @@ class DataTypeManager(ABC):
         r"^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])\.)*"
         r"([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9\-]{0,61}[A-Za-z0-9])$"
     )
-    CONSTRAINED_TYPE_CONSUMED_KEYS: ClassVar[dict[str, tuple[str, ...]]] = {}
+    omit_redundant_constraints: bool = False
+    read_length_keywords_by_type: bool = False
+    read_msgspec_union_bounds_exactly: bool = False
+    keep_string_keywords_beside_formats: bool = False
+    use_decimal_in_field_forms: bool = False
+    use_encoded_str_for_constrained_base64: bool = False
+    use_msgspec_meta_for_map_keys: bool = False
+    use_strict_str_for_base64: bool = False
+    _UNDECODED_STANDARD_PRIMITIVE_TYPES: ClassVar[frozenset[Types]] = frozenset()
+    """The formats whose class ``--use-standard-primitive-types`` writes and the output cannot decode."""
+    WRITES_ENCODED_STR: ClassVar[bool] = False
+    """Whether the output writes a string decoded from base64 text with its constraints in front of the decoding."""
+    FORMAT_KEYWORD_FORMS: ClassVar[Mapping[str, _applicability.FormatKeywordForm]] = (
+        _applicability.BASE_OUTPUT.format_keyword_forms
+    )
+    """How the output keeps the string keywords beside a format it writes as a class no ``con*`` call constrains."""
+    CONSTRAINED_TYPE_CONSUMED_KEYS: ClassVar[dict[str, tuple[str, ...]]] = dict(
+        _applicability.BASE_OUTPUT.zero_bound_classes
+    )
     SUPPORTS_ANNOTATED_CONSTRAINTS: ClassVar[bool] = False
     ANNOTATED_CONSTRAINTS_CONTEXT: ClassVar[object | None] = None
     DEFAULT_VALUE_DESCRIPTORS: ClassVar[Mapping[tuple[str | None, str], DefaultValueDescriptor]] = MappingProxyType({})
+    STRICT_DEFAULT_VALUE_RECIPES: ClassVar[Mapping[tuple[str | None, str], DefaultValueRecipe]] = MappingProxyType({})
+    """The recipes of the strict types, by import, whose JSON value strict mode refuses as the Python input of a
+    validated default (bytes, date, time and datetime); ``Decimal`` has its recipe in ``DEFAULT_VALUE_DESCRIPTORS``."""
+    CONSTRAINT_KEYWORDS: ClassVar[Mapping[str, frozenset[str]]] = _applicability.BASE_OUTPUT.type_keywords
+    KNOWN_TYPE_IMPORTS: ClassVar[tuple[ModuleType, ...]] = (generator_imports,)
+    NUMBER_VALUE_TYPES: ClassVar[frozenset[str]] = _applicability.BASE_OUTPUT.number_value_types
+    """Known types that a number is a value of, which check the number keywords of a number schema on it."""
+    TARGET_NUMBER_KEYWORDS: ClassVar[Mapping[str, tuple[PydanticConstruct, frozenset[str]]]] = (
+        _applicability.BASE_OUTPUT.target_number_keywords
+    )
+    """Number keywords a type takes once the target version of the output model has a construct, by the type's path."""
+    _TARGET_TYPE_FALLBACKS: ClassVar[Mapping[Types, tuple[PydanticConstruct, Import]]] = MappingProxyType({})
+    """The import a type of the type map takes where the target Pydantic version lacks the construct it needs."""
+    ANNOTATION_UNIONS_TAKE_CONSTRAINTS: ClassVar[bool] = _applicability.BASE_OUTPUT.annotation_unions_take
+    FIXED_TUPLES_TAKE_LENGTH: ClassVar[bool] = _applicability.BASE_OUTPUT.fixed_tuples_take_length
+    LITERALS_TAKE_CONSTRAINTS: ClassVar[bool] = _applicability.BASE_OUTPUT.literals_take
+    REFUSED_LITERAL_TYPES: ClassVar[tuple[type, ...]] = _applicability.BASE_OUTPUT.refused_literal_types
+    MAPPING_CLASS_PATHS: ClassVar[frozenset[str]] = _applicability.BASE_OUTPUT.mapping_classes
+    """The classes, by their classifying path, whose length counts their keys and on which the output checks one."""
+    REGEX_ENGINES: ClassVar[frozenset[str]] = _applicability.BASE_OUTPUT.regex_engines
+    """The regex engines the models compile a schema's ``pattern`` on (``_regex_syntax.read_pattern``)."""
+    _WRITES_CONSTRAINED_TYPES: ClassVar[bool] = _applicability.BASE_OUTPUT.writes_constrained_types
+    """Whether the type manager writes scalar constraints into ``con*`` types (``OutputKeywords``)."""
+    WRITES_UNTYPED_VALUE_TYPE: ClassVar[bool] = True
+    """Whether the output writes the untyped values as the type --untyped-value-type gives; else they stay ``Any``."""
+    type_map: dict[Types, DataType]
+    """The type of each schema type and format, which the type managers of the outputs build."""
 
-    def __init__(  # noqa: PLR0913, PLR0917
+    def __init__(  # noqa: PLR0917
         self,
         python_version: PythonVersion = PythonVersionMin,
         use_standard_collections: bool = False,  # noqa: FBT001, FBT002
@@ -1313,37 +2476,141 @@ class DataTypeManager(ABC):
         self.target_date_class: DateClassType | None = target_date_class
         self.treat_dot_as_module: bool = treat_dot_as_module or False
         self.use_serialize_as_any: bool = use_serialize_as_any
+        self.untyped_value: UntypedValue | None = None
 
         self.data_type: type[DataType] = _create_context_data_type(
             "ContextDataType",
             DataType,
             python_version,
-            use_standard_collections,
-            use_generic_container_types,
-            use_union_operator,
-            treat_dot_as_module,
-            use_serialize_as_any,
+            use_standard_collections=use_standard_collections,
+            use_generic_container=use_generic_container_types,
+            use_union_operator=use_union_operator,
+            treat_dot_as_module=treat_dot_as_module,
+            use_serialize_as_any=use_serialize_as_any,
         )
+
+    def _context_class(self, name: str, base: type[DataType]) -> type[DataType]:
+        """Return the context class ``name`` over ``base`` with the six context options of this manager."""
+        return _create_context_data_type(
+            name,
+            base,
+            self.python_version,
+            use_standard_collections=self.use_standard_collections,
+            use_generic_container=self.use_generic_container_types,
+            use_union_operator=self.use_union_operator,
+            treat_dot_as_module=self.treat_dot_as_module,
+            use_serialize_as_any=self.use_serialize_as_any,
+        )
+
+    def use_untyped_value_type(self, untyped_value_type: str | None) -> None:
+        """Write the untyped values as the type --untyped-value-type gives, unless the output keeps ``Any``.
+
+        The untyped value of the type map, and the values and items of objects and arrays without types, which it
+        gives also under --use-object-type, become that type (``untyped_value_data_type``). The option is set after
+        construction, so a type manager with the constructor of an older release keeps working.
+        """
+        if untyped_value_type is None or not self.WRITES_UNTYPED_VALUE_TYPE:
+            return
+        untyped_value = self.untyped_value = UntypedValue.from_option(untyped_value_type)
+        type_map = self.type_map
+        type_map[Types.any] = untyped_value_data_type(type(type_map[Types.any]), untyped_value)
+        for types, container in ((Types.object, "is_dict"), (Types.array, "is_list")):
+            cls = type(type_map[types])
+            type_map[types] = _valid_data_type(
+                cls, data_types=[untyped_value_data_type(cls, untyped_value)], **{container: True}
+            )
+
+    def use_str_for_formats_msgspec_cannot_decode(self, *, enabled: bool) -> None:
+        """Write ``str`` for each format of ``_UNDECODED_STANDARD_PRIMITIVE_TYPES`` the standard primitive map has.
+
+        Row ``legacy-standard-primitive-types-without-decoder``: the type map keeps the standard library class
+        ``--use-standard-primitive-types`` gives the format (``IPv4Address``, ``Path``), which msgspec has no decoder
+        for. Under ``--use-str-for-formats-msgspec-cannot-decode`` the format is ``str``, as without the option. The
+        option is set after construction, as --untyped-value-type is, so a type manager with the constructor of an
+        older release keeps working.
+        """
+        row: Literal["str-without-decoder", "legacy-standard-primitive-types-without-decoder"] = (
+            "str-without-decoder" if enabled else "legacy-standard-primitive-types-without-decoder"
+        )
+        if row == "legacy-standard-primitive-types-without-decoder":
+            return
+        type_map = self.type_map
+        for types in self._UNDECODED_STANDARD_PRIMITIVE_TYPES:
+            type_map[types] = type_map[Types.string]
+
+    def use_target_pydantic_version(self, target_pydantic_version: TargetPydanticVersion | None) -> None:
+        """Write each type of ``_TARGET_TYPE_FALLBACKS`` whose construct the target Pydantic lacks as its fallback.
+
+        The target is set after construction, as --untyped-value-type is, so a type manager with the constructor of
+        an older release keeps working.
+        """
+        type_map = self.type_map
+        for types, (construct, fallback) in self._TARGET_TYPE_FALLBACKS.items():
+            if not pydantic_target_meets(construct, target_pydantic_version):
+                type_map[types] = _valid_import_type(type(type_map[types]), fallback)
 
     @abstractmethod
     def get_data_type(self, types: Types, **kwargs: Any) -> DataType:
         """Map a Types enum value to a DataType. Must be implemented by subclasses."""
         raise NotImplementedError
 
+    def get_map_key_str_type(self, **kwargs: Any) -> DataType:
+        """Return the string key type of a dict whose keys a ``pattern``, ``minLength`` or ``maxLength`` constrains."""
+        return self.get_data_type(Types.string, **kwargs)
+
+    def constrained_string_member(
+        self, member: DataType, keywords: Mapping[str, Any], **options: Any
+    ) -> DataType | None:
+        """Return the string type that holds ``keywords`` in place of ``member``, or None where it is no plain string.
+
+        A plain string is the type ``get_data_type`` gives a string without keywords; the type that replaces it is the
+        one it gives with them and ``options`` (``use_annotated``, ``target_pydantic_version``), as a dict key holds
+        its ``propertyNames`` lengths.
+        """
+        plain = self.get_data_type(Types.string)
+        if (
+            member.reference is not None
+            or member.data_types
+            or member.kwargs
+            or member.literals
+            or member.python_type is not None
+        ):
+            return None
+        if (member.type, member.strict, member.is_func) != (plain.type, plain.strict, plain.is_func):
+            return None
+        return self.get_data_type(Types.string, **keywords, **options)
+
+    @property
+    def checks_map_key_patterns(self) -> bool:
+        """Whether the key type ``get_map_key_str_type`` gives for a ``pattern`` rejects the keys it does not match."""
+        return False
+
+    def _non_finite_multiple_of(self, types: Types, kwargs: Mapping[str, Any]) -> float | None:  # noqa: ARG002, PLR6301
+        """Return the ``multipleOf`` that ``get_data_type`` leaves out of the type as the backend refuses it, if any."""
+        return None
+
     def get_default_value_descriptor(self, data_type: DataType) -> DefaultValueDescriptor | None:
         """Return this backend's semantic descriptor for an emitted scalar import."""
         if (import_ := data_type.import_) is None:
             return None
-        return self.DEFAULT_VALUE_DESCRIPTORS.get((import_.from_, import_.import_))
+        return self.DEFAULT_VALUE_DESCRIPTORS.get(_import_key(import_))
+
+    def get_strict_default_value_recipe(self, data_type: DataType) -> DefaultValueRecipe | None:
+        """Return the recipe ``STRICT_DEFAULT_VALUE_RECIPES`` gives an emitted strict scalar import."""
+        return (
+            None
+            if (import_ := data_type.import_) is None
+            else self.STRICT_DEFAULT_VALUE_RECIPES.get(_import_key(import_))
+        )
 
     @staticmethod
     def copy_data_type(data_type: DataType) -> DataType:
         """Copy a type-map prototype for caller-owned mutation.
 
         Leaf prototypes (no nested data types, reference, dict key, or parent)
-        take a shallow-copy fast path with fresh mutable containers, which is
-        equivalent to deepcopy because every other shared value is immutable
-        (scalars, enums, and the frozen Import dataclass).
+        take the one-node copy (``_copied_node``) with a list of members of its
+        own, which is equivalent to deepcopy because every other shared value is
+        immutable (scalars, enums, and the frozen Import dataclass).
         """
         if (
             data_type.data_types
@@ -1355,14 +2622,410 @@ class DataTypeManager(ABC):
             for nested_data_type in copied_data_type.all_data_types:
                 nested_data_type.children = []
             return copied_data_type
-        copied_data_type = data_type.model_copy()
+        copied_data_type = _copied_node(data_type)
         copied_data_type.data_types = []
-        copied_data_type.children = []
-        copied_data_type.literals = list(data_type.literals)
-        copied_data_type.enum_member_literals = list(data_type.enum_member_literals)
-        if (kwargs := data_type.kwargs) is not None:
-            copied_data_type.kwargs = deepcopy(kwargs)
         return copied_data_type
+
+    @staticmethod
+    def _shape_constraint_keywords(data_type: DataType, *, counts_keys: bool = False) -> frozenset[str] | None:
+        """Return the keywords a container or a referenced model takes, or None for any other type."""
+        return _applicability.shape_keywords(
+            mapping=data_type in MAPPINGS,
+            sequence=data_type in ARRAYS,
+            reference=bool(data_type.reference),
+            counts_keys=counts_keys,
+        )
+
+    @property
+    def constraint_options(self) -> _applicability.ConstraintOptions:
+        """The options of the constraint table, as the parser sets them on the type manager."""
+        return _applicability.ConstraintOptions(**{name: getattr(self, name) for name in _CONSTRAINT_OPTION_NAMES})
+
+    def format_keyword_form(self, types: Types) -> _applicability.FormatKeywordForm | None:
+        """Return how a string keyword beside the format mapped to ``types`` is kept (``format_keyword_form``)."""
+        return _applicability.format_keyword_form(self.constraint_options, self.FORMAT_KEYWORD_FORMS, types.name)
+
+    def writes_format_as_text(self, types: Types) -> bool:
+        """Return whether ``--keep-string-keywords-beside-formats`` finds the format mapped to ``types`` a ``str``.
+
+        Then a string keyword beside it checks the value the output writes (``all_of_root_keyword_kinds``): the type
+        the format is written as takes the string keywords (``constraint_keywords``).
+        """
+        mapped = self.type_map.get(types)
+        return (
+            self.constraint_options.keep_string_keywords_beside_formats
+            and mapped is not None
+            and mapped.import_ is None
+            and self.constraint_keywords(mapped, self.python_version.version_key) >= _applicability.STRING_KEYWORDS
+        )
+
+    @property
+    def encodes_constrained_base64(self) -> bool:
+        """Whether a field form writes a string decoded from base64 text with its constraints in front of decoding."""
+        return self.WRITES_ENCODED_STR and _applicability.encoded_str_field_form(self.constraint_options)
+
+    @classmethod
+    def constraint_keywords(
+        cls,
+        data_type: DataType,
+        target_version: tuple[int, int],
+        *,
+        number_values: bool = False,
+        target_model_version: TargetPydanticVersion | str | None = None,
+        counts_keys: bool = False,
+    ) -> frozenset[str]:
+        """Return the type-dependent keywords that every member of an emitted type takes in this output model.
+
+        A union takes what every member other than ``None`` takes, as a union annotation does, and the ``Literal`` of a
+        const or an enum takes what every value other than ``None`` takes as an instance of its type, as a ``Literal``
+        annotation does. With ``number_values`` the keywords that a number value of the type meets are returned
+        instead: those a member takes, as a number validates as that member, where the ``Literal`` of a const or an
+        enum with a number value and a type of ``NUMBER_VALUE_TYPES`` take the number keywords, and an explicit
+        ``target_model_version`` adds the ``TARGET_NUMBER_KEYWORDS`` it reaches. A type that names a model takes them
+        all, as the model's own type decides them (row ``legacy-reference-takes-every-keyword`` of
+        ``_constraint_keywords``). With ``counts_keys`` the keywords a value of the type takes as the property counts of
+        a map are returned instead: the lengths where every member counts its keys, a mapping or a mapping class
+        (``_constraint_applicability.key_count_keywords``), which no value of a ``Literal`` does.
+        """
+        return cast(
+            "frozenset[str]",
+            cls._constraint_keywords(
+                data_type,
+                target_version,
+                None,
+                frozenset(),
+                number_values=number_values,
+                target_model_version=target_model_version,
+                counts_keys=counts_keys,
+            ),
+        )
+
+    @classmethod
+    def member_constraint_keywords(
+        cls,
+        data_type: DataType,
+        target_version: tuple[int, int],
+        model_of: Callable[[Reference], _ReferencedModel | None],
+        seen: frozenset[int] = frozenset(),
+    ) -> frozenset[str] | None:
+        """Return the type-dependent keywords the value a union member validates to takes, or None for None.
+
+        These are the keywords of ``constraint_keywords``, where a type that names a model reads the model
+        (``_constraint_keywords`` with ``model_of``).
+        """
+        return cls._constraint_keywords(data_type, target_version, model_of, seen)
+
+    @classmethod
+    def model_value_constraint_keywords(
+        cls,
+        data_type: DataType,
+        target_version: tuple[int, int],
+        model_of: Callable[[Reference], _ReferencedModel | None],
+        seen: frozenset[int] = frozenset(),
+    ) -> frozenset[str] | None:
+        """Return the type-dependent keywords one value of a type takes where every value is the instance of a model.
+
+        A keyword none of them takes fails on every value of the type. Each member of the union the type is, other than
+        None, counts: one that names a type alias stands for its type, read the same way, and one that names another
+        model takes what ``member_constraint_keywords`` gives (an enum whose base is its value type what that type
+        takes; a root model, an object model, a dataclass or a plain enum none), and the length keywords too where its
+        instance has a length (``DataModel.has_length``, the sequence interface of a root model), which Pydantic checks
+        by ``len()``. The answer is None where a value is no instance of a model, whose keywords the field assembly
+        decided, or names a model ``model_of`` does not hold or an alias that names itself again (``seen``). The values
+        of the aliases a member names are read from a stack of their own, so a long chain of aliases takes no call per
+        alias.
+        """
+        keywords: set[str] = set()
+        pending: list[tuple[DataType, frozenset[int]]] = [(data_type, seen)]
+        while pending:
+            current, current_seen = pending.pop()
+            if not (members := tuple(_value_members(current))):
+                return None
+            for member in members:
+                if (
+                    (reference := member.reference) is None
+                    or id(reference) in current_seen
+                    or (model := model_of(reference)) is None
+                    or (model.form == "alias" and not model.fields)
+                ):
+                    return None
+                if model.form != "alias":
+                    keywords.update(cls.member_constraint_keywords(member, target_version, model_of) or ())
+                    if model.has_length:
+                        keywords.update(_applicability.COUNT_KEYWORDS)
+                else:
+                    pending.append((model.fields[0].data_type, current_seen | {id(reference)}))
+        return frozenset(keywords)
+
+    @classmethod
+    def _constraint_keywords(  # noqa: PLR0911
+        cls,
+        data_type: DataType,
+        target_version: tuple[int, int],
+        model_of: Callable[[Reference], _ReferencedModel | None] | None,
+        seen: frozenset[int],
+        *,
+        number_values: bool = False,
+        target_model_version: TargetPydanticVersion | str | None = None,
+        counts_keys: bool = False,
+    ) -> frozenset[str] | None:
+        """Return the keywords of ``constraint_keywords``, reading the model a type names with ``model_of``.
+
+        Without ``model_of`` a type that names a model takes every keyword (row
+        ``legacy-reference-takes-every-keyword``: the L1 field assembly and msgspec read it so), and the answer is
+        never None. With it, the value the type validates to decides: a union takes what every member other than None
+        takes, and the type None, an alias of it and a union of only those give None. A type alias
+        (``DataModel.form``) stands for its type; an enum whose base is its value type (``class E(str, Enum)``, a
+        ``StrEnum``, an ``IntEnum``) takes what that type takes; any other model, a root model, an object model, a
+        dataclass or a plain enum, takes none, as its instance is no value of a keyword's kind. A model ``model_of``
+        does not hold, an alias without a field and an alias the type names again inside itself (``seen``) take them
+        all, as without ``model_of``.
+        """
+        node = data_type
+        if model_of is not None:
+            if (reference := node.reference) is not None:
+                if (model := None if id(reference) in seen else model_of(reference)) is None:
+                    return cls.constraint_keywords(node, target_version)
+                if model.form == "alias":
+                    fields = model.fields
+                    return (
+                        cls._constraint_keywords(fields[0].data_type, target_version, model_of, seen | {id(reference)})
+                        if fields
+                        else cls.constraint_keywords(node, target_version)
+                    )
+                return (
+                    _applicability.NO_KEYWORDS
+                    if (value_base := model.value_base) is None
+                    else cls.type_constraint_keywords(value_base, target_version)
+                )
+            if _is_plain_none(node):
+                return None
+        if (keywords := cls._shape_constraint_keywords(node, counts_keys=counts_keys)) is not None:
+            return keywords
+        if node.data_types:
+            members = [
+                keywords
+                for member in node.data_types
+                if not _is_plain_none(member)
+                and (
+                    keywords := cls._constraint_keywords(
+                        member,
+                        target_version,
+                        model_of,
+                        seen,
+                        number_values=number_values,
+                        target_model_version=target_model_version,
+                        counts_keys=counts_keys,
+                    )
+                )
+                is not None
+            ]
+            return (
+                _applicability.member_keywords(members, number_values=number_values)
+                if members or model_of is None
+                else None
+            )
+        if _is_value_literal(node):
+            if number_values:
+                return _applicability.literal_number_keywords(
+                    literals_take=cls.LITERALS_TAKE_CONSTRAINTS,
+                    has_non_string_value=any(type(value) is not str for value in node.literals),
+                )
+            return cls._literal_keywords(
+                {_LITERAL_VALUE_TYPE_PATHS.get(type(value), "") for value in node.literals if value is not None},
+                target_version,
+                counts_keys=counts_keys,
+            )
+        if node.python_type is None:
+            import_ = node.import_
+            return cls.type_constraint_keywords(
+                _import_path(import_) if import_ and import_.from_ else node.type or "",
+                target_version,
+                number_values=number_values,
+                target_model_version=target_model_version,
+                counts_keys=counts_keys,
+            )
+        return cls._annotation_constraint_keywords(
+            node.python_type.expression,
+            target_version,
+            number_values=number_values,
+            target_model_version=target_model_version,
+            counts_keys=counts_keys,
+        )
+
+    @classmethod
+    def _annotation_constraint_keywords(
+        cls,
+        expression: PythonTypeExpr,
+        target_version: tuple[int, int],
+        *,
+        number_values: bool = False,
+        target_model_version: TargetPydanticVersion | str | None = None,
+        counts_keys: bool = False,
+    ) -> frozenset[str]:
+        """Return the keywords every member of a union takes, or those of the type that Annotated or Final qualifies.
+
+        A ``Literal`` takes the keywords every value other than ``None`` takes as an instance of its type, where a
+        ``bool`` takes none and a nested ``Literal`` contributes its values. With ``number_values`` a union and a
+        ``Literal`` take what one member or value takes, as for ``constraint_keywords``, where a value of a type the
+        generator cannot classify, such as an enum member, takes them all.
+        """
+        from datamodel_code_generator._python_type_annotation import (  # noqa: PLC0415
+            PythonTypeEllipsis,
+            PythonTypeUnion,
+            python_type_expr_arguments,
+            python_type_expr_base_name,
+        )
+
+        base, path = _annotation_base_path(expression, target_version)
+        members = None
+        if isinstance(expression, PythonTypeUnion) or (base is not expression and path in _UNION_PATHS):
+            if not cls.ANNOTATION_UNIONS_TAKE_CONSTRAINTS:
+                return _applicability.NO_KEYWORDS
+            members = tuple(
+                member
+                for member in python_type_expr_arguments(expression)
+                if python_type_expr_base_name(member) != NONE
+            )
+        elif base is not expression and path in _QUALIFIER_PATHS:
+            members = python_type_expr_arguments(expression)[:1]
+        if members is not None:
+            return _applicability.member_keywords(
+                (
+                    cls._annotation_constraint_keywords(
+                        member,
+                        target_version,
+                        number_values=number_values,
+                        target_model_version=target_model_version,
+                        counts_keys=counts_keys,
+                    )
+                    for member in members
+                ),
+                number_values=number_values,
+            )
+        if path == "typing.Literal" and base is not expression:
+            return cls._literal_keywords(
+                set(cls._literal_value_paths(expression)),
+                target_version,
+                number_values=number_values,
+                counts_keys=counts_keys,
+            )
+        if (
+            path == "tuple"
+            and base is not expression
+            and not cls.FIXED_TUPLES_TAKE_LENGTH
+            and not any(isinstance(argument, PythonTypeEllipsis) for argument in python_type_expr_arguments(expression))
+        ):
+            return _applicability.NO_KEYWORDS
+        return cls.type_constraint_keywords(
+            path,
+            target_version,
+            number_values=number_values,
+            target_model_version=target_model_version,
+            counts_keys=counts_keys,
+        )
+
+    @classmethod
+    def _literal_keywords(
+        cls,
+        value_paths: Iterable[str],
+        target_version: tuple[int, int],
+        *,
+        number_values: bool = False,
+        counts_keys: bool = False,
+    ) -> frozenset[str]:
+        """Return the keywords a ``Literal`` takes: those every value takes as an instance of its type at its path.
+
+        A value of a type the generator cannot classify (path ``""``) takes none, or all of them with
+        ``number_values``, where a ``Literal`` takes what one value takes; an output model that checks no keyword on
+        a ``Literal`` takes none. With ``counts_keys`` a value takes the property counts of a map, which none does.
+        """
+        if not cls.LITERALS_TAKE_CONSTRAINTS:
+            return _applicability.NO_KEYWORDS
+        return _applicability.member_keywords(
+            (
+                cls.type_constraint_keywords(
+                    value, target_version, number_values=number_values, counts_keys=counts_keys
+                )
+                if value or not number_values
+                else TYPE_DEPENDENT_KEYWORDS
+                for value in value_paths
+            ),
+            number_values=number_values,
+        )
+
+    @staticmethod
+    def _literal_value_paths(expression: PythonTypeExpr) -> Iterator[str]:
+        """Yield the type path of each value of a ``Literal`` other than ``None``, or ``""`` for an unclassified one."""
+        from datamodel_code_generator._python_type_annotation import (  # noqa: PLC0415
+            PythonTypeLiteralValue,
+            literal_values,
+            python_type_expr_arguments,
+            python_type_expr_base_name,
+        )
+
+        for argument in literal_values(python_type_expr_arguments(expression)):
+            if python_type_expr_base_name(argument) != NONE:
+                yield (
+                    _LITERAL_VALUE_TYPE_PATHS.get(type(argument.value), "")
+                    if isinstance(argument, PythonTypeLiteralValue)
+                    else ""
+                )
+
+    @classmethod
+    def type_constraint_keywords(
+        cls,
+        path: str,
+        target_version: tuple[int, int],
+        *,
+        number_values: bool = False,
+        target_model_version: TargetPydanticVersion | str | None = None,
+        counts_keys: bool = False,
+    ) -> frozenset[str]:
+        """Return the type-dependent keywords a type takes: its table entry, none for a known type, else all of them.
+
+        The table lists the keywords that the output model enforces on a type across its supported versions.
+        A typing alias or an abstract collection takes what the builtin or standard-library class it stands for takes.
+        A known type is a Python builtin or a standard-library type of the import registry that the target has, or a
+        type that the generator itself imports; a type the generator cannot classify keeps the keywords the schema
+        declares. With ``number_values`` a type of ``NUMBER_VALUE_TYPES`` takes the number keywords, and a type of
+        ``TARGET_NUMBER_KEYWORDS`` also those an explicit ``target_model_version`` reaches. With ``counts_keys`` the
+        keywords it takes as the property counts of a map are returned instead (``key_count_keywords``).
+        """
+        path = _standard_type_path(path, target_version)
+        keywords = cls._listed_or_unlisted_keywords(
+            path, target_version, number_values=number_values, target_model_version=target_model_version
+        )
+        return _applicability.key_count_keywords(path, keywords, cls.MAPPING_CLASS_PATHS) if counts_keys else keywords
+
+    @classmethod
+    def _listed_or_unlisted_keywords(
+        cls,
+        path: str,
+        target_version: tuple[int, int],
+        *,
+        number_values: bool,
+        target_model_version: TargetPydanticVersion | str | None,
+    ) -> frozenset[str]:
+        """Return the keywords of a classified path: its table entry, else none for a known type and all for another."""
+        if (
+            keywords := _applicability.listed_type_keywords(
+                path,
+                type_keywords=cls.CONSTRAINT_KEYWORDS,
+                number_value_types=cls.NUMBER_VALUE_TYPES,
+                target_number_keywords=cls.TARGET_NUMBER_KEYWORDS,
+                number_values=number_values,
+                target_model_version=target_model_version,
+            )
+        ) is not None:
+            return keywords
+        if not path or any(path in _import_paths(module) for module in cls.KNOWN_TYPE_IMPORTS):
+            return _applicability.unlisted_type_keywords(known=True)
+        from datamodel_code_generator._python_type_import_registry import (  # noqa: PLC0415
+            is_known_python_type_path,
+        )
+
+        return _applicability.unlisted_type_keywords(known=is_known_python_type_path(path, target_version))
 
     def get_data_type_from_full_path(self, full_path: str, is_custom_type: bool) -> DataType:  # noqa: FBT001
         """Create a DataType from a fully qualified Python path."""

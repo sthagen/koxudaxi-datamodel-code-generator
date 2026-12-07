@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Holder",
+  "type": "object",
+  "properties": {
+    "value": {
+      "$ref": "#/$defs/Kept"
+    },
+    "again": {
+      "$ref": "#/$defs/Kept"
+    },
+    "other": {
+      "$ref": "#/properties/kept"
+    },
+    "kept": {
+      "type": "string"
+    },
+    "moved": {
+      "type": "integer"
+    }
+  },
+  "$defs": {
+    "Kept": {
+      "type": "string"
+    },
+    "Moved": {
+      "type": "integer"
+    }
+  }
+}

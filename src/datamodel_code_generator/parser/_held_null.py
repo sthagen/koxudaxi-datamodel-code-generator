@@ -1,0 +1,62 @@
+"""Omit the None a reference restates of a model that holds null itself (``--omit-redundant-reference-null``, #5081).
+
+A field, item, map value or union member that names a model writes that model's None again (``Name | None``) when the
+schema it references admits null. A model can hold that null as a value of its own when it is a root model or type
+alias whose type admits None, or an enum with a None member; the decision drops the restated None at every type that
+names such a model, so a null parses to the model (``Name(root=None)``). An object model, or an enum without a None
+member, cannot hold null and keeps it. The None a use writes itself (``anyOf: [$ref, null]``, a nullable field) stays:
+only the None marked as the target's (``GenerationStore.mark_target_null``) and the None of a nullable model go.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from datamodel_code_generator._graph_links import type_children
+from datamodel_code_generator._model_keys import model_key_of
+from datamodel_code_generator.parser._phases import DecisionPass
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from datamodel_code_generator.parser._phases import FinalFacts, _DecisionWriter
+    from datamodel_code_generator.types import DataType
+
+__all__ = ["OMIT_HELD_NULL"]
+
+
+def _types(data_type: DataType) -> Iterator[DataType]:
+    """Yield ``data_type`` and every type nested in it (``type_children``), each after the types it holds."""
+    for child in type_children(data_type):
+        yield from _types(child)
+    yield data_type
+
+
+def _omit_held_null(facts: FinalFacts, writer: _DecisionWriter) -> None:
+    """Drop the None of every type of a live model that names a live model holding null.
+
+    Which models hold null is read for every model before the first write, so a root model whose root names a model
+    holding null keeps holding null after its root loses the restated None. The holders are keyed by model key, so a
+    type whose Reference is a deep copy names its holder as the original does (#5824).
+    """
+    holders = {model_key_of(model.reference) for model in facts.live_models if model.holds_null}
+    if not holders:
+        return
+    for model in facts.live_models:
+        for field in model.fields:
+            if data_types := [
+                data_type
+                for data_type in _types(field.data_type)
+                if (reference := data_type.reference) is not None and model_key_of(reference) in holders
+            ]:
+                writer.drop_held_null(model, field, data_types)
+
+
+OMIT_HELD_NULL = DecisionPass(
+    {
+        "name": "omit_held_null",
+        "issue": "#5081",
+    },
+    _omit_held_null,
+    when=lambda parser: parser.omit_redundant_reference_null,
+)

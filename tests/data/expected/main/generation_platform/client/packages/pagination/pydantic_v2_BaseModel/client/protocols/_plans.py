@@ -10,7 +10,17 @@ from typing import Final
 
 import models
 
-from .. import _operations
+from .._operations import (
+    OPERATION_0,
+    OPERATION_1,
+    OPERATION_2,
+    OPERATION_3,
+    OPERATION_4,
+    OPERATION_5,
+    OPERATION_6,
+    OPERATION_7,
+    OPERATION_8,
+)
 from .._runtime.protocols.pagination import CursorPlan, PaginationPlan
 from .._runtime.protocols.records import (
     BodySelector,
@@ -110,119 +120,177 @@ def _items_10(
 PLAN_0: Final[PaginationPlan[models.User, ListUsersResponse]] = PaginationPlan(
     helper_id='users.all',
     operation=OperationRef(pointer='/paths/~1users/get'),
-    call=_operations.OPERATION_0,
+    call=OPERATION_0,
     items=_items_0,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/next_cursor'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, end_null=True),
-    fingerprint='91d909071377fe97c911b9a407738f6e3fb9f1dafd6c910717c3f48f20f9106b',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/next_cursor'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        end_null=True,
+    ),
+    fingerprint='48c19505418e0026032b23aee8bc5fa1b775efd7a44b8f6743f8772bdaf65bbe',
 )
 
 
 PLAN_1: Final[PaginationPlan[models.User, ListUsersResponse]] = PaginationPlan(
     helper_id='users.by_header',
     operation=OperationRef(pointer='/paths/~1users/get'),
-    call=_operations.OPERATION_0,
+    call=OPERATION_0,
     items=_items_1,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=HeaderSelector(name='x-next'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, end_values=('done',), empty_string_ends=True),
-    fingerprint='769ed0e43b43c5457dc626c4383099feafb8d01db26b88d03c0e8a55ba77e087',
+    continuation=CursorPlan(
+        read=HeaderSelector(name='x-next'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        end_values=('done',),
+        empty_string_ends=True,
+    ),
+    fingerprint='3dacf44f3fa617363a5b376fed7086e041821ecc833d573125b51dbce230726f',
 )
 
 
 PLAN_2: Final[PaginationPlan[models.User, SearchUsersResponse]] = PaginationPlan(
     helper_id='users.search',
     operation=OperationRef(pointer='/paths/~1users~1search/post'),
-    call=_operations.OPERATION_1,
+    call=OPERATION_1,
     items=_items_2,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/next_cursor'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, end_null=True, empty_string_ends=True),
-    fingerprint='65595f6ca7ac1b04c0b10bb691ce065e351290bc3039f937ec35ce7cac60a3a1',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/next_cursor'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        end_null=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='4c2d10a6c664a2787a6efb3cfe353b2cf1e731c17b04df6ed641502b48821c8d',
 )
 
 
 PLAN_3: Final[PaginationPlan[models.User, ListLooseResponse]] = PaginationPlan(
     helper_id='loose.all',
     operation=OperationRef(pointer='/paths/~1loose/get'),
-    call=_operations.OPERATION_2,
+    call=OPERATION_2,
     items=_items_3,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/next'), write=ParameterTarget(location='query', name='cursor'), end_null=True),
-    fingerprint='d38978debac63fed20f9abab8088923dc6fde6398de6336cbb35f440513a09c7',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/next'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_null=True,
+    ),
+    fingerprint='a17fa184d5c7b5ac9b885750eec23e48367b7085cb9caf6f5420e45d60aa5424',
 )
 
 
 PLAN_4: Final[PaginationPlan[models.User, ListLooseResponse]] = PaginationPlan(
     helper_id='loose.tokens',
     operation=OperationRef(pointer='/paths/~1loose/get'),
-    call=_operations.OPERATION_2,
+    call=OPERATION_2,
     items=_items_4,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/token'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, empty_string_ends=True),
-    fingerprint='be578bf73093513a0a17a8c912085e7bb1e80c98fac9b7ec5e9cb26646b3cd56',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/token'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='5e219146c3ae9011d3bb0d375dcf671d2fb22d6b03e88ad8b9c7f00fbd79b8e7',
 )
 
 
 PLAN_5: Final[PaginationPlan[models.User, ListNestedResponse]] = PaginationPlan(
     helper_id='nested.all',
     operation=OperationRef(pointer='/paths/~1nested/get'),
-    call=_operations.OPERATION_3,
+    call=OPERATION_3,
     items=_items_5,
     items_selector=BodySelector(pointer='/result/items'),
-    continuation=CursorPlan(read=BodySelector(pointer='/result/next'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, empty_string_ends=True),
-    fingerprint='9d1cebbd698bdb13ed817da41b59c6cbe5ec283dbe22f410fb26819050026e57',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/result/next'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='87ee6adaee6b8f135ee510553c1218e4b1fb095df55166747a6e9f91cc9f5a64',
 )
 
 
 PLAN_6: Final[PaginationPlan[models.Label, ListLabelsResponse]] = PaginationPlan(
     helper_id='labels.all',
     operation=OperationRef(pointer='/paths/~1labels/get'),
-    call=_operations.OPERATION_4,
+    call=OPERATION_4,
     items=_items_6,
     items_selector=BodySelector(pointer=''),
-    continuation=CursorPlan(read=HeaderSelector(name='X-Next'), write=ParameterTarget(location='query', name='after'), end_missing=True, empty_string_ends=True),
-    fingerprint='3e61c2def4c8f9ad62ca3d73ab7144a94b5efcebbeee196b5acd49043a3928fc',
+    continuation=CursorPlan(
+        read=HeaderSelector(name='X-Next'),
+        write=ParameterTarget(location='query', name='after'),
+        end_missing=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='531718ad70e29e2495a3a6254e3f6342b4268796e9a5198599ead5c2bc6ceb41',
 )
 
 
 PLAN_7: Final[PaginationPlan[models.Label, ListLabelSetsResponse]] = PaginationPlan(
     helper_id='labels.sets',
     operation=OperationRef(pointer='/paths/~1label-sets/get'),
-    call=_operations.OPERATION_5,
+    call=OPERATION_5,
     items=_items_7,
     items_selector=BodySelector(pointer=''),
-    continuation=CursorPlan(read=HeaderSelector(name='X-Next'), write=ParameterTarget(location='query', name='after'), end_missing=True, empty_string_ends=True),
-    fingerprint='2d9008136392c96bba87c0cf6b861b2437c8a8d43ae5405afabaebf7cf4efb6c',
+    continuation=CursorPlan(
+        read=HeaderSelector(name='X-Next'),
+        write=ParameterTarget(location='query', name='after'),
+        end_missing=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='93fc6b5c89dc219291c4620c2d38eae9890d2a6c438c9ff1a94ffefc0f32b05c',
 )
 
 
 PLAN_8: Final[PaginationPlan[models.User, ListArchiveResponse]] = PaginationPlan(
     helper_id='archive.all',
     operation=OperationRef(pointer='/paths/~1archive~1{cursor}/get'),
-    call=_operations.OPERATION_6,
+    call=OPERATION_6,
     items=_items_8,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/next_cursor'), write=ParameterTarget(location='path', name='cursor'), end_missing=True, end_null=True, empty_string_ends=True),
-    fingerprint='51703a613464892764ce03e5705b887438f72fbad53995f13229479afb24f355',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/next_cursor'),
+        write=ParameterTarget(location='path', name='cursor'),
+        end_missing=True,
+        end_null=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='fc4ca1193a13a9f0c7ba717c7efc3679dc1c26bcfb6fd87a6124937e727ba5bd',
 )
 
 
 PLAN_9: Final[PaginationPlan[models.User, ListStatusesResponse]] = PaginationPlan(
     helper_id='statuses.all',
     operation=OperationRef(pointer='/paths/~1statuses/get'),
-    call=_operations.OPERATION_7,
+    call=OPERATION_7,
     items=_items_9,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=StatusSelector(), write=ParameterTarget(location='query', name='code'), end_values=(200,), empty_string_ends=True),
-    fingerprint='781147dd29c75abe5cca61b6f494f8b5ed02ce15ca782ec7424c6c3a5b16b831',
+    continuation=CursorPlan(
+        read=StatusSelector(),
+        write=ParameterTarget(location='query', name='code'),
+        end_values=(200,),
+        empty_string_ends=True,
+    ),
+    fingerprint='20f83433c7b63aab555e0a7d7b8d6350f9941fc30a3486602fe1db50b762403c',
 )
 
 
 PLAN_10: Final[PaginationPlan[models.User, ListSecureUsersResponse]] = PaginationPlan(
     helper_id='secure.users',
     operation=OperationRef(pointer='/paths/~1secure~1users/get'),
-    call=_operations.OPERATION_8,
+    call=OPERATION_8,
     items=_items_10,
     items_selector=BodySelector(pointer='/data'),
-    continuation=CursorPlan(read=BodySelector(pointer='/next_cursor'), write=ParameterTarget(location='query', name='cursor'), end_missing=True, end_null=True, empty_string_ends=True),
-    fingerprint='37bd4f45d507a7c1b0efcb0744390f1f500464399f22e5b627792389e99d267a',
+    continuation=CursorPlan(
+        read=BodySelector(pointer='/next_cursor'),
+        write=ParameterTarget(location='query', name='cursor'),
+        end_missing=True,
+        end_null=True,
+        empty_string_ends=True,
+    ),
+    fingerprint='83746b65c96ec17cdafe535dcd10f50365266963cf488a63264a6a16fa02c472',
 )

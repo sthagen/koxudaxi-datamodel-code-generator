@@ -71,7 +71,7 @@
         "/paths/~1health/get": "health_check"
       },
       "server_router_names": {
-        "untagged": "misc"
+        "default": "misc"
       },
       "server_parameter_names": {
         "/paths/~1files~1{file.name}~1{dcg_p0}/get": {
@@ -79,6 +79,13 @@
         }
       }
     },
+    "package_snapshots": [],
+    "readme": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "names-default": {
+    "input": "naming-default.yaml",
     "package_snapshots": [],
     "readme": [
       "pydantic_v2.BaseModel"
@@ -122,7 +129,42 @@
     "input": "repeat-32.yaml"
   },
   "media-errors": {
-    "input": "media-errors.yaml"
+    "input": "media-errors.yaml",
+    "backends": [
+      "pydantic_v2.BaseModel",
+      "pydantic_v2.dataclass"
+    ]
+  },
+  "applied-config": {
+    "input": "applied-config.yaml",
+    "backends": [
+      "pydantic_v2.BaseModel",
+      "pydantic_v2.dataclass"
+    ],
+    "model": {
+      "allow_population_by_field_name": true,
+      "extra_template_data": {
+        "Person": {"config": {"populate_by_name": false, "validate_by_name": false}}
+      }
+    },
+    "package_snapshots": [
+      "pydantic_v2.dataclass"
+    ]
+  },
+  "media-kept": {
+    "input": "media-errors.yaml",
+    "backends": [
+      "pydantic_v2.BaseModel",
+      "pydantic_v2.dataclass"
+    ],
+    "model": {
+      "extra_fields": "allow",
+      "openapi_include_paths": [
+        "/absorbing-kept",
+        "/absorbing-kept-parts",
+        "/absorbing-kept-wrapped"
+      ]
+    }
   },
   "parameter-errors": {
     "input": "parameter-errors.yaml",
@@ -143,6 +185,11 @@
       },
       "server_body_modes": {
         "/paths/~1pets/delete": "request"
+      },
+      "server_router_names": {
+        "tag:pets": "animals",
+        "tag:Pets": "other",
+        "untagged": "misc"
       }
     }
   },
@@ -181,6 +228,13 @@
     },
     "package_snapshots": []
   },
+  "containers": {
+    "input": "containers.yaml",
+    "model": {
+      "use_x_python_type_as_written": true,
+      "collapse_root_models": true
+    }
+  },
   "unbound": {
     "input": "unbound.yaml",
     "model": {
@@ -198,13 +252,59 @@
   "codec-errors": {
     "input": "codec-errors.yaml"
   },
+  "binary-text": {
+    "input": "binary-text.yaml",
+    "config": {
+      "server_body_mode": "request"
+    }
+  },
+  "binary-allowed": {
+    "input": "binary-allowed.yaml",
+    "model": {
+      "type_mappings": [
+        "string+byte=binary"
+      ]
+    }
+  },
+  "binary-mapped": {
+    "input": "binary-mapped.yaml",
+    "model": {
+      "type_mappings": [
+        "password=binary",
+        "string+byte=binary"
+      ]
+    }
+  },
   "cookie-names": {
     "input": "cookie-names.yaml"
+  },
+  "header-names": {
+    "input": "header-names.yaml"
+  },
+  "required-body-errors": {
+    "input": "required-body-errors.yaml"
   },
   "native": {
     "input": "native.yaml",
     "backends": [
       "pydantic_v2.BaseModel",
+      "pydantic_v2.dataclass"
+    ],
+    "package_snapshots": []
+  },
+  "native-merged-null": {
+    "input": "native.yaml",
+    "model": {
+      "reuse_model": true,
+      "collapse_reuse_models": true
+    },
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "required-alias-order": {
+    "input": "required-alias-order.yaml",
+    "backends": [
       "pydantic_v2.dataclass"
     ],
     "package_snapshots": []
@@ -220,6 +320,7 @@
         ]
       },
       "use_missing_sentinel": true,
+      "target_pydantic_version": "2.14",
       "field_include_all_keys": true
     },
     "package_snapshots": []
@@ -258,6 +359,9 @@
       "collapse_root_models": true
     }
   },
+  "empty-body": {
+    "input": "empty-body.yaml"
+  },
   "argument-errors": {
     "input": "argument-errors.yaml",
     "model": {
@@ -293,6 +397,31 @@
   "security-errors": {
     "input": "security-errors.yaml"
   },
+  "auth-parameters": {
+    "input": "auth-parameters.yaml"
+  },
+  "security-roles": {
+    "input": "auth-roles.yaml"
+  },
+  "parameter-ref-loop-30": {
+    "input": "parameter-ref-loop-30.yaml"
+  },
+  "security-roles-30": {
+    "input": "auth-roles-30.yaml"
+  },
+  "version-per-document": {
+    "input": "version-per-document.yaml",
+    "files": ["version-per-document-parameters.yaml"],
+    "model": {"read_schema_version_per_document": true}
+  },
+  "version-per-document-root": {
+    "input": "version-per-document.yaml",
+    "files": ["version-per-document-parameters.yaml"]
+  },
+  "security-roles-read-as-30": {
+    "input": "auth-roles.yaml",
+    "model": {"schema_version": "3.0"}
+  },
   "references": {
     "input": "references.yaml",
     "files": [
@@ -319,6 +448,59 @@
   },
   "reference-errors": {
     "input": "reference-errors.yaml"
+  },
+  "pointer-references": {
+    "input": "pointer-references.yaml"
+  },
+  "served-self-names": {
+    "input": "served-self-names.yaml"
+  },
+  "served-root-id": {
+    "input": "served-root-id.yaml",
+    "files": [
+      "served-root-id-pet.json"
+    ]
+  },
+  "served-ids-30": {
+    "input": "served-ids-30.yaml",
+    "model": {
+      "allow_remote_refs": false
+    }
+  },
+  "served-embedded-id": {
+    "input": "served-embedded-id.yaml",
+    "files": [
+      "served-embedded-id-pet.json"
+    ]
+  },
+  "served-same-root-id": {
+    "input": "served-same-root-id.yaml",
+    "files": [
+      "served-same-root-id-v1.json",
+      "served-same-root-id-v2.json"
+    ]
+  },
+  "served-relative-root-id": {
+    "input": "served-relative-root-id.yaml",
+    "files": [
+      "served-relative-root-id-pet.json"
+    ]
+  },
+  "served-inline-id": {
+    "input": "served-inline-id.yaml"
+  },
+  "served-held-by-path-item": {
+    "input": "openapi/anchor_object_documents/held_by_path_item/api.yaml",
+    "files": [
+      "openapi/anchor_object_documents/held_by_path_item/path_item.yaml",
+      "openapi/anchor_object_documents/held_by_path_item/parameter.yaml"
+    ]
+  },
+  "served-id-after-pointer": {
+    "input": "openapi/anchor_object_documents/held_after_pointer/id_api.yaml",
+    "files": [
+      "openapi/anchor_object_documents/held_after_pointer/id_parameter.yaml"
+    ]
   },
   "link-errors": {
     "input": "link-errors.yaml",
@@ -423,5 +605,68 @@
         "date": ".local"
       }
     }
+  },
+  "response-keys": {
+    "input": "response-keys.yaml",
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "querystring-nameless": {
+    "input": "querystring-nameless.yaml",
+    "config": {
+      "server_parameter_names": {
+        "/paths/~1search/get": {
+          "querystring:": "q"
+        }
+      }
+    },
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "serialize-as-any-aliases": {
+    "input": "serialize-as-any-aliases.yaml",
+    "model": {
+      "use_serialize_as_any": true,
+      "use_type_alias": true
+    }
+  },
+  "text-bound-types-errors": {
+    "input": "text-bound-types-errors.yaml"
+  },
+  "parts-bound-types-errors": {
+    "input": "parts-bound-types-errors.yaml"
+  },
+  "nullable-parameters": {
+    "input": "server-nullable-parameters.yaml",
+    "model": {
+      "strict_nullable": true
+    },
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "nullable-parameters-31": {
+    "input": "server-nullable-parameters-31.yaml",
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "bool-before-float-union": {
+    "input": "../client/bool-before-float-union.yaml",
+    "model": {
+      "strict_nullable": true,
+      "order_bool_before_float_union_members": true
+    },
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
+  },
+  "container-item-nulls": {
+    "input": "container-item-nulls.yaml",
+    "package_snapshots": [
+      "pydantic_v2.BaseModel"
+    ]
   }
 }

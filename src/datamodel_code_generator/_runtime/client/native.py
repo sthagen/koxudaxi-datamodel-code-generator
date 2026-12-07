@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Iterator
 from contextlib import suppress
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
 
 import httpx2
+from typing_extensions import override
 
-from .errors import APIConnectionError, APITimeoutError, DecodeError
-from .logical import Delivery
+from .errors import APIConnectionError, APITimeoutError, ConfigurationError, response_failure
+from .options import DEFAULT_TIMEOUT
+from .retry import Delivery
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterable, Iterator
+    from collections.abc import Collection
 
+    from .errors import DecodeError
     from .responses import ResponseInfo
     from .timing import ResolvedTimeoutOptions
+
+ChunksT = TypeVar("ChunksT")
+_UnsentReason: TypeAlias = Literal["connect_error", "connect_timeout", "pool_timeout"]
 
 
 def native_timeout(phases: ResolvedTimeoutOptions) -> dict[str, float | None]:
@@ -22,13 +29,28 @@ def native_timeout(phases: ResolvedTimeoutOptions) -> dict[str, float | None]:
     return {"connect": phases.connect, "read": phases.read, "write": phases.write, "pool": phases.pool}
 
 
-def delivery(error: BaseException, *, send_started: bool, response_started: bool = False) -> Delivery:
+def native_phases(phases: ResolvedTimeoutOptions) -> httpx2.Timeout:
+    """Return resolved phases as an HTTPX2 timeout, which a native client or a call's options take."""
+    return httpx2.Timeout(**native_timeout(phases))
+
+
+def _unsent(error: BaseException | None) -> _UnsentReason | None:
+    """Return the retry reason of a native failure that leaves its request unsent, or None for any other failure.
+
+    Only a failure to connect, or to take a connection from the pool, proves that nothing was sent.
+    """
+    if isinstance(error, httpx2.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(error, httpx2.PoolTimeout):
+        return "pool_timeout"
+    return "connect_error" if isinstance(error, httpx2.ConnectError) else None
+
+
+def delivery(error: BaseException, *, response_started: bool = False) -> Delivery:
     """Classify how far a failed send got, only by the public send boundary and native exception class."""
     if response_started:
         return Delivery.RESPONSE_STARTED
-    if not send_started or isinstance(error, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)):
-        return Delivery.NOT_SENT
-    return Delivery.MAYBE_SENT
+    return Delivery.MAYBE_SENT if _unsent(error) is None else Delivery.NOT_SENT
 
 
 def native_error(error: Exception) -> APIConnectionError:
@@ -38,48 +60,55 @@ def native_error(error: Exception) -> APIConnectionError:
     return APIConnectionError(cause=error)
 
 
-def transport_retry_reason(
-    error: APIConnectionError,
-) -> Literal["connect_error", "connect_timeout", "pool_timeout"] | None:
+def transport_retry_reason(error: APIConnectionError) -> _UnsentReason | None:
     """Only the native connection trio can be candidates for a transport retry."""
-    cause = error.cause
-    if isinstance(cause, httpx2.ConnectTimeout):
-        return "connect_timeout"
-    if isinstance(cause, httpx2.PoolTimeout):
-        return "pool_timeout"
-    return "connect_error" if isinstance(cause, httpx2.ConnectError) else None
+    return _unsent(error.cause)
 
 
 def request_fields(request: httpx2.Request) -> list[tuple[str, str]]:
-    """Return a native request's header fields in the case they are sent, decoded as the SDK encoded them."""
-    return [(name.decode(), value.decode()) for name, value in request.headers.raw]
+    """Return a native request's header fields in the case they are sent, decoded as the SDK encoded them.
+
+    The SDK writes ASCII only; a byte an Auth or an event hook added reads as its Latin-1 character.
+    """
+    return [(name.decode("latin-1"), value.decode("latin-1")) for name, value in request.headers.raw]
 
 
-def wire_fields(fields: Iterable[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
-    """Encode header fields as UTF-8, so non-ASCII values are sent as they are given."""
-    return [(name.encode(), value.encode()) for name, value in fields]
+def wire_fields(fields: Collection[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
+    """Encode header fields as ASCII, refusing any other text before it is sent, with the header as the field path.
+
+    The error keeps no value.
+    """
+    try:
+        return [(name.encode("ascii"), value.encode("ascii")) for name, value in fields]
+    except UnicodeEncodeError as error:
+        unsent = next(name for name, value in fields if error.object in {name, value})
+        raise ConfigurationError(field_path=("headers", unsent), reason="invalid_value") from None
 
 
 def _malformed(error: httpx2.DecodingError, info: ResponseInfo, operation_id: str | None) -> DecodeError:
-    return DecodeError(reason="malformed_coding", operation_id=operation_id, info=info, cause=error)
+    return response_failure(info, "malformed_coding", cause=error, operation_id=operation_id)
 
 
-class _Held(httpx2.SyncByteStream):
-    """Raw chunks of a response that HTTPX2 decodes, leaving the response's close to the SDK."""
+class _Chunks(Generic[ChunksT]):
+    """The chunks a held stream yields."""
 
-    def __init__(self, chunks: Iterator[bytes]) -> None:
+    def __init__(self, chunks: ChunksT) -> None:
+        super().__init__()
         self._chunks = chunks
 
+
+class _Held(_Chunks[Iterator[bytes]], httpx2.SyncByteStream):
+    """Raw chunks of a response that HTTPX2 decodes, leaving the response's close to the SDK."""
+
+    @override
     def __iter__(self) -> Iterator[bytes]:
         return self._chunks
 
 
-class _AsyncHeld(httpx2.AsyncByteStream):
+class _AsyncHeld(_Chunks[AsyncIterator[bytes]], httpx2.AsyncByteStream):
     """Raw asynchronous chunks of a response that HTTPX2 decodes, leaving the response's close to the SDK."""
 
-    def __init__(self, chunks: AsyncIterator[bytes]) -> None:
-        self._chunks = chunks
-
+    @override
     def __aiter__(self) -> AsyncIterator[bytes]:
         return self._chunks
 
@@ -153,10 +182,10 @@ async def async_response_bytes(response: httpx2.Response, *, decoded: bool = Fal
 
 
 def native_client() -> httpx2.Client:
-    """Create an SDK-owned HTTPX2 client: HTTPX2's defaults, with a 600 second timeout and 5 seconds to connect."""
-    return httpx2.Client(timeout=httpx2.Timeout(600.0, connect=5.0))
+    """Create an SDK-owned HTTPX2 client: HTTPX2's defaults, with the phase timeouts a client's settings start from."""
+    return httpx2.Client(timeout=native_phases(DEFAULT_TIMEOUT))
 
 
 def native_async_client() -> httpx2.AsyncClient:
     """Create an SDK-owned asyncio HTTPX2 client as `native_client` creates a synchronous one."""
-    return httpx2.AsyncClient(timeout=httpx2.Timeout(600.0, connect=5.0))
+    return httpx2.AsyncClient(timeout=native_phases(DEFAULT_TIMEOUT))

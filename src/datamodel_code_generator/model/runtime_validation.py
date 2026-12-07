@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias
+from copy import copy
+from dataclasses import field
+from functools import partial
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, cast
+
+from typing_extensions import Sentinel
+
+from datamodel_code_generator._python_syntax import holds_lone_surrogate
+from datamodel_code_generator._records import mutable_record, record
+from datamodel_code_generator._regex_syntax import pattern_engine, selects_python_engine
+from datamodel_code_generator._requirements import pydantic_target_meets
+from datamodel_code_generator.python_literal import stable_repr
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from datamodel_code_generator._regex_syntax import PatternEngine
+    from datamodel_code_generator.enums import TargetPydanticVersion
     from datamodel_code_generator.types import DataType
+
+
+class _AliasModel(Protocol):
+    """The members of a type-alias model (``IS_ALIAS``) that its pattern engine depends on."""
+
+    extra_template_data: dict[str, Any]
+    fields: list[Any]
+
 
 InputNames: TypeAlias = tuple[str, ...]
 InputNameGroups: TypeAlias = tuple[InputNames, ...]
@@ -32,11 +54,11 @@ UniqueItemsPathStep: TypeAlias = (
     | None
 )
 UniqueItemsPath: TypeAlias = tuple[UniqueItemsPathStep, ...]
-_INTERNAL_SCHEMA_RUNTIME_VALIDATION_TOKEN = object()
+_INTERNAL_SCHEMA_RUNTIME_VALIDATION_TOKEN = Sentinel("_INTERNAL_SCHEMA_RUNTIME_VALIDATION_TOKEN")
 _INTERNAL_SCHEMA_RUNTIME_VALIDATION_ERROR = "internal schema runtime validation must be created by the parser"
 
 
-@dataclass(frozen=True)
+@record(slots=False)
 class PatternPropertiesRule:
     """Runtime rule for JSON Schema patternProperties."""
 
@@ -54,6 +76,75 @@ class PatternPropertiesRule:
             return data_types
         return (*data_types, self.additional_property_type)
 
+    @property
+    def python_regex_types(self) -> tuple[int, ...]:
+        """Return the positions in ``data_types`` whose patterns need the ``python-re`` engine of an adapter.
+
+        A pattern of a type the rule names is checked by the adapter the helper builds for it, which has no model
+        config; the adapter row of ``pattern_engine`` decides there (a model's row keeps the default engine for a
+        verbose pattern that Rust accepts), over the patterns of the type (``selects_python_engine``). A type alias has
+        no config either, so the string patterns of the aliases a type names count as its own.
+        """
+        return tuple(
+            index
+            for index, data_type in enumerate(self.data_types)
+            if selects_python_engine(_adapter_pattern_engines(data_type, set()))
+        )
+
+
+def alias_keeps_string_pattern(pattern: str, target: TargetPydanticVersion | None) -> bool:
+    """Return whether a type alias keeps ``pattern`` a string, so that the models that use the alias select its engine.
+
+    A target that predates compiled patterns keeps every pattern a string, and no target compiles one that holds a
+    lone surrogate (``holds_lone_surrogate``); a later target compiles every other pattern that needs Python's engine.
+    """
+    return not pydantic_target_meets("pydantic.compiled_pattern", target) or holds_lone_surrogate(pattern)
+
+
+def _counts_every_pattern(_pattern: str) -> bool:
+    """Count every pattern: those outside the body of a type alias."""
+    return True
+
+
+def _counted_engine(engine: PatternEngine | None, pattern: str, counts: Callable[[str], bool]) -> PatternEngine | None:
+    """Return ``engine``, what a string pattern asks of the config or adapter that builds it, where it counts.
+
+    A pattern ``counts`` leaves out asks for no engine, but still runs on the engine of that config or adapter: one
+    that the default engine runs as written counts.
+    """
+    return engine if engine is not None and (counts(pattern) or engine == "default") else None
+
+
+def alias_pattern_counter(alias: _AliasModel) -> Callable[[str], bool]:
+    """Return the test that counts the string patterns a type alias keeps strings (``alias_keeps_string_pattern``)."""
+    return partial(alias_keeps_string_pattern, target=alias.extra_template_data.get("target_pydantic_version"))
+
+
+def _adapter_pattern_engines(
+    data_type: DataType, visited: set[int], counts: Callable[[str], bool] = _counts_every_pattern
+) -> Iterator[PatternEngine | None]:
+    """Yield what each pattern of ``data_type``, and each string pattern of an alias it names, asks of ``python-re``.
+
+    ``counts`` selects the patterns that ask for an engine: those an alias keeps strings
+    (``alias_keeps_string_pattern``) inside the body of an alias (``_counted_engine``).
+    """
+    for nested in data_type.all_data_types:
+        if isinstance(pattern := (nested.kwargs or {}).get("pattern"), str):
+            yield _counted_engine(pattern_engine(pattern, row="adapter"), pattern, counts)
+        if (
+            (reference := nested.reference) is None
+            or not getattr(source := reference.source, "IS_ALIAS", False)
+            or id(source) in visited
+        ):
+            continue
+        visited.add(id(source))
+        alias = cast("_AliasModel", source)
+        kept = alias_pattern_counter(alias)
+        for alias_field in alias.fields:
+            if isinstance(pattern := getattr(alias_field.constraints, "pattern", None), str):
+                yield _counted_engine(pattern_engine(pattern, row="adapter"), pattern, kept)
+            yield from _adapter_pattern_engines(alias_field.data_type, visited, kept)
+
 
 class IndependentDeclaredPatternPropertiesRule(PatternPropertiesRule):
     """Pattern validation must preserve the input for a declared field."""
@@ -63,7 +154,7 @@ class IndependentModelPatternPropertiesRule(PatternPropertiesRule):
     """Distinct pattern models must validate the same original input."""
 
 
-@dataclass(frozen=True)
+@record(slots=False)
 class RequiredGroupsRule:
     """Runtime rule for required-property oneOf/anyOf groups and not-required groups."""
 
@@ -71,13 +162,59 @@ class RequiredGroupsRule:
     groups: RequiredGroups
 
 
-@dataclass(frozen=True)
+@record(slots=False)
 class ConditionalRequiredRule:
     """Runtime rule for if/then/else required-property conditions."""
 
     condition: Condition
     then_groups: RequiredGroups
     else_groups: RequiredGroups
+
+
+GroupKeyword: TypeAlias = Literal["anyOf", "oneOf", "not", "required"]
+GroupRules: TypeAlias = tuple[tuple[GroupKeyword, RequiredGroups], ...]
+
+
+@record(slots=False)
+class ConditionalGroupRules:
+    """Runtime rule for the group rules the ``then`` and ``else`` of an if/then/else put beside their own ``required``.
+
+    Each group rule is a keyword (``oneOf``, ``anyOf``, ``not``, or ``required`` for all groups present) and its
+    groups; the condition is that of ``ConditionalRequiredRule``.
+    """
+
+    condition: Condition
+    then_rules: GroupRules
+    else_rules: GroupRules
+
+
+@record(slots=False)
+class RequiredGroupsPathRule:
+    """Runtime rule for the group rules and the if/then/else group rules of the object at a raw path.
+
+    The path takes the steps of the uniqueItems paths; the empty path is the model's own input. A value at the path
+    that is not a mapping, such as a model instance, is not checked.
+    """
+
+    path: UniqueItemsPath
+    group_rules: GroupRules
+    conditional_rules: tuple[ConditionalGroupRules, ...]
+
+
+BoundKeyword: TypeAlias = Literal["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"]
+ConditionalBounds: TypeAlias = tuple[tuple[InputNames, BoundKeyword, int | float], ...]
+
+
+@record(slots=False)
+class ConditionalBoundsRule:
+    """Runtime rule for the numeric bounds the ``then`` and ``else`` of an if/then/else put on properties.
+
+    Each bound is (input names, keyword, limit); the condition is that of ``ConditionalRequiredRule``.
+    """
+
+    condition: Condition
+    then_bounds: ConditionalBounds
+    else_bounds: ConditionalBounds
 
 
 def conditional_value_uses_json_equality(value: object) -> bool:
@@ -94,7 +231,7 @@ def conditional_value_uses_json_equality(value: object) -> bool:
     return False
 
 
-@dataclass(frozen=True, slots=True)
+@record
 class PropertyCountRule:
     """Runtime rule for JSON Schema object property-count bounds."""
 
@@ -102,11 +239,87 @@ class PropertyCountRule:
     max_properties: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
+@record
 class UniqueItemsRule:
     """Runtime rule for an array's JSON Schema ``uniqueItems`` constraint."""
 
     path: UniqueItemsPath
+
+
+@record
+class ConstantTypesRule:
+    """Runtime rule that rejects a JSON boolean for a numeric const or enum value equal to it, and the reverse.
+
+    ``values`` are the bool and number values of the const or enum that Python's ``True == 1`` conflates. ``booleans``
+    marks the booleans among them, so that a rule over ``(1,)`` never equals or hashes as one over ``(True,)``.
+    """
+
+    path: UniqueItemsPath
+    values: tuple[bool | int | float, ...]
+    booleans: tuple[bool, ...] = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Derive ``booleans`` from ``values``."""
+        object.__setattr__(self, "booleans", tuple(isinstance(value, bool) for value in self.values))
+
+
+ContainsMatcher: TypeAlias = tuple[tuple[str, object], ...]
+CONTAINS_EQUALITY_KEYWORDS: Final = frozenset({"const", "enum"})
+
+
+@record
+class ContainsRule:
+    """Runtime rule that counts the items of the array at ``path`` that ``matcher`` accepts.
+
+    ``matcher`` holds the keywords of the ``contains`` schema as (keyword, value) pairs; the count must be at least
+    ``min_contains`` and at most ``max_contains`` where each is set. A subschema of an object keyword is a matcher or a
+    boolean, and a ``("$ref", index)`` pair names ``refs[index]``, the matcher or boolean of its target. ``key`` writes
+    the matcher and the targets, so that a rule whose const is ``1`` never equals or hashes as one whose const is
+    ``true``.
+    """
+
+    path: UniqueItemsPath
+    matcher: ContainsMatcher = field(compare=False)
+    min_contains: int | None
+    max_contains: int | None
+    refs: tuple[ContainsMatcher | bool, ...] = field(default=(), compare=False)
+    key: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        """Derive ``key`` from ``matcher`` and ``refs``."""
+        object.__setattr__(self, "key", stable_repr((self.matcher, self.refs)))
+
+    @property
+    def uses_json_equality(self) -> bool:
+        """Return whether a matcher, also one nested in a keyword or of a target, compares items with JSON values."""
+        return any(_matcher_uses_json_equality(matcher) for matcher in (self.matcher, *self.refs))
+
+
+def _matcher_uses_json_equality(matcher: object) -> bool:
+    """Return whether a contains matcher, or one its object keywords nest, has ``const`` or ``enum``."""
+    return isinstance(matcher, tuple) and any(
+        isinstance(pair, tuple) and _keyword_uses_json_equality(*pair) for pair in matcher
+    )
+
+
+def _keyword_uses_json_equality(keyword: object, value: object) -> bool:
+    """Return whether one (keyword, value) pair of a contains matcher compares with JSON values, also in its matchers.
+
+    ``properties`` holds (name, matcher) pairs, ``additionalProperties`` (declared names, matcher) and ``allOf``
+    matchers.
+    """
+    if keyword in CONTAINS_EQUALITY_KEYWORDS:
+        return True
+    if not isinstance(value, tuple):
+        return False
+    match keyword:
+        case "properties":
+            return any(isinstance(entry, tuple) and _matcher_uses_json_equality(entry[-1]) for entry in value)
+        case "additionalProperties":
+            return _matcher_uses_json_equality(value[-1])
+        case "allOf":
+            return any(_matcher_uses_json_equality(member) for member in value)
+    return False
 
 
 def unique_items_path_uses_regex(path: UniqueItemsPath) -> bool:
@@ -120,7 +333,7 @@ def unique_items_path_uses_regex(path: UniqueItemsPath) -> bool:
     return False
 
 
-@dataclass
+@mutable_record
 class SchemaRuntimeValidation:
     """Schema-derived runtime validation rules for a generated model."""
 
@@ -130,6 +343,12 @@ class SchemaRuntimeValidation:
     property_count: PropertyCountRule | None = None
     unique_items: list[UniqueItemsRule] = field(default_factory=list)
     replace_unique_items: bool = False
+    constant_types: list[ConstantTypesRule] = field(default_factory=list, init=False)
+    replace_constant_types: bool = field(default=False, init=False)
+    conditional_bounds: list[ConditionalBoundsRule] = field(default_factory=list, init=False)
+    contains: list[ContainsRule] = field(default_factory=list, init=False)
+    replace_contains: bool = field(default=False, init=False)
+    required_group_paths: list[RequiredGroupsPathRule] = field(default_factory=list, init=False)
 
     def __bool__(self) -> bool:
         """Return whether any runtime validation rule is registered."""
@@ -140,6 +359,12 @@ class SchemaRuntimeValidation:
             or self.property_count
             or self.unique_items
             or self.replace_unique_items
+            or self.constant_types
+            or self.replace_constant_types
+            or self.conditional_bounds
+            or self.contains
+            or self.replace_contains
+            or self.required_group_paths
         )
 
     @property
@@ -147,13 +372,46 @@ class SchemaRuntimeValidation:
         """Return all generated data types referenced by runtime rules."""
         return tuple(data_type for rule in self.pattern_properties for data_type in rule.data_types)
 
+    def _written_form(self) -> tuple[object, ...]:
+        """Return what the rules write, hashable, so that two holders of rules compare by the rules they write."""
+        return (
+            tuple(
+                (
+                    type(rule).__name__,
+                    rule.declared_properties,
+                    rule.rejected_patterns,
+                    tuple((pattern, data_type.type_hint) for pattern, data_type in rule.pattern_properties),
+                    None if rule.additional_property_type is None else rule.additional_property_type.type_hint,
+                    rule.allow_unmatched,
+                )
+                for rule in self.pattern_properties
+            ),
+            stable_repr(self.required_groups),
+            stable_repr(self.conditional_required),
+            stable_repr(self.property_count),
+            stable_repr(self.unique_items),
+            self.replace_unique_items,
+            stable_repr(self.constant_types),
+            self.replace_constant_types,
+            stable_repr(self.conditional_bounds),
+            stable_repr(self.contains),
+            self.replace_contains,
+            stable_repr(self.required_group_paths),
+        )
+
+    def _replace_pattern_properties(self, pattern_properties: list[PatternPropertiesRule]) -> SchemaRuntimeValidation:
+        """Return a copy that holds ``pattern_properties``, so another holder of this value keeps its rules."""
+        replaced = copy(self)
+        replaced.pattern_properties = pattern_properties
+        return replaced
+
 
 class _InternalSchemaRuntimeValidation(SchemaRuntimeValidation):
     """A parser-owned runtime-validation value safe for built-in templates."""
 
     __slots__ = ()
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         token: object,
         *,

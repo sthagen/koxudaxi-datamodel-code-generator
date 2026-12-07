@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final, cast
 
+from ..model_codecs.shared import identity_cached
 from .bodies import BinarySource, is_async_binary_input, is_binary_input, is_file_input
-from .errors import DecodeError
+from .errors import request_failure
 from .logical import in_thread
 
 if TYPE_CHECKING:
@@ -20,26 +21,17 @@ class BodyBindings:
     __slots__ = ("_entries",)
 
     def __init__(self) -> None:
+        super().__init__()
         self._entries: dict[int, tuple[object, BinarySource]] = {}
 
     def bind(self, body: object, *, asynchronous: bool = False) -> BinarySource:
         """Reuse a captured input or retain a newly encoded input."""
-        if (entry := self._entries.get(id(body))) is not None:
-            return entry[1]
-        if not is_binary_input(body) and not (asynchronous and is_async_binary_input(body)):
-            raise DecodeError(
-                reason="unencodable",
-                direction="request",
-                location=("body",),
-                cause=TypeError("A binary body must be bytes, a path, a binary file or an iterable of bytes"),
-            )
-        source = BinarySource(body)
-        self._entries[id(body)] = body, source
-        return source
+        return identity_cached(self._entries, body, lambda native: _source(native, asynchronous=asynchronous))
 
     def close(self) -> list[OSError]:
         """Close every file this call opened from a path and return the failures."""
-        entries, self._entries = self._entries, {}
+        entries = self._entries
+        self._entries = {}
         return [failure for _, source in entries.values() if (failure := source.close()) is not None]
 
     async def aclose(self) -> list[OSError]:
@@ -49,12 +41,22 @@ class BodyBindings:
         return self.close()
 
 
+def _source(body: object, *, asynchronous: bool) -> BinarySource:
+    """Return the source of a native input a call binds, refusing one that is no binary body of the call's mode."""
+    if not is_binary_input(body) and not (asynchronous and is_async_binary_input(body)):
+        raise request_failure(
+            ("body",), cause=TypeError("A binary body must be bytes, a path, a binary file or an iterable of bytes")
+        )
+    return BinarySource(body)
+
+
 class BoundBody:
     """A call's native input, or the inputs of a body built of several, and any coding."""
 
     __slots__ = ("_aencode", "_bindings", "_encode", "_pieces")
 
     def __init__(self, pieces: list[bytes | BinarySource], bindings: BodyBindings) -> None:
+        super().__init__()
         self._pieces = pieces
         self._bindings = bindings
         self._encode: Callable[[SyncContent], SyncContent] | None = None
@@ -116,7 +118,7 @@ class BinaryBodies:
             if is_file_input(item):
                 if bindings is None:
                     bindings = BodyBindings()
-                bindings.bind(item)
+                _ = bindings.bind(item)
         return bindings
 
     @staticmethod

@@ -19,8 +19,8 @@ SCRIPT = ROOT / "scripts" / "select_ci_test_shard.py"
 SHARDED_TESTS = "tests/api_generation/test_client_typing.py"
 SELECTIONS = {"all": (), "keyword": ("-k", "pagination or streams")}
 DATA = Path(__file__).parent / "data/ci_shards"
-EXPECTED = Path(__file__).parent / "data/expected/ci_shards"
 PAYLOAD_VALIDATION_FILE = "tests/main/test_payload_validation.py"
+SHAPE_FAMILIES_FILE = "tests/main/test_shape_families.py"
 
 
 def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
@@ -33,32 +33,29 @@ def _run_script(*args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_recipe_discovers_split_nodeids(tmp_path: Path) -> None:
-    """Split-file nodeids are generated from source instead of hand-written lists."""
+    """Split-file nodeids are generated from source instead of hand-written lists; a case-grouped file is one item."""
     recipe_path = tmp_path / "recipe.json"
     _run_script("--write-recipe", str(recipe_path))
 
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     nodeids = {item["nodeid"] for item in recipe["items"]}
-    payload_nodeids = {nodeid for nodeid in nodeids if nodeid.startswith(f"{PAYLOAD_VALIDATION_FILE}::")}
+    shape_nodeids = {nodeid for nodeid in nodeids if nodeid.startswith(f"{SHAPE_FAMILIES_FILE}::")}
 
     assert_output(
         json.dumps(
             {
-                "split_file_excluded": PAYLOAD_VALIDATION_FILE not in nodeids,
-                "accepts_payload": (
-                    f"{PAYLOAD_VALIDATION_FILE}::test_generated_pydantic_v2_model_accepts_schema_derived_payloads"
-                )
-                in nodeids,
-                "discovered_payloads": (
-                    f"{PAYLOAD_VALIDATION_FILE}::test_payload_validation_cases_cover_discovered_schema_files"
-                )
-                in nodeids,
-                "multiple_functions": len(payload_nodeids) >= 10,
+                "split_file_excluded": SHAPE_FAMILIES_FILE not in nodeids,
+                "first_function": f"{SHAPE_FAMILIES_FILE}::test_families_enumerate_their_stated_bound" in nodeids,
+                "last_function": f"{SHAPE_FAMILIES_FILE}::test_presentation_options_keep_the_verdicts" in nodeids,
+                "multiple_functions": len(shape_nodeids) >= 10,
+                "case_grouped_file_is_one_item": {
+                    nodeid for nodeid in nodeids if nodeid.startswith(PAYLOAD_VALIDATION_FILE)
+                }
+                == {PAYLOAD_VALIDATION_FILE},
             },
             sort_keys=True,
         )
         + "\n",
-        Path(__file__).parent / "data/expected/ci_shards/discovery.txt",
     )
 
 
@@ -90,35 +87,81 @@ def test_test_shard_option_partitions_collection(name: str) -> None:
             },
             sort_keys=True,
         )
-        + "\n",
-        EXPECTED / f"test-shard-{name}.txt",
+        + "\n"
     )
 
 
-@pytest.mark.parametrize("shard_total", [2, 3])
+def test_test_part_option_partitions_one_node() -> None:
+    """The pytest --test-part parts of a node id select each of its tests once and keep every test outside it."""
+    base = f"{SHARDED_TESTS}::test_client_typing"
+    collected = _collect()
+    inside = sorted(nodeid for nodeid in collected if nodeid.startswith(f"{base}["))
+    outside = sorted(nodeid for nodeid in collected if not nodeid.startswith(f"{base}["))
+    parts = [_collect(f"--test-part={base}@{index}/3") for index in range(1, 4)]
+    selected = [nodeid for part in parts for nodeid in part if nodeid.startswith(f"{base}[")]
+    assert_output(
+        json.dumps(
+            {
+                "complete": sorted(selected) == inside,
+                "disjoint": len(selected) == len(set(selected)),
+                "every_part_selects": all(set(part) - set(outside) for part in parts),
+                "keeps_others": all(sorted(set(part) & set(outside)) == outside for part in parts),
+                "similar_names_kept": f"{SHARDED_TESTS}::test_client_typing_adapters" in outside,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+    )
+
+
+@pytest.mark.parametrize("shard_total", [2, 3, 18])
 def test_recipe_round_trip_selects_disjoint_shards(tmp_path: Path, shard_total: int) -> None:
-    """Generated recipes can be read back to select shards without duplicate items."""
+    """The shards of a generated recipe select every item once, or each ``ITEM@INDEX/TOTAL`` part of it once."""
     recipe_path = tmp_path / "recipe.json"
     _run_script("--write-recipe", str(recipe_path))
 
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     expected_nodeids = {item["nodeid"] for item in recipe["items"]}
-    selected_nodeids: list[str] = []
+    parts: dict[str, list[str]] = {}
 
     for shard_index in range(1, shard_total + 1):
         result = _run_script(str(shard_index), str(shard_total), "--recipe", str(recipe_path))
-        selected_nodeids.extend(result.stdout.splitlines())
+        for line in result.stdout.splitlines():
+            part_line = line if select_ci_test_shard.PART_PATTERN.fullmatch(line) else f"{line}@1/1"
+            base, _, part = part_line.rpartition("@")
+            parts.setdefault(base, []).append(part)
 
     assert_output(
         json.dumps(
             {
-                "complete": set(selected_nodeids) == expected_nodeids,
-                "disjoint": len(selected_nodeids) == len(expected_nodeids),
+                "complete": set(parts) == expected_nodeids,
+                "disjoint": all(
+                    sorted(selected) == sorted(f"{index}/{len(selected)}" for index in range(1, len(selected) + 1))
+                    for selected in parts.values()
+                ),
             },
             sort_keys=True,
         )
         + "\n",
-        Path(__file__).parent / "data/expected/ci_shards/round-trip.txt",
+    )
+
+
+@pytest.mark.parametrize("heavy", [False, True])
+def test_only_an_item_heavier_than_a_shard_share_is_split(heavy: bool) -> None:
+    """Items that fill no shard stay whole; an item heavier than a whole share is split into parts."""
+    weights = {f"tests/test_{index}.py": 100 for index in range(8)}
+    if heavy:
+        weights["tests/test_heavy.py"] = 900
+    selected = [select_ci_test_shard.select_parted_shard(weights, index, 4) for index in range(1, 5)]
+    assert_output(
+        json.dumps(
+            {
+                "parts": [len(part) for part in selected],
+                "split": any("@" in line for part in selected for line in part),
+            },
+            sort_keys=True,
+        )
+        + "\n"
     )
 
 
@@ -139,7 +182,7 @@ def test_recipe_cli_validates_external_cases(case: str, tmp_path: Path) -> None:
             select_ci_test_shard.main([*data["args"], "--recipe", str(recipe)])
         except SystemExit as error:
             output.write(f"error: {error}\n")
-    assert_output(output.getvalue(), Path(__file__).parent / f"data/expected/ci_shards/{case}.txt")
+    assert_output(output.getvalue())
 
 
 @pytest.mark.parametrize("profile", select_ci_test_shard.PROFILES)
@@ -182,16 +225,16 @@ def test_discovery_includes_new_files_and_methods(tmp_path: Path, profile: str) 
                 "measured_weight": next(
                     item["weight"]
                     for item in items
-                    if item["nodeid"].endswith("::test_generated_pydantic_v2_model_accepts_schema_derived_payloads")
+                    if item["nodeid"].endswith("::test_default_output_differences_are_frozen")
                 ),
+                "case_grouped_item": next(item for item in items if item["nodeid"] == PAYLOAD_VALIDATION_FILE),
                 "source_size_independent": items == padded_items,
                 "order_independent": out.getvalue() == reversed_out.getvalue(),
             },
             sort_keys=True,
             indent=2,
         )
-        + "\n",
-        Path(__file__).parent / f"data/expected/ci_shards/new-tests-{profile}.txt",
+        + "\n"
     )
 
 
@@ -222,4 +265,6 @@ def test_weights_cli_validates_external_cases(case: str, tmp_path: Path, monkeyp
     if (profile := data.get("dump")) is not None:
         recorded = json.loads(weights.read_text(encoding="utf-8"))["profiles"][profile]
         output.write(json.dumps(recorded, indent=2, sort_keys=True) + "\n")
-    assert_output(output.getvalue(), EXPECTED / f"weights-{case}.txt")
+    if (recipe := data.get("recipe")) is not None:
+        output.write((tmp_path / recipe).read_text(encoding="utf-8"))
+    assert_output(output.getvalue())

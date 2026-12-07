@@ -5,6 +5,7 @@ Provides pre-defined Import objects for Pydantic v2 types (ConfigDict, AwareDate
 
 from __future__ import annotations
 
+from datamodel_code_generator._requirements import form_path
 from datamodel_code_generator.imports import Import
 from datamodel_code_generator.model import _pydantic_imports
 
@@ -22,9 +23,12 @@ IMPORT_PAST_DATE = Import.from_full_path("pydantic.PastDate")
 IMPORT_FUTURE_DATE = Import.from_full_path("pydantic.FutureDate")
 IMPORT_BASE64BYTES = Import.from_full_path("pydantic.Base64Bytes")
 IMPORT_BASE64STR = Import.from_full_path("pydantic.Base64Str")
+IMPORT_BASE64_ENCODER = Import.from_full_path("pydantic.Base64Encoder")
+IMPORT_ENCODED_BYTES = Import.from_full_path("pydantic.EncodedBytes")
+IMPORT_ENCODED_STR = Import.from_full_path("pydantic.EncodedStr")
 IMPORT_SERIALIZE_AS_ANY = Import.from_full_path("pydantic.SerializeAsAny")
 IMPORT_MISSING = Import.from_full_path("pydantic.experimental.missing_sentinel.MISSING")
-IMPORT_PYDANTIC_MISSING = Import.from_full_path("pydantic.MISSING")
+IMPORT_PYDANTIC_MISSING = Import.from_full_path(form_path("pydantic.missing_sentinel"))
 IMPORT_PYDANTIC_DATACLASS = Import.from_full_path("pydantic.dataclasses.dataclass")
 IMPORT_ROOT_MODEL = Import.from_full_path("pydantic.RootModel")
 IMPORT_FIELD_VALIDATOR = Import.from_full_path("pydantic.field_validator")
@@ -55,6 +59,9 @@ IMPORT_UUID1 = Import.from_full_path("pydantic.UUID1")
 IMPORT_UUID3 = Import.from_full_path("pydantic.UUID3")
 IMPORT_UUID4 = Import.from_full_path("pydantic.UUID4")
 IMPORT_UUID5 = Import.from_full_path("pydantic.UUID5")
+IMPORT_UUID6 = Import.from_full_path("pydantic.UUID6")
+IMPORT_UUID7 = Import.from_full_path("pydantic.UUID7")
+IMPORT_UUID8 = Import.from_full_path("pydantic.UUID8")
 IMPORT_ANYURL = _pydantic_imports.IMPORT_ANYURL
 IMPORT_IPV4ADDRESS = Import.from_full_path("ipaddress.IPv4Address")
 IMPORT_IPV6ADDRESS = Import.from_full_path("ipaddress.IPv6Address")
@@ -66,3 +73,4 @@ IMPORT_STRICT_FLOAT = Import.from_full_path("pydantic.StrictFloat")
 IMPORT_STRICT_STR = Import.from_full_path("pydantic.StrictStr")
 IMPORT_STRICT_BOOL = Import.from_full_path("pydantic.StrictBool")
 IMPORT_STRICT_BYTES = Import.from_full_path("pydantic.StrictBytes")
+IMPORT_STRICT = Import.from_full_path("pydantic.Strict")

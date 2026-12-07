@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from .. import _operations
+from .._operations import OPERATION_0, OPERATION_4, OPERATION_6, OPERATION_7
 from .._runtime.protocols.cache import CachePlan
 from .._runtime.protocols.references import OperationRef
 from ..types.carts import GetCurrentCartResponse
@@ -17,10 +17,10 @@ from ..types.users import GetUserResponse, ListUsersResponse
 PLAN_0: Final[CachePlan[GetUserResponse]] = CachePlan(
     helper_id='users.profile',
     operation=OperationRef(pointer='/paths/~1users~1{userId}/get'),
-    call=_operations.OPERATION_0,
+    call=OPERATION_0,
     validator='both',
     authenticated=False,
-    fingerprint='9965bde8d07231c0a37923040664331938fc8b6c71ad957beb6046c4a1db9122',
+    fingerprint='9e591b5fe9ce8dd7ea93c962dd5e932acdb8991f74d9f583c270333008219c6e',
     vary_allowlist=frozenset(('accept-language',)),
 )
 
@@ -28,10 +28,10 @@ PLAN_0: Final[CachePlan[GetUserResponse]] = CachePlan(
 PLAN_1: Final[CachePlan[GetUserResponse]] = CachePlan(
     helper_id='users.dated',
     operation=OperationRef(pointer='/paths/~1users~1{userId}/get'),
-    call=_operations.OPERATION_0,
+    call=OPERATION_0,
     validator='last_modified',
     authenticated=False,
-    fingerprint='044c13cb102fcac661ebf828b50477582b2e75c34b76f7b64d0b2d78b908bf1c',
+    fingerprint='44e414c647a6e70212a932cb7527dc7f1ed54562a8d198990af3675fd0251b8c',
     statuses=frozenset((200, 203)),
 )
 
@@ -39,10 +39,10 @@ PLAN_1: Final[CachePlan[GetUserResponse]] = CachePlan(
 PLAN_2: Final[CachePlan[ListUsersResponse]] = CachePlan(
     helper_id='users.listing',
     operation=OperationRef(pointer='/paths/~1users/get'),
-    call=_operations.OPERATION_4,
+    call=OPERATION_4,
     validator='etag',
     authenticated=False,
-    fingerprint='13dd6b7850a1f5538cb47e65e651263efb2f9c28b0eb93fa77b3b0c637134f24',
+    fingerprint='d2e29f36dad382d0dd38c40e74887aa6fa60cfd161ed9ea9e3011882e1e4e5b3',
     vary_allowlist=frozenset(('accept-language',)),
 )
 
@@ -50,19 +50,19 @@ PLAN_2: Final[CachePlan[ListUsersResponse]] = CachePlan(
 PLAN_3: Final[CachePlan[GetCurrentCartResponse]] = CachePlan(
     helper_id='carts.current',
     operation=OperationRef(pointer='/paths/~1carts~1current/get'),
-    call=_operations.OPERATION_6,
+    call=OPERATION_6,
     validator='etag',
     authenticated=True,
-    fingerprint='dd2854e1436d9740225c662d333bd5e74a1d18f04787fa7b3f27cad6276e0f13',
+    fingerprint='0b3a572c72e046b3fbb565124698ba51f612e199ee9e3717afd0a445377a6231',
 )
 
 
 PLAN_4: Final[CachePlan[GetSecureUserResponse]] = CachePlan(
     helper_id='secure.profile',
     operation=OperationRef(pointer='/paths/~1secure~1users~1{userId}/get'),
-    call=_operations.OPERATION_7,
+    call=OPERATION_7,
     validator='etag',
     authenticated=True,
-    fingerprint='40f19501c49f220c54e15f87ffc5287590a65b3b0840a4968cbb71e4c339992c',
+    fingerprint='76f7bbd7b121c0903f32bba0aee2f6d7caafb4a0e432071ad5e3131b8d87fbfa',
     vary_allowlist=frozenset(('x-signature',)),
 )

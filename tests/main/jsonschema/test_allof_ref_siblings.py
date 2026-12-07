@@ -10,13 +10,12 @@ from typing import TYPE_CHECKING
 import pytest
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from jsonschema.validators import validator_for
-from packaging.version import Version
-from pydantic import VERSION as PYDANTIC_VERSION
 from pydantic import TypeAdapter, ValidationError
 from referencing import Registry, Resource
 
 from datamodel_code_generator import DataModelType, Error, InputFileType, generate
 from datamodel_code_generator.__main__ import Exit
+from tests.capabilities import holds
 from tests.conftest import assert_output
 from tests.main.conftest import (
     DATA_PATH,
@@ -25,7 +24,6 @@ from tests.main.conftest import (
     run_generate_file_and_assert,
     run_main_and_assert,
 )
-from tests.main.jsonschema.conftest import assert_file_content
 from tests.main.payload_validation.constants import ALLOF_REF_SIBLING_DIAGNOSTICS
 
 if TYPE_CHECKING:
@@ -50,7 +48,6 @@ def test_allof_ref_siblings(
     """Preserve modern sibling constraints and ignore them in older reference drafts."""
     data = JSON_SCHEMA_DATA_PATH / "allof_ref_siblings"
     schema_path = data / f"{case['name']}.json"
-    expected = f"allof_ref_siblings/{case['name']}_{field_constraints}_{schema_validators}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=schema_path,
@@ -62,12 +59,11 @@ def test_allof_ref_siblings(
                 DataModelType.PydanticV2BaseModel.value,
                 "--allof-merge-mode",
                 merge_mode,
+                "--filter-literal-values",
                 *(["--field-constraints"] if field_constraints else []),
                 *(["--generate-schema-validators"] if schema_validators else []),
                 *(["--use-tuple-for-fixed-items"] if case.get("use_tuple") else []),
             ],
-            assert_func=assert_file_content,
-            expected_file=expected,
             force_exec_validation=True,
         )
     else:
@@ -78,11 +74,10 @@ def test_allof_ref_siblings(
             output_model_type=DataModelType.PydanticV2BaseModel,
             disable_timestamp=True,
             allof_merge_mode=merge_mode,
+            filter_literal_values=True,
             field_constraints=field_constraints,
             generate_schema_validators=schema_validators,
             use_tuple_for_fixed_items=case.get("use_tuple", False),
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     schema = json.loads(schema_path.read_text())
     registry = Registry().with_resource(
@@ -95,13 +90,13 @@ def test_allof_ref_siblings(
         generated_validator = validator_for(generated_schema)(generated_schema)
         if not schema_validators:
             expected = DATA_PATH / "payloads/allof_ref_sibling_outputs" / f"{case['name']}_without_validators.txt"
-            # Pydantic 2.1 through 2.13 validate a value matching no member of an enum with a None member as None.
-            if case["name"] == "enum_null" and not (Version("2.1") <= Version(PYDANTIC_VERSION) < Version("2.14")):
+            if case["name"] == "enum_null" and not holds("json-enum-skips-enum-call"):
                 expected = expected.with_name("enum_null_rejected_without_validators.txt")
+            oracle = expected.with_name(f"{case['oracle']}_without_validators.txt") if "oracle" in case else expected
             actual = []
             for value, expected_value in zip(
                 [*case["valid"], *case["invalid"]],
-                json.loads(expected.read_text(encoding="utf-8")),
+                json.loads(oracle.read_text(encoding="utf-8")),
                 strict=True,
             ):
                 if expected_value["accepted"]:
@@ -115,7 +110,8 @@ def test_allof_ref_siblings(
                     actual.append({"accepted": False})
             assert_output(
                 json.dumps(actual, indent=2) + "\n",
-                expected,
+                name="values",
+                varies_with=("json-enum-skips-enum-call",),
             )
             code = output_file.read_text(encoding="utf-8")
             assert_output(
@@ -130,7 +126,7 @@ def test_allof_ref_siblings(
                     )
                 })
                 + "\n",
-                DATA_PATH / "payloads/allof_ref_sibling_outputs/without_validators.txt",
+                name="custom_validator",
             )
             return
         actual = []
@@ -140,7 +136,7 @@ def test_allof_ref_siblings(
             actual.append(json.loads(adapter.dump_json(adapter.validate_json(json.dumps(value)))))
         assert_output(
             json.dumps(actual, indent=2) + "\n",
-            DATA_PATH / "payloads" / "allof_ref_sibling_outputs" / f"{case['name']}.txt",
+            name="values",
         )
         if case["name"].startswith(("enum_", "const_")):
             base = vars(sys.modules[model.__module__])["Base"]
@@ -150,7 +146,7 @@ def test_allof_ref_siblings(
                 parsed_inputs.append(json.loads(adapter.dump_json(adapter.validate_python(base_value))))
             assert_output(
                 json.dumps(parsed_inputs, indent=2) + "\n",
-                DATA_PATH / "payloads" / "allof_ref_sibling_outputs" / f"{case['name']}.txt",
+                name="values",
             )
         for value in case["invalid"]:
             with pytest.raises(JsonSchemaValidationError):
@@ -163,16 +159,15 @@ def test_allof_ref_siblings(
 
 @pytest.mark.parametrize("case_name", ALLOF_REF_SIBLING_DIAGNOSTICS)
 def test_allof_ref_sibling_empty_intersection(output_file: Path, case_name: str) -> None:
-    """Reject disjoint literal intersections, including JSON booleans versus numbers."""
+    """Write the referenced literals of a disjoint literal intersection with a warning, also booleans versus numbers."""
     schema_path = JSON_SCHEMA_DATA_PATH / "allof_ref_siblings" / f"{case_name}.json"
     schema = json.loads(schema_path.read_text())
     validator = validator_for(schema)(schema)
     for value in ALLOF_REF_SIBLING_DIAGNOSTICS[case_name]:
         with pytest.raises(JsonSchemaValidationError):
             validator.validate(value)
-    run_main_and_assert(input_path=schema_path, output_path=output_file, expected_exit=Exit.ERROR)
-    with pytest.raises(Error, match="unsatisfiable"):
-        generate(schema_path, input_file_type=InputFileType.JsonSchema)
+    with pytest.warns(UserWarning, match="no value satisfies every part of this schema"):
+        run_main_and_assert(input_path=schema_path, output_path=output_file)
 
 
 @pytest.mark.parametrize("entrypoint", ["cli", "api"])
@@ -190,8 +185,6 @@ def test_allof_literal_custom_template(output_file: Path, entrypoint: str) -> No
                 "--custom-template-dir",
                 str(template_dir),
             ],
-            assert_func=assert_file_content,
-            expected_file="allof_ref_siblings/enum_length_False_True.py",
             force_exec_validation=True,
         )
     else:
@@ -202,8 +195,6 @@ def test_allof_literal_custom_template(output_file: Path, entrypoint: str) -> No
             disable_timestamp=True,
             generate_schema_validators=True,
             custom_template_dir=template_dir,
-            assert_func=assert_file_content,
-            expected_file="allof_ref_siblings/enum_length_False_True.py",
         )
     case = next(
         case
@@ -219,7 +210,7 @@ def test_allof_literal_custom_template(output_file: Path, entrypoint: str) -> No
             actual.append(model.model_validate_json(json.dumps(value)).root)
         assert_output(
             json.dumps(actual, indent=2) + "\n",
-            DATA_PATH / "payloads/allof_ref_sibling_outputs/enum_length.txt",
+            name="enum_length",
         )
         for value in case["invalid"]:
             with pytest.raises(JsonSchemaValidationError):
@@ -253,14 +244,11 @@ def test_allof_literal_validated_model_items(output_file: Path, entrypoint: str)
     from tests.data.python.allof_literal_model_inputs import model_inputs
 
     schema_path = JSON_SCHEMA_DATA_PATH / "allof_ref_siblings/enum_model_items.json"
-    expected = "allof_ref_siblings/enum_model_items_False_True.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=schema_path,
             output_path=output_file,
             extra_args=["--generate-schema-validators", "--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     else:
         run_generate_file_and_assert(
@@ -269,8 +257,6 @@ def test_allof_literal_validated_model_items(output_file: Path, entrypoint: str)
             input_file_type=InputFileType.JsonSchema,
             disable_timestamp=True,
             generate_schema_validators=True,
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     schema = json.loads(schema_path.read_text())
     validator = validator_for(schema)(schema)
@@ -314,7 +300,7 @@ def test_allof_literal_validated_model_items(output_file: Path, entrypoint: str)
         actual.append(["own-root-identity", model.model_validate(instance) is instance])
     assert_output(
         json.dumps(actual, indent=2) + "\n",
-        DATA_PATH / "payloads/allof_ref_sibling_outputs/validated_model_items.txt",
+        name="validated_model_items",
     )
 
 
@@ -323,7 +309,6 @@ def test_allof_literal_validated_model_items(output_file: Path, entrypoint: str)
 def test_allof_literal_options_without_validators(output_file: Path, entrypoint: str, option: str) -> None:
     """Respect normal enum options without injecting runtime validator methods."""
     schema_path = JSON_SCHEMA_DATA_PATH / "allof_ref_siblings/enum_sibling.json"
-    expected = f"allof_ref_siblings/without_validators_{option}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=schema_path,
@@ -333,8 +318,6 @@ def test_allof_literal_options_without_validators(output_file: Path, entrypoint:
                 "--" + option.replace("_", "-"),
                 *(["all"] if option == "enum_field_as_literal" else []),
             ],
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     else:
         run_generate_file_and_assert(
@@ -343,8 +326,6 @@ def test_allof_literal_options_without_validators(output_file: Path, entrypoint:
             input_file_type=InputFileType.JsonSchema,
             disable_timestamp=True,
             **{option: "all" if option == "enum_field_as_literal" else True},
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
 
 
@@ -355,7 +336,6 @@ def test_allof_ref_siblings_root_config(output_file: Path, entrypoint: str, outp
     validators = output_model_type == DataModelType.PydanticV2BaseModel
     case = "enum_sibling" if validators else "string_2019-09"
     schema_path = JSON_SCHEMA_DATA_PATH / f"allof_ref_siblings/{case}.json"
-    expected = f"allof_ref_siblings/root_config_{output_model_type.name}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=schema_path,
@@ -366,8 +346,6 @@ def test_allof_ref_siblings_root_config(output_file: Path, entrypoint: str, outp
                 output_model_type.value,
                 *(["--generate-schema-validators", "--enable-faux-immutability"] if validators else []),
             ],
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
     else:
         run_generate_file_and_assert(
@@ -378,8 +356,6 @@ def test_allof_ref_siblings_root_config(output_file: Path, entrypoint: str, outp
             output_model_type=output_model_type,
             generate_schema_validators=validators,
             enable_faux_immutability=validators,
-            assert_func=assert_file_content,
-            expected_file=expected,
         )
 
 
@@ -389,7 +365,40 @@ def test_allof_ref_siblings_pattern_properties(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "allof_ref_siblings/items_pattern.json",
         output_path=output_file,
         extra_args=["--disable-timestamp", "--generate-schema-validators"],
-        assert_func=assert_file_content,
-        expected_file="allof_ref_siblings/items_pattern.py",
         force_exec_validation=True,
     )
+
+
+def test_allof_ref_siblings_integer_multiple_of_beyond_float(output_file: Path, tmp_path: Path) -> None:
+    """Intersect integer ``multipleOf`` values too large for a float as integers, to their least common multiple."""
+    multiple = 10**400
+    schema = tmp_path / "huge_multiple_of.json"
+    schema.write_text(
+        json.dumps({
+            "title": "Model",
+            "type": "object",
+            "properties": {"huge": {"$ref": "#/$defs/Huge", "multipleOf": 2 * multiple}},
+            "$defs": {"Huge": {"type": "integer", "multipleOf": multiple}},
+        }),
+        encoding="utf-8",
+    )
+    run_main_and_assert(
+        input_path=schema,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=["--disable-timestamp", "--formatters", "builtin"],
+        force_exec_validation=True,
+    )
+    with _generated_model(output_file, "huge_multiple_of", "Model") as model:
+        adapter = TypeAdapter(model)
+        results = [_validation_outcome(adapter, json.dumps({"huge": value})) for value in (0, 2 * multiple, multiple)]
+    assert_output("".join(f"{result}\n" for result in results), name="values")
+
+
+def _validation_outcome(adapter: TypeAdapter[object], payload: str) -> str:
+    """Return whether the adapter accepts the JSON payload."""
+    try:
+        adapter.validate_json(payload)
+    except ValidationError:
+        return "rejected"
+    return "accepted"

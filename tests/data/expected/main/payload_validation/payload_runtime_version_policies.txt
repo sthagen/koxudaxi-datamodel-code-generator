@@ -1,0 +1,134 @@
+{
+  "jsonschema/root_alias_constraints/lookaround.json": {
+    "floor": "2.9",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/rust_unsupported_pattern.json": {
+    "floor": "2.9",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "openapi/pattern_backreference.yaml::components.schemas.Doubled": {
+    "floor": "2.9",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/schema_validators_runtime_root_cross_module/a.json": {
+    "floor": "2.9",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/compound_property_names/allof_lookbehind.json": {
+    "floor": "2.9",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/collapse_root_models_name_strategy_direct_refs.json": {
+    "floor": "2.10",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": "pydantic 2.7 dataclass schema construction cannot resolve generated collapsed-root definitions"
+  },
+  "jsonschema/selective_constraint_kwargs.json": {
+    "floor": "2.14",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/pattern_str_bytes_union.json": {
+    "floor": "2.2",
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/compound_property_names/enum_oneof.json": {
+    "floor": null,
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/compound_property_names/enum_refs.json": {
+    "floor": null,
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  },
+  "jsonschema/compound_property_names/extra_enum_disjoint.json": {
+    "floor": null,
+    "2.8.2": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "2.10.6": {
+      "acceptance": null,
+      "round_trip": null
+    },
+    "dataclass": null
+  }
+}

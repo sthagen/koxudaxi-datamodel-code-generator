@@ -11,7 +11,7 @@ from typing import Literal
 
 import models
 
-from ... import _operations
+from ..._operations import OPERATION_0, OPERATION_1
 from ..._runtime.client.client import AsyncClientCore
 from ...options import UNSET, RequestOptions
 from ...responses import AsyncRawResponse, Response
@@ -23,6 +23,7 @@ class AsyncUsersResource:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -52,12 +53,14 @@ class AsyncUsersResource:
         """
         Call GET /users.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_0,
-            (cursor, limit, X_Snapshot),
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_0,
+                (cursor, limit, X_Snapshot),
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     async def search_users(
         self,
@@ -71,14 +74,16 @@ class AsyncUsersResource:
         """
         Call POST /users/search.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_1,
-            (cursor,),
-            body=body,
-            media_type=media_type,
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_1,
+                (cursor,),
+                body=body,
+                media_type=media_type,
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
 
 class AsyncUsersWithResponse:
@@ -86,6 +91,7 @@ class AsyncUsersWithResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def list_users(
@@ -101,7 +107,7 @@ class AsyncUsersWithResponse:
         Call GET /users.
         """
         return await self._core.execute(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (cursor, limit, X_Snapshot),
             options=options,
             response_media_type=response_media_type,
@@ -120,7 +126,7 @@ class AsyncUsersWithResponse:
         Call POST /users/search.
         """
         return await self._core.execute(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (cursor,),
             body=body,
             media_type=media_type,
@@ -134,6 +140,7 @@ class AsyncUsersWithRawResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     async def list_users(
@@ -149,7 +156,7 @@ class AsyncUsersWithRawResponse:
         Call GET /users.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (cursor, limit, X_Snapshot),
             options=options,
             response_media_type=response_media_type,
@@ -168,7 +175,7 @@ class AsyncUsersWithRawResponse:
         Call POST /users/search.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (cursor,),
             body=body,
             media_type=media_type,
@@ -182,6 +189,7 @@ class AsyncUsersWithStreamingResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     def list_users(
@@ -197,7 +205,7 @@ class AsyncUsersWithStreamingResponse:
         Call GET /users.
         """
         return self._core.stream(
-            _operations.OPERATION_0,
+            OPERATION_0,
             (cursor, limit, X_Snapshot),
             options=options,
             response_media_type=response_media_type,
@@ -216,7 +224,7 @@ class AsyncUsersWithStreamingResponse:
         Call POST /users/search.
         """
         return self._core.stream(
-            _operations.OPERATION_1,
+            OPERATION_1,
             (cursor,),
             body=body,
             media_type=media_type,

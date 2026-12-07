@@ -1,0 +1,21 @@
+{
+  "artifacts": [
+    ".coverage",
+    "coverage.xml"
+  ],
+  "code": 2,
+  "lines": {
+    "sign.py": [
+      1,
+      4,
+      5,
+      7,
+      10
+    ]
+  },
+  "prepared": [],
+  "stderr": "",
+  "stdout": [
+    "Executed coverage exclusions: 0"
+  ]
+}

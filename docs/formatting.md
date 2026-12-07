@@ -4,10 +4,6 @@
 
 Generated code is automatically formatted using code formatters. By default, `black` and `isort` are used to produce consistent, well-formatted output.
 
-!!! warning "Experimental"
-    The built-in formatter (`--formatters builtin`) is experimental and may change as generated-output coverage is
-    expanded.
-
 This page is a practical guide for choosing and configuring formatters. For the exact built-in formatter scope and
 configuration precedence, see [Formatter Behavior](formatter-behavior.md).
 
@@ -168,7 +164,7 @@ datamodel-codegen \
 ```
 
 This overrides `skip_string_normalization` in black config.
-When using `--formatters builtin` without `--use-double-quotes`, the built-in formatter also reads `[tool.black].skip-string-normalization`. Set it to `false` to normalize simple generated string literals to double quotes.
+When using `--formatters builtin` without `--use-double-quotes`, the built-in formatter also reads `[tool.black].skip-string-normalization`. Set it to `false` to choose string quotes as Black does.
 
 ## 🎨 Custom Formatters
 
@@ -187,5 +183,5 @@ You can create custom formatters for specialized formatting needs. See [Custom F
 ## Dependency migration
 
 See [Dependency migration notices](dependency-migration.md) for Black/isort extras, separate optional-installation
-and old-version warnings, unchanged current requirements, and the distinction between DCG runtime Pydantic and
-generated-code compatibility. Old presets without formatters retain the implicit-default warning.
+and old-version warnings, and the Pydantic 2.8.2 floor of DCG's own runtime, which is separate from the Pydantic
+version generated code targets. Old presets without formatters retain the implicit-default warning.

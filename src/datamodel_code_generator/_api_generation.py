@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import os
-import sys
 import tempfile
-import unicodedata
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
 from io import BytesIO, TextIOWrapper
-from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from pathlib import Path, PurePath, PurePosixPath
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from urllib.parse import ParseResult
 
 from datamodel_code_generator._api_types import (
@@ -19,24 +15,78 @@ from datamodel_code_generator._api_types import (
     Diagnostic,
     GeneratedArtifact,
     GeneratedProject,
+    Implementation,
+    NextSteps,
     OperationRef,
+)
+from datamodel_code_generator._fastapi.packages import (
+    adopted,
+    generated_server,
+    implementations_owner,
+    services_package,
+)
+from datamodel_code_generator._format_types import RUFF_FORMATTERS
+from datamodel_code_generator._generation import (
+    _absolute_generation_path,
+    _build_file_header_parts,
+    _build_module_content,
+    _check_facade_outputs,
+    _default_input_filename,
+    _ensure_output_text_encodable,
+    _format_file_header,
+    _output_context_path,
+    _prepare_atomic_generation_remote_lock,
+    _read_custom_file_header,
+    _refuse_output_layout,
+    _resolve_generation_remote_lock,
+    _run_generation,
+    _settings_path_from,
+    _uses_legacy_process_state,
+    _warn_facade_dependencies,
+)
+from datamodel_code_generator._generation_timestamp import current_timestamp
+from datamodel_code_generator._message_text import english_list
+from datamodel_code_generator._module_paths import is_package_init
+from datamodel_code_generator._option_stages import _resolve_run_options
+from datamodel_code_generator._paths import (
+    concrete,
+    concrete_parent,
+    file_uri,
+    lexical,
+    output_files,
+    output_layout,
+    overlaps,
+    resolved,
+    working_directory,
+)
+from datamodel_code_generator._process_state import PROCESS_STATE_LOCK
+from datamodel_code_generator._python_syntax import normalize_newlines
+from datamodel_code_generator._shared_types import Error
+from datamodel_code_generator._target_config import (
+    _diagnostic,
+    config_error,
 )
 from datamodel_code_generator._target_documents import (
     ROOT_URN,
     DocumentTable,
     RootInput,
-    config_error,
     document_identity,
+    named_document,
     shown,
 )
+from datamodel_code_generator._target_naming import fold_key
+from datamodel_code_generator.enums import DataModelType, InputFileType, OpenAPIScope, StrictTypes
+from datamodel_code_generator.python_literal import stable_repr
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    import re
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
-    from datamodel_code_generator import _GenerationInput  # pyright: ignore[reportPrivateUsage]
     from datamodel_code_generator._api_types import ArtifactKind, TargetKind
+    from datamodel_code_generator._format_types import PythonVersion
     from datamodel_code_generator._openapi_generation import ModelGenerationProduct, SourceLease
     from datamodel_code_generator._publication import PublicationAnchor, StagedFile
+    from datamodel_code_generator._shared_types import GenerationInput as _GenerationInput
     from datamodel_code_generator._target_config import TargetConfig
     from datamodel_code_generator._target_contract import (
         GeneratedTypeContractBatch,
@@ -45,7 +95,7 @@ if TYPE_CHECKING:
     )
     from datamodel_code_generator._target_format import TargetCodeFormatter
     from datamodel_code_generator.config import GenerateConfig
-    from datamodel_code_generator.enums import DataModelType, OpenAPIScope
+    from datamodel_code_generator.enums import TargetPydanticVersion
     from datamodel_code_generator.remote_lock import RemoteReferenceLock
 
 _PYTHON_MINIMUM = (3, 11)
@@ -64,6 +114,31 @@ class RenderedFile:
     kind: str
     text: str
     verbatim: bool = False
+
+
+_RUNTIME: Final = Path(__file__).parent / "_runtime"
+
+
+def runtime_files(modules: Iterable[str]) -> Iterator[RenderedFile]:
+    """Yield the copies of the declared runtime modules and their packages' initializers, in ascending path order.
+
+    A target declares every module its capabilities need; the copy never follows the modules' imports. The coordinator
+    heads and encodes a copy without formatting it.
+    """
+    declared = set(modules)
+    packages = {(PurePosixPath(module).parent / "__init__.py").as_posix() for module in declared}
+    for path in sorted({"__init__.py", *packages, *declared}):
+        text = (_RUNTIME / path).read_text(encoding="utf-8")
+        yield RenderedFile(path=PurePosixPath("_runtime", path), kind="runtime", text=text, verbatim=True)
+
+
+def implementation_text(path: PurePosixPath) -> str:
+    """Return the text a rendered file holds where the finished text of an implementation module goes.
+
+    `path` is the module's path among the implementations of a `TargetRender`, which are finished like the other
+    modules first, so a README shows a stub as generation writes it.
+    """
+    return f"\x1fimplementation:{path.as_posix()}\x1f"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,7 +170,12 @@ class TargetRequest:
 
     @property
     def unresolved(self) -> str:
-        """Say why an operation reference resolved to nothing, naming the include filter when one is set."""
+        """Say why an operation reference resolved to nothing, naming the include filter when one is set.
+
+        The operations of an AsyncAPI input are its channels.
+        """
+        if self.batch.channels is not None:
+            return "selects no channel"
         if self.model_config.openapi_include_paths:
             return "selects no root path operation that --openapi-include-paths keeps"
         return "selects no root path operation"
@@ -103,13 +183,18 @@ class TargetRequest:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TargetRender:
-    """A target's rendered files and the runtime dependencies of its package.
+    """A target's rendered files, the runtime dependencies of its package, and what to do with it next.
 
-    A target raises `APIGenerationError` for its failures instead of returning error diagnostics.
+    `implementations` are the modules of the user's that the package imports, with stubs, under the directory that
+    holds the package; generation writes each only while it is missing. The paths of `next_steps` are relative to the
+    package, and those of its implementations to the directory that holds it. A target raises `APIGenerationError` for
+    its failures instead of returning error diagnostics.
     """
 
     files: tuple[RenderedFile, ...]
     dependencies: tuple[str, ...] = ()
+    implementations: tuple[RenderedFile, ...] = ()
+    next_steps: NextSteps
 
 
 class TargetGenerator(Protocol):
@@ -155,44 +240,81 @@ def prepare_target(
 ) -> GenerateConfig:
     """Validate target settings in the contract order and return the effective model settings.
 
-    The model settings stay as given, so a target writes the models a model-only run writes; a setting the target
-    needs but the settings lack is an `Error` that names the missing option.
+    The target's row of `_resolve_run_options` resolves the settings: a setting the target needs that no option,
+    configuration key, `generate()` argument, or preset set takes the value the target needs, as
+    `implied_target_settings` says, so a target writes the models a model-only run writes with those settings given; a
+    setting given a value the target cannot use is an `Error` that names the option. The checks after it read the
+    resolved settings.
     """
-    from datamodel_code_generator import (  # noqa: PLC0415
-        Error,
-        _prepare_generate_facade_config,  # pyright: ignore[reportPrivateUsage]
-    )
-    from datamodel_code_generator.enums import DataModelType  # noqa: PLC0415
+    from datamodel_code_generator._target_render import PYDANTIC_TARGET_MINIMUM  # noqa: PLC0415
 
-    if sys.version_info < _PYTHON_MINIMUM:
-        raise config_error(
-            code="E_PYTHON_UNSUPPORTED",
-            option_path=None,
-            message=f"The {generator.kind} target needs Python {_PYTHON_MINIMUM_TEXT} or later to run",
-        )
     if model_config.output is None:
         raise config_error(
             code="E_CONFIG_VALUE",
             option_path="model_config.output",
             message=f"The {generator.kind} target needs model_config.output",
         )
-    effective = _prepare_generate_facade_config(model_config)
-    if (requirement := model_requirement(effective.openapi_scopes, generator.selector)) is not None:
+
+    def after_implied_settings(config: GenerateConfig, implied: Mapping[str, Any]) -> None:
+        if config.use_missing_sentinel:
+            _check_pydantic_target(
+                generator,
+                config.output_model_type.value,
+                config.target_pydantic_version,
+                sentinel=True,
+                implied="use_missing_sentinel" in implied,
+            )
+        _warn_facade_dependencies(config)
+
+    effective = _resolve_run_options(
+        model_config,
+        ("preset", "implied-target", "sentinel", "implied-model"),
+        {"implied-target": after_implied_settings},
+    )
+    _check_facade_outputs(effective)
+    if (requirement := model_requirement(effective, generator.selector)) is not None:
         raise Error(requirement)
+    if (problem := strict_date_time_problem(effective, generator)) is not None:
+        raise Error(problem)
     if (backend := effective.output_model_type) not in generator.backends:
-        allowed = " or ".join(repr(item.value) for item in DataModelType if item in generator.backends)
+        allowed = english_list(
+            (stable_repr(item.value) for item in DataModelType if item in generator.backends), "or", "each"
+        )
         raise config_error(
             code=generator.unsupported_backend,
             option_path="model_config.output_model_type",
-            message=f"The {generator.kind} target does not support {backend.value!r}; use {allowed}",
+            message=f"The {generator.kind} target does not support {stable_repr(backend.value)}; use {allowed}",
         )
-    if effective.target_python_version.version_key < _PYTHON_MINIMUM:
+    if (problem := python_problem(effective, generator.kind)) is not None:
+        raise config_error(code="E_CONFIG_VALUE", option_path="model_config.target_python_version", message=problem)
+    if backend is DataModelType.PydanticV2Dataclass and not effective.use_missing_sentinel:
         raise config_error(
             code="E_CONFIG_VALUE",
-            option_path="model_config.target_python_version",
-            message=f"The {generator.kind} target needs a target Python version of {_PYTHON_MINIMUM_TEXT} or later",
+            option_path="model_config.use_missing_sentinel",
+            message=(
+                f"The {generator.kind} target needs model_config.use_missing_sentinel with --target-pydantic-version "
+                f"{PYDANTIC_TARGET_MINIMUM} for {stable_repr(backend.value)} models, whose fields cannot tell an unset "
+                "member from None"
+            ),
         )
-    if (problem := _root_problem(input_, effective)) is None:
+    _check_pydantic_target(generator, backend.value, effective.target_pydantic_version, sentinel=False)
+    if backend is DataModelType.MsgspecStruct and (
+        missing := tuple(
+            _diagnostic(
+                "E_CONFIG_VALUE",
+                f"model_config.{name}",
+                f"The {generator.kind} target needs model_config.{name} for {stable_repr(backend.value)} models, so "
+                f"that their {decoded} can be decoded",
+            )
+            for enabled, name, decoded in (
+                (effective.use_msgspec_tagged_unions, "use_msgspec_tagged_unions", "discriminated unions"),
+                (effective.use_msgspec_nullable_enum_alias, "use_msgspec_nullable_enum_alias", "enums that list null"),
+            )
+            if not enabled
+        )
+    ):
+        raise APIGenerationError(missing)
+    if (problem := _root_problem(input_)) is None:
         return effective
     option_path, message = problem
     raise APIGenerationError((
@@ -200,33 +322,96 @@ def prepare_target(
     ))
 
 
-def model_requirement(scopes: Iterable[OpenAPIScope] | None, selector: str) -> str | None:
-    """Return the "X requires Y" message for the api scope a target needs, or None while the scopes include it."""
-    from datamodel_code_generator.enums import OpenAPIScope  # noqa: PLC0415
+def implied_conflict(config: Any, generator: TargetGenerator) -> None:
+    """Refuse a given target pydantic version older than the MISSING sentinel the target implied needs, saying so.
 
-    if scopes is not None and OpenAPIScope.Api in scopes:
+    The command line's config names the settings its target implied in its record (stage `implied-target`).
+    """
+    backend = DataModelType(config.output_model_type).value
+    if "use_missing_sentinel" in config._run_options.staged_by("implied-target"):  # noqa: SLF001
+        _check_pydantic_target(generator, backend, config.target_pydantic_version, sentinel=True, implied=True)
+
+
+def python_problem(config: Any, kind: str) -> str | None:
+    """Say why a target cannot use a config's target Python version, naming the preset that set it, or None.
+
+    A preset refuses a target Python version given beside it that differs from its own, so with a preset the version
+    is the preset's. The command line drops the preset from the settings it generates with, so it asks before the run.
+    """
+    if (version := config.target_python_version).version_key >= _PYTHON_MINIMUM:
+        return None
+    message = f"The {kind} target needs a target Python version of {_PYTHON_MINIMUM_TEXT} or later"
+    if config.preset is None:
+        return message
+    from datamodel_code_generator.preset import _coerce_preset_name  # noqa: PLC0415
+
+    name = _coerce_preset_name(config.preset).value
+    return f"{message}, which the preset {name} sets to {version.value}: use a preset for Python 3.11 or later"
+
+
+def _check_pydantic_target(
+    generator: TargetGenerator,
+    backend: str,
+    target: TargetPydanticVersion | None,
+    *,
+    sentinel: bool,
+    implied: bool = False,
+) -> None:
+    """Refuse the target pydantic version a target cannot use, before the models are generated with it."""
+    from datamodel_code_generator._target_render import pydantic_target_problem  # noqa: PLC0415
+
+    if (needed := pydantic_target_problem(backend, target, sentinel=sentinel, implied=implied)) is not None:
+        raise config_error(
+            code="E_CONFIG_VALUE",
+            option_path="model_config.target_pydantic_version",
+            message=f"The {generator.kind} target {needed}",
+        )
+
+
+def model_requirement(config: GenerateConfig, selector: str) -> str | None:
+    """Return the "X requires Y" message for the api scope a target needs, or None while the scopes include it.
+
+    An AsyncAPI input, which has no api scope, needs none.
+    """
+    scopes = config.openapi_scopes
+    if InputFileType(config.input_file_type) is InputFileType.AsyncAPI or (
+        scopes is not None and OpenAPIScope.Api in scopes
+    ):
         return None
     return f"{selector} requires --openapi-scopes to include api"
 
 
-def _root_problem(input_: _GenerationInput, effective: GenerateConfig) -> tuple[str, str] | None:
-    from datamodel_code_generator.enums import InputFileType  # noqa: PLC0415
+_DATE_TIME_STRICT_TYPES = (StrictTypes.datetime, StrictTypes.date, StrictTypes.time)
 
+
+def strict_date_time_problem(config: GenerateConfig, generator: TargetGenerator) -> str | None:
+    """Say why a target cannot use the date and time values of `--strict-types`, or None.
+
+    A target reads date and time values from text, which `Strict()` rejects, so it refuses the first value given.
+    """
+    if (given := next((item for item in config.strict_types or () if item in _DATE_TIME_STRICT_TYPES), None)) is None:
+        return None
+    target = generator.selector.removeprefix("--generate-")
+    return (
+        f"--strict-types {given.value} is not supported with {generator.selector}: the generated {target} "
+        "reads date and time values from text, which strict mode rejects"
+    )
+
+
+def _root_problem(input_: _GenerationInput) -> tuple[str, str] | None:
     match input_:
         case list():
             return "input", "Target generation reads one root document, not a list"
         case Path() if input_.is_dir():
             return "input", "Target generation reads one root document, not a directory"
-        case _ if effective.input_file_type not in {InputFileType.Auto, InputFileType.OpenAPI}:
-            return "model_config.input_file_type", "Target generation reads an OpenAPI document"
     return None
 
 
 def _root_input(input_: _GenerationInput, cwd: Path) -> RootInput:
     match input_:
         case Path():
-            path = (cwd / input_.expanduser()).resolve()
-            return RootInput(path.as_uri(), path.parent)
+            path = resolved(input_, cwd)
+            return RootInput(file_uri(path), path.parent)
         case ParseResult():
             return RootInput(input_.geturl(), cwd)
     return RootInput(ROOT_URN, cwd)
@@ -236,18 +421,13 @@ def _remote_lock(
     input_: _GenerationInput, config: GenerateConfig, target: TargetConfig, cwd: Path
 ) -> tuple[GenerateConfig, RemoteReferenceLock | None]:
     """Resolve the remote lock of the models; an update must not overlap the package, as it must not the models."""
-    from datamodel_code_generator import (  # noqa: PLC0415
-        _prepare_atomic_generation_remote_lock,  # pyright: ignore[reportPrivateUsage]
-        _resolve_generation_remote_lock,  # pyright: ignore[reportPrivateUsage]
-    )
+    from datamodel_code_generator._lock_plan import owns_lock_update  # noqa: PLC0415
 
-    if config.update_lock and not config.remote_lock_resolved:
+    if owns_lock_update(config):
         config, lockfile, lock = _prepare_atomic_generation_remote_lock(input_, config, cwd)
-        package = Path(os.path.abspath(cwd / target.output.expanduser()))  # noqa: PTH100
-        if any(lockfile.is_relative_to(root) or root.is_relative_to(lockfile) for root in (package, package.resolve())):
-            from datamodel_code_generator import Error  # noqa: PLC0415
-
-            label = (target._option_prefix or "target").capitalize()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        package = lexical(target.output, cwd)
+        if any(overlaps(lockfile, root) for root in (package, package.resolve())):
+            label = (target._option_prefix or "target").capitalize()  # noqa: SLF001
             msg = f"{label} output and Remote lock paths must not overlap: {package}"
             raise Error(msg)
         return config, lock
@@ -259,37 +439,35 @@ def _staging(stack: ExitStack, destination: Path, cwd: Path, around: Path | None
 
     Models inside the target package are then staged beside the package, so a render writes nothing into it.
     """
-    full = cwd / destination.expanduser()
-    location = Path(os.path.abspath(full))  # noqa: PTH100
-    if around is not None and (outer := (cwd / around.expanduser()).resolve()) in full.resolve().parents:
-        location = outer
-    parent = location.parent
-    while not parent.exists():
-        parent = parent.parent
-    return Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".datamodel-codegen-", dir=parent)))
+    from datamodel_code_generator._publication import staging_directory_for  # noqa: PLC0415
+
+    return Path(stack.enter_context(staging_directory_for(destination, cwd=cwd, around=around)))
 
 
 def _staged_models(staged: Path, output: Path, encoding: str) -> tuple[ModelArtifact, ...]:
     from datamodel_code_generator._target_contract import ModelArtifact  # noqa: PLC0415
 
-    if staged.is_file():
-        return (ModelArtifact((output.name,), staged.read_bytes(), encoding),)
-    files = sorted((path.relative_to(staged).parts, path) for path in staged.rglob("*") if path.is_file())
-    return tuple(ModelArtifact(parts, path.read_bytes(), encoding) for parts, path in files)
+    return tuple(
+        ModelArtifact(parts or (output.name,), path.read_bytes(), encoding)
+        for parts, path in sorted(output_files(staged))
+    )
 
 
 def _generate_models(
-    input_: _GenerationInput, config: GenerateConfig, target: TargetConfig, cwd: Path, *, use_output_cwd: bool
+    input_: _GenerationInput,
+    config: GenerateConfig,
+    target: TargetConfig,
+    cwd: Path,
+    *,
+    use_output_cwd: bool,
+    compares: bool = False,
 ) -> _Models:
-    from datamodel_code_generator import (  # noqa: PLC0415
-        _absolute_generation_path,  # pyright: ignore[reportPrivateUsage]
-        _default_input_filename,  # pyright: ignore[reportPrivateUsage]
-        _output_context_path,  # pyright: ignore[reportPrivateUsage]
-        _read_custom_file_header,  # pyright: ignore[reportPrivateUsage]
-        _run_generation,  # pyright: ignore[reportPrivateUsage]
-        _settings_path_from,  # pyright: ignore[reportPrivateUsage]
-    )
     from datamodel_code_generator._openapi_generation import TargetGenerationSession  # noqa: PLC0415
+    from datamodel_code_generator._publication import (  # noqa: PLC0415
+        STAGED_METADATA_NAME,
+        STAGED_OUTPUT_NAME,
+        staged_artifact_path,
+    )
     from datamodel_code_generator._target_binding import MetadataCycleError  # noqa: PLC0415
 
     source = _root_input(input_, cwd)
@@ -301,28 +479,35 @@ def _generate_models(
     formatter_cwd = _output_context_path(_absolute_generation_path(output, cwd), cwd)
     settings_path = _settings_path_from(formatter_cwd, prepared.settings_path)
     with ExitStack() as stack:
-        staged_output = _staging(stack, output, cwd, target.output) / (output.name or "output")
-        if (cwd / output).is_dir():
-            staged_output.mkdir()
+        staged_output = staged_artifact_path(
+            _staging(stack, output, cwd, target.output),
+            output,
+            STAGED_OUTPUT_NAME,
+            make_directory=(cwd / output).is_dir(),
+        )
         updates: dict[str, Any] = {"output": staged_output}
         if (metadata := config.emit_model_metadata) is not None:
-            updates["emit_model_metadata"] = _staging(stack, metadata, cwd) / (metadata.name or "model-metadata.json")
+            updates["emit_model_metadata"] = staged_artifact_path(
+                _staging(stack, metadata, cwd), metadata, STAGED_METADATA_NAME, make_directory=False
+            )
         staged = prepared.model_copy(update=updates)
-        staged._logical_output = output  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
-        staged._logical_model_metadata = prepared.emit_model_metadata  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        staged._logical_output = output  # noqa: SLF001
+        staged._logical_model_metadata = prepared.emit_model_metadata  # noqa: SLF001
         if lock is not None or not staged.remote_lock_resolved:
             staged.resolve_remote_lock(lock)
         session = TargetGenerationSession(
-            output=output, model_package=target.model_package, root_selector_document=source.identity
+            output=output,
+            model_package=target.model_package,
+            root_selector_document=source.identity,
+            serves_source=target._serves_source,  # noqa: SLF001
         )
         try:
             _run_generation(input_, staged, cwd, use_output_cwd=use_output_cwd, capture=session)
+            _refuse_output_layout(output_layout(staged_output), cwd / output, compares=compares)
             artifacts = _staged_models(staged_output, output, prepared.encoding)
             metadata_file = None if metadata is None else (metadata, updates["emit_model_metadata"].read_bytes())
             product = session.take_product(artifacts, allow_empty_api=True)
         except MetadataCycleError as error:
-            from datamodel_code_generator._target_documents import named_document  # noqa: PLC0415
-
             identity = document_identity(error.document, source.base)
             named = "" if identity == source.identity else named_document(identity, identity)
             raise APIGenerationError((
@@ -339,7 +524,7 @@ def _generate_models(
         return _Models(
             product=product,
             artifacts=artifacts,
-            single=staged_output.is_file(),
+            single=output_layout(staged_output) == "module",
             metadata=metadata_file,
             lock=lock,
             source=source,
@@ -355,12 +540,24 @@ def _generate_models(
         )
 
 
-def _is_python(path: PurePosixPath) -> bool:
+def _is_python(path: PurePath) -> bool:
     return path.suffix in {".py", ".pyi"}
 
 
+def file_encoding(path: PurePath, encoding: str, kind: ArtifactKind | None = None) -> str:
+    """Return the encoding a generated file is written in: models and Python files in `encoding`, else UTF-8."""
+    return encoding if kind == "model" or _is_python(path) else "utf-8"
+
+
+def artifact_text(artifact: GeneratedArtifact, encoding: str) -> str:
+    """Read a rendered file as its written file reads, in the encoding it is written in."""
+    return TextIOWrapper(
+        BytesIO(artifact.content), encoding=file_encoding(artifact.path, encoding, artifact.kind)
+    ).read()
+
+
 def _normalized(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+    text = normalize_newlines(text).rstrip("\n")
     return f"{text}\n" if text else ""
 
 
@@ -391,12 +588,46 @@ def _root_operations(batch: GeneratedTypeContractBatch) -> tuple[OperationContra
     )
 
 
-def _collision_key(path: Path) -> str:
-    return unicodedata.normalize("NFC", str(path)).casefold()
+def _collision_key(path: Path, target_python_version: PythonVersion) -> str:
+    """Return the key two paths compare in, as case-insensitive file systems compare them."""
+    return fold_key(str(path), target_python_version)
+
+
+def _present(location: Path) -> bool:
+    """Return whether a user module exists, as its file or as a package directory that Python imports instead."""
+    return location.exists() or (not is_package_init(location.name) and location.with_suffix("").is_dir())
+
+
+def _located(steps: NextSteps, package: Path, kept: frozenset[Path], cwd: Path) -> NextSteps:
+    """Return a target's next steps with the paths of the files it names, saying which implementations it creates.
+
+    An implementation that is a package names its initializer.
+    """
+    home = package.parent
+    return replace(
+        steps,
+        readme=package / steps.readme,
+        entrypoint=None if steps.entrypoint is None else package / steps.entrypoint,
+        implementations=tuple(_implementation(item, home / item.path, kept, cwd) for item in steps.implementations),
+    )
+
+
+def _implementation(item: Implementation, path: Path, kept: frozenset[Path], cwd: Path) -> Implementation:
+    """Return a user module at its path, created unless kept: its module file, or a package's initializer instead."""
+    if not (cwd / path).exists() and (cwd / (directory := path.with_suffix(""))).is_dir():
+        return replace(item, path=directory / "__init__.py", created=False)
+    return replace(item, path=path, created=path not in kept)
+
+
+def _collision(message: str, path: Path) -> Diagnostic:
+    """Report files of a run that cannot be written or imported together, at the path named in messages."""
+    return Diagnostic(
+        code="E_PATH_COLLISION", severity="error", stage="publication", message=message, artifact_path=path.as_posix()
+    )
 
 
 class _Planner:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         models: _Models,
         effective: GenerateConfig,
@@ -405,15 +636,17 @@ class _Planner:
         *,
         models_module: bool = False,
         shown_root: Path | None = None,
+        job: str = "",
     ) -> None:
         self.models = models
+        self.job = job
         self.models_module = models_module
         self.effective = effective
         self.config = config
         self.generator = generator
         self.cwd = models.cwd
         self.shown_root = self.cwd if shown_root is None else shown_root
-        self.root = (self.cwd / config.output.expanduser()).resolve()
+        self.root = resolved(config.output, self.cwd)
         self.documents = DocumentTable(models.product.batch, models.source)
         self.operations: dict[str, OperationContract] = {}
 
@@ -455,6 +688,7 @@ class _Planner:
         """
         output = self.effective.output
         assert output is not None
+        target = self.effective.target_python_version
         roots = [self.root, *(() if self.models.single else ((self.cwd / output).resolve(),))]
         parents: dict[Path, Path] = {}
         directories: set[str] = set()
@@ -463,30 +697,22 @@ class _Planner:
         for artifact in artifacts:
             location = self.cwd / artifact.path
             if (parent := parents.get(location.parent)) is None:
-                parent = parents[location.parent] = location.parent.resolve()
+                parent = parents[location.parent] = concrete_parent(location)
                 for directory in (parent, *parent.parents):
-                    directories.add(key := _collision_key(directory))
-                    if any(directory == root or root in directory.parents for root in roots):
+                    directories.add(key := _collision_key(directory, target))
+                    if any(directory.is_relative_to(root) for root in roots):
                         packages.add(key)
             locations.append(parent / location.name)
         seen: set[str] = set()
         problems: list[Diagnostic] = []
         for artifact, location in zip(artifacts, locations, strict=True):
             message = None
-            if (key := _collision_key(location)) in seen or key in directories:
+            if (key := _collision_key(location, target)) in seen or key in directories:
                 message = "Two generated files resolve to the same path"
-            elif location.suffix == ".py" and _collision_key(location.with_suffix("")) in packages:
+            elif location.suffix == ".py" and _collision_key(location.with_suffix(""), target) in packages:
                 message = "The module has the name of a generated package directory beside it"
             if message is not None:
-                problems.append(
-                    Diagnostic(
-                        code="E_PATH_COLLISION",
-                        severity="error",
-                        stage="ownership",
-                        message=message,
-                        artifact_path=shown(artifact.path, self.cwd).as_posix(),
-                    )
-                )
+                problems.append(_collision(message, shown(artifact.path, self.cwd)))
             seen.add(key)
         if problems:
             raise APIGenerationError(tuple(problems))
@@ -494,7 +720,11 @@ class _Planner:
     def project(self) -> GeneratedProject:
         models, config, generator = self.models, self.config, self.generator
         operations = _root_operations(models.product.batch)
-        self.operations = {operation.id.use_site.pointer: operation for operation in operations}
+        handshakes = (channel.handshake for channel in models.product.batch.channels or ())
+        self.operations = {
+            operation.id.use_site.pointer: operation
+            for operation in (*operations, *(handshake for handshake in handshakes if handshake is not None))
+        }
         rendered = generator.render(
             TargetRequest(
                 config=config,
@@ -510,7 +740,14 @@ class _Planner:
                 shown_root=self.shown_root,
             )
         )
-        finished = _Finisher(self).finish(rendered)
+        home = config.output.parent
+        kept = {
+            file.path: home.joinpath(*file.path.parts)
+            for file in rendered.implementations
+            if _present(self.cwd / home.joinpath(*file.path.parts))
+        }
+        finished, stubs = self.finish(rendered)
+        written = [file for file in stubs if file.path not in kept]
         artifacts = (
             *(self.artifact(self.model_path(artifact), "model", artifact.content) for artifact in models.artifacts),
             *(self.artifact(config.output.joinpath(*file.path.parts), "target", file.content) for file in finished),
@@ -520,32 +757,215 @@ class _Planner:
                 else (self.artifact(models.metadata[0], "model_metadata", models.metadata[1]),)
             ),
             *self.lock_artifacts(),
+            *(
+                GeneratedArtifact(
+                    path=home.joinpath(*file.path.parts), kind="implementation", action="write", content=file.content
+                )
+                for file in written
+            ),
+            *(
+                GeneratedArtifact(path=path, kind="implementation", action="keep", content=b"")
+                for path in kept.values()
+            ),
         )
+        artifacts, taken_over = self.check_services(artifacts)
         self.check_collisions(artifacts)
-        return GeneratedProject(target=generator.kind, artifacts=artifacts, dependencies=rendered.dependencies)
+        steps = _located(rendered.next_steps, config.output, frozenset(kept.values()), self.cwd)
+        return GeneratedProject(
+            target=generator.kind,
+            artifacts=artifacts,
+            dependencies=rendered.dependencies,
+            next_steps=steps if taken_over is None else replace(steps, taken_over=taken_over),
+        )
+
+    def check_services(
+        self, artifacts: tuple[GeneratedArtifact, ...]
+    ) -> tuple[tuple[GeneratedArtifact, ...], str | None]:
+        """Refuse a package of implementations that another server package uses, or that models or a module shadow.
+
+        Python would import one of a module beside the server package and the package instead of the other, and a
+        models package would be the package itself. One parent package holds one server package: another server package
+        generated beside this one refuses the run, since both would import their implementations from the package,
+        whatever the docstring of its initializer says. Without one, the docstring naming another server package, gone,
+        renamed or moved, or this one spelled from another import root, leaves the package to this one, whose name the
+        docstring then records; the artifacts come back with that initializer and the name of the package it took the
+        package over from.
+        """
+        if not (paths := [artifact.path for artifact in artifacts if artifact.kind == "implementation"]):
+            return artifacts, None
+        module = (package := paths[0].parent).with_suffix(".py")
+        models = [artifact.path for artifact in artifacts if artifact.kind == "model"]
+        services = services_package(server := self.config.package)
+        job = f" of job '{self.job}'" if self.job else ""
+        clash = f"the {services} package, from which {server}.main{job} imports your implementations"
+        remedy = "put the server package under a parent package of its own"
+        path = package
+        if found := next((path for path in models if path in {module, package}), None):
+            path, message = found, f"The models module has the name of {clash}: name the models otherwise, or {remedy}"
+        elif any(path.is_relative_to(package) for path in models):
+            message = f"The models package would be {clash}: name the models otherwise, or {remedy}"
+        elif (self.cwd / module).is_file():
+            path, message = module, f"This module of yours has the name of {clash}: rename the module, or {remedy}"
+        elif other := self.other_server(package.parent, server):
+            message = (
+                f"The server packages {other[0]}, generated before, and {server}{job} would both import their "
+                f"implementations from the {services} package: put each server package under a parent package of its "
+                f"own, or delete the directory {shown(other[1], self.cwd).as_posix()} of {other[0]} when it is no "
+                "longer used"
+            )
+        elif (owner := self.services_owner(path := package / "__init__.py")) is None or owner[1] == server:
+            return artifacts, None
+        else:
+            taken = self.artifact(path, "implementation", adopted(owner, server).encode(*self.codec))
+            return tuple(taken if artifact.path == path else artifact for artifact in artifacts), owner[1]
+        raise APIGenerationError((_collision(message, shown(path, self.cwd)),))
+
+    @property
+    def codec(self) -> tuple[str, str]:
+        """Return the encoding of the user's modules, and the error handler that keeps undecodable bytes as they are."""
+        return self.effective.encoding, "surrogateescape"
+
+    def services_owner(self, initializer: Path) -> re.Match[str] | None:
+        """Return where the docstring of an existing initializer of implementations names its server package."""
+        if not (location := self.cwd / initializer).is_file():
+            return None
+        return implementations_owner(location.read_bytes().decode(*self.codec))
+
+    def other_server(self, directory: Path, server: str) -> tuple[str, Path] | None:
+        """Return the name and directory of a server package generated in `directory` other than this one, if any.
+
+        A generated server package is a directory with a `_generated` directory and an initializer whose docstring says
+        it is one, whether its `main.py` is there or not.
+        """
+        if not (home := self.cwd / directory).is_dir():
+            return None
+        for location in sorted(home.iterdir()):
+            if (
+                (initializer := location / "__init__.py").is_file()
+                and (location / "_generated").is_dir()
+                and location.resolve() != self.root
+                and (name := generated_server(initializer.read_bytes().decode(*self.codec), location.name, server))
+                is not None
+            ):
+                return name, directory / location.name
+        return None
 
     def planned(self) -> PlannedTarget:
         models, output = self.models, self.effective.output
         return PlannedTarget(
             project=self.project(),
             cwd=self.cwd,
+            name=self.config.package,
             package=self.config.output,
             models=None if models.single else output,
             lock=models.lock,
             timestamp=self.effective._generation_timestamp,  # noqa: SLF001
         )
 
+    def finish(self, rendered: TargetRender) -> tuple[tuple[PlannedFile, ...], tuple[PlannedFile, ...]]:
+        """Format, head, and encode every file like a model file, from the model output settings.
+
+        Imports used only for type checking move into `TYPE_CHECKING` blocks as they do in the models' modules: a target
+        package is a multi-module output of the model backend, so the backend decides the default. The implementations
+        are formatted the same way, without the generated header, returned second, and put where a text file holds
+        their `implementation_text`. Every final text, Ruff's output included (it stages UTF-8 whatever the encoding),
+        is checked against the encoding of its file before any is encoded, as model files are before any is written.
+        """
+        from datamodel_code_generator._target_format import TargetCodeFormatter  # noqa: PLC0415
+        from datamodel_code_generator.format import _model_formatter_arguments  # noqa: PLC0415
+        from datamodel_code_generator.model import get_data_model_types  # noqa: PLC0415
+
+        effective, models = self.effective, self.models
+        backend = get_data_model_types(
+            effective.output_model_type,
+            effective.target_python_version,
+            target_pydantic_version=effective.target_pydantic_version,
+        ).data_model
+        files = (*rendered.files, RenderedFile(path=PurePosixPath("py.typed"), kind="typing", text=""))
+        formatter = TargetCodeFormatter(
+            settings_path=models.settings_path,
+            model_package=self.config.model_package,
+            package=self.config.package,
+            defer_formatting=True,
+            formatter_cwd=models.formatter_cwd,
+            **_model_formatter_arguments(
+                effective, custom_formatters=effective.custom_formatters, backend=backend, is_multi_module_output=True
+            ),
+        )
+        custom_header = models.custom_header
+        header = _format_file_header(*_build_file_header_parts(custom_header, effective), models.filename)
+        formatted = {file.path for file in files if _is_python(file.path) and not file.verbatim}
+        texts: dict[PurePosixPath, str] = {}
+        for file in files:
+            body = formatter.format_code(file.text) if file.path in formatted else file.text
+            texts[file.path] = (
+                _build_module_content(body, header, has_custom_file_header=bool(custom_header))
+                if _is_python(file.path)
+                else body
+            )
+        own = {file.path: formatter.format_code(file.text) for file in rendered.implementations}
+        self.defer(formatter, texts, formatted, own)
+        for key, value in list(texts.items()):
+            if not _is_python(key):
+                for path, text in own.items():
+                    value = value.replace(implementation_text(path), text.rstrip("\n"))  # noqa: PLW2901
+                texts[key] = value
+        for path, text in (*texts.items(), *own.items()):
+            _ensure_output_text_encodable(text, self.encoding(path))
+        return self.encoded(texts), self.encoded(own)
+
+    def encoding(self, path: PurePosixPath) -> str:
+        """Return the encoding a file is written in: Python files in the model encoding, other text as UTF-8."""
+        return file_encoding(path, self.effective.encoding)
+
+    def encoded(self, texts: dict[PurePosixPath, str]) -> tuple[PlannedFile, ...]:
+        """Encode formatted texts as their files hold them."""
+        return tuple(
+            PlannedFile(path=path, content=_written(_normalized(text), self.encoding(path)))
+            for path, text in texts.items()
+        )
+
+    def defer(
+        self,
+        formatter: TargetCodeFormatter,
+        texts: dict[PurePosixPath, str],
+        paths: set[PurePosixPath],
+        own: dict[PurePosixPath, str],
+    ) -> None:
+        """Run the Ruff formatters once over the formatted files, staged beside the target like a model directory.
+
+        The staged package keeps the target directory's name, which Ruff reads as the package name, and the user
+        modules, `own`, are staged beside it as they lie beside the package. Ruff reads and writes UTF-8 only, so the
+        staged files are UTF-8 whatever encoding the files are written in.
+        """
+        from datamodel_code_generator.format import _RUFF_ENCODING  # noqa: PLC0415
+
+        if not paths or not RUFF_FORMATTERS.intersection(formatter.formatters):
+            return
+        with ExitStack() as stack:
+            staged = _staging(stack, self.config.output, self.cwd) / self.root.name
+            files = [*((staged, path, texts) for path in paths), *((staged.parent, path, own) for path in own)]
+            for base, path, held in files:
+                (location := base.joinpath(*path.parts)).parent.mkdir(parents=True, exist_ok=True)
+                location.write_text(held[path], encoding=_RUFF_ENCODING)
+            for directory in dict.fromkeys((staged, *(staged.parent / path.parts[0] for path in own))):
+                formatter.format_directory(directory)
+            for base, path, held in files:
+                held[path] = base.joinpath(*path.parts).read_text(encoding=_RUFF_ENCODING)
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlannedTarget:
     """A rendered target and where its files go, for a caller that writes it now or later with other files.
 
-    `models` is the models directory, or None for a models file. `lock` is the remote lock update that the target
-    publishes with its files, None when the caller owns the lock the models record into.
+    `name` is the package's import name and `package` its directory. `models` is the models directory, or None for a
+    models file. `lock` is the remote lock update that the target publishes with its files, None when the caller owns
+    the lock the models record into.
     """
 
     project: GeneratedProject
     cwd: Path
+    name: str
     package: Path
     models: Path | None
     lock: RemoteReferenceLock | None
@@ -557,6 +977,30 @@ class PlannedTarget:
             return self.package
         return self.models if artifact.kind == "model" else None
 
+    @property
+    def services(self) -> Path | None:
+        """Return the package of the user's implementations a server package imports, or None for other targets."""
+        return next((item.path.parent for item in self.project.artifacts if item.kind == "implementation"), None)
+
+
+def check_shared_services(job: str, target: PlannedTarget, earlier: Iterable[tuple[str, PlannedTarget]]) -> None:
+    """Refuse a server package of a batch job whose `services` package a server package of an earlier job imports.
+
+    Both would import their implementations from it, so the batch is refused while it plans, whether it writes or
+    checks its files.
+    """
+    if (services := target.services) is None:
+        return
+    location = (target.cwd / services).resolve()
+    for owner, planned in earlier:
+        if planned.services is not None and (planned.cwd / planned.services).resolve() == location:
+            message = (
+                f"The server packages {planned.name} of job '{owner}' and {target.name} of job '{job}' would both "
+                f"import their implementations from the {services_package(target.name)} package: put each server "
+                "package under a parent package of its own"
+            )
+            raise APIGenerationError((_collision(message, shown(services, target.cwd)),))
+
 
 def _stage(target: PlannedTarget, artifacts: Iterable[GeneratedArtifact], stack: ExitStack) -> list[StagedFile]:
     """Stage every changed file for the model journal, in a private directory that the stack removes.
@@ -565,18 +1009,23 @@ def _stage(target: PlannedTarget, artifacts: Iterable[GeneratedArtifact], stack:
     file within one filesystem, also into an output directory that is a mount point. A file that already holds its
     bytes is left out, so an unchanged target stages nothing and writes nothing. The journal reports a staged module
     that a package directory shadows, so an unchanged one is reported here: a run warns whether or not it writes.
+    The Python files that the target output holds and the run does not generate are reported before any is written.
     """
     from datamodel_code_generator._shadowed_modules import warn_shadowed_modules  # noqa: PLC0415
 
     planned = tuple(artifacts)
+    _warn_leftover(target)
     warn_shadowed_modules(target.cwd / artifact.path for artifact in planned if artifact.action == "unchanged")
     if not (changed := [artifact for artifact in planned if artifact.action == "write"]):
         return []
     from datamodel_code_generator._publication import (  # noqa: PLC0415
         StagedFile,
-        StagingDirectory,
         close_anchor,
         publication_anchor,
+    )
+    from datamodel_code_generator.remote_lock import (  # noqa: PLC0415
+        _open_lock_staging,
+        _staged_lock,
     )
 
     cwd = target.cwd
@@ -585,22 +1034,47 @@ def _stage(target: PlannedTarget, artifacts: Iterable[GeneratedArtifact], stack:
     for artifact in changed:
         if artifact.kind == "remote_lock":
             lock = cast("RemoteReferenceLock", target.lock)
-            stack.callback(close_anchor, anchor := publication_anchor(lock.path.parent))
-            lock_staging = StagingDirectory.create(anchor, prefix=".datamodel-codegen-lock-")
+            anchor, lock_staging = _open_lock_staging(lock.path.parent)
+            stack.callback(close_anchor, anchor)
             stack.callback(_quietly, lock_staging.cleanup)
-            files.append(cast("StagedFile", lock.stage(lock_staging))._replace(anchor=anchor))
+            files.append(_staged_lock(lock, lock_staging, anchor))
             continue
         destination = (directory := target.directory(artifact)) or artifact.path
         if (place := places.get(destination)) is None:
             location = cwd / destination
-            resolved = location.resolve() if directory else location.parent.resolve() / location.name
-            stack.callback(close_anchor, anchor := publication_anchor(resolved))
+            located = location.resolve() if directory else concrete(location)
+            stack.callback(close_anchor, anchor := publication_anchor(located))
             staging = stack.enter_context(tempfile.TemporaryDirectory(prefix=".datamodel-codegen-", dir=anchor.path))
-            place = places[destination] = (Path(staging), resolved, anchor)
-        staging, resolved, anchor = place
+            place = places[destination] = (Path(staging), located, anchor)
+        staging, located, anchor = place
         (source := staging / str(len(files))).write_bytes(artifact.content)
-        files.append(StagedFile(source, cwd / artifact.path, resolved / artifact.path.relative_to(destination), anchor))
+        files.append(StagedFile(source, cwd / artifact.path, located / artifact.path.relative_to(destination), anchor))
     return files
+
+
+def _warn_leftover(target: PlannedTarget) -> None:
+    """Warn about the Python files under the target output that the run does not generate, as `--check` lists them.
+
+    Models generated inside the target output are part of it. A run that plans no target file writes no package.
+    """
+    artifacts = target.project.artifacts
+    package, cwd = target.package, target.cwd
+    if not (generated := {artifact.path.relative_to(package) for artifact in artifacts if artifact.kind == "target"}):
+        return
+    from datamodel_code_generator._leftover_files import warn_leftover_files  # noqa: PLC0415
+
+    root = (cwd / package).resolve()
+    paths = [artifact.path for artifact in artifacts if artifact.kind == "model"]
+    steps = target.project.next_steps
+    home = next((shown(item.path.parent, cwd) for item in steps.implementations), None)
+    if (models := target.models) is None:
+        generated.update(
+            location.relative_to(root) for path in paths if (location := (cwd / path).resolve()).is_relative_to(root)
+        )
+    elif (location := (cwd / models).resolve()).is_relative_to(root):
+        inner = location.relative_to(root)
+        generated.update(inner / path.relative_to(models) for path in paths)
+    warn_leftover_files(root, generated, shown(package, cwd), home)
 
 
 def publish_target(target: PlannedTarget) -> None:
@@ -613,25 +1087,20 @@ def _unshared(
 ) -> Iterator[GeneratedArtifact]:
     """Yield the artifacts of a job's target that no earlier job plans.
 
-    Jobs that share a models output plan each of its files once, and must plan the same content for it.
+    Jobs that share a models output plan each of its files once, and must plan the same content for it. No two jobs
+    plan one `services` package, which `check_shared_services` refused while the batch planned.
     """
     for artifact in target.project.artifacts:
         if artifact.kind != "model":
             yield artifact
             continue
         location = target.cwd / artifact.path
-        owner, planned = models.setdefault(location.parent.resolve(strict=False) / location.name, (job, artifact))
+        owner, planned = models.setdefault(concrete(location), (job, artifact))
         if planned is artifact:
             yield artifact
         elif planned.content != artifact.content:
             raise APIGenerationError((
-                Diagnostic(
-                    code="E_PATH_COLLISION",
-                    severity="error",
-                    stage="publication",
-                    message=f"Jobs '{owner}' and '{job}' generate different models",
-                    artifact_path=artifact.path.as_posix(),
-                ),
+                _collision(f"Jobs '{owner}' and '{job}' generate different models", artifact.path),
             ))
 
 
@@ -665,151 +1134,20 @@ def _quietly(cleanup: Callable[[], None]) -> None:
         cleanup()
 
 
-class _Finisher:
-    def __init__(self, planner: _Planner) -> None:
-        self.config = planner.config
-        self.effective = planner.effective
-        self.cwd = planner.cwd
-        self.models = planner.models
-        self.root = planner.root
-
-    def finish(self, rendered: TargetRender) -> tuple[PlannedFile, ...]:
-        """Format, head, and encode every file like a model file, from the model output settings.
-
-        Imports used only for type checking move into `TYPE_CHECKING` blocks as they do in the models' modules: a target
-        package is a multi-module output of the model backend, so the backend decides the default.
-        """
-        from datamodel_code_generator import (  # noqa: PLC0415
-            _build_file_header_parts,  # pyright: ignore[reportPrivateUsage]
-            _build_module_content,  # pyright: ignore[reportPrivateUsage]
-            _format_file_header,  # pyright: ignore[reportPrivateUsage]
-        )
-        from datamodel_code_generator._target_format import TargetCodeFormatter  # noqa: PLC0415
-        from datamodel_code_generator.format import resolve_use_type_checking_imports  # noqa: PLC0415
-        from datamodel_code_generator.model import get_data_model_types  # noqa: PLC0415
-
-        effective, models = self.effective, self.models
-        backend = get_data_model_types(
-            effective.output_model_type,
-            effective.target_python_version,
-            target_pydantic_version=effective.target_pydantic_version,
-        ).data_model
-        files = (*rendered.files, RenderedFile(path=PurePosixPath("py.typed"), kind="typing", text=""))
-        formatter = TargetCodeFormatter(
-            effective.target_python_version,
-            models.settings_path,
-            effective.wrap_string_literal,
-            skip_string_normalization=not effective.use_double_quotes,
-            model_package=self.config.model_package,
-            custom_formatters=effective.custom_formatters,
-            custom_formatters_kwargs=effective.custom_formatters_kwargs,
-            encoding=effective.encoding,
-            formatters=effective.formatters,
-            builtin_format_line_length=effective.builtin_format_line_length,
-            use_type_checking_imports=resolve_use_type_checking_imports(
-                effective.use_type_checking_imports,
-                is_multi_module_output=True,
-                formatters=effective.formatters,
-                requires_runtime_imports_with_ruff_check=backend.REQUIRES_RUNTIME_IMPORTS_WITH_RUFF_CHECK,
-            ),
-            defer_formatting=True,
-            formatter_cwd=models.formatter_cwd,
-        )
-        custom_header = models.custom_header
-        header = _format_file_header(*_build_file_header_parts(custom_header, effective), models.filename)
-        formatted = {file.path for file in files if _is_python(file.path) and not file.verbatim}
-        texts: dict[PurePosixPath, str] = {}
-        for file in files:
-            body = formatter.format_code(file.text) if file.path in formatted else file.text
-            texts[file.path] = (
-                _build_module_content(body, header, has_custom_file_header=bool(custom_header))
-                if _is_python(file.path)
-                else body
-            )
-        self.defer(formatter, texts, formatted)
-        texts = {path: _normalized(text) for path, text in texts.items()}
-        return tuple(
-            PlannedFile(path=path, content=_written(text, effective.encoding if _is_python(path) else "utf-8"))
-            for path, text in texts.items()
-        )
-
-    def defer(self, formatter: TargetCodeFormatter, texts: dict[PurePosixPath, str], paths: set[PurePosixPath]) -> None:
-        """Run the Ruff formatters once over the formatted files, staged beside the target like a model directory.
-
-        The staged package keeps the target directory's name, which Ruff reads as the package name.
-        """
-        from datamodel_code_generator._format_types import Formatter  # noqa: PLC0415
-
-        if not paths or not {Formatter.RUFF_CHECK, Formatter.RUFF_FORMAT}.intersection(formatter.formatters):
-            return
-        encoding = self.effective.encoding
-        with ExitStack() as stack:
-            staged = _staging(stack, self.config.output, self.cwd) / self.root.name
-            for path in paths:
-                (location := staged.joinpath(*path.parts)).parent.mkdir(parents=True, exist_ok=True)
-                location.write_text(texts[path], encoding=encoding)
-            formatter.format_directory(staged)
-            texts.update((path, staged.joinpath(*path.parts).read_text(encoding=encoding)) for path in paths)
-
-
-def _run_models(input_: _GenerationInput, effective: GenerateConfig, config: TargetConfig) -> _Models:
-    from datamodel_code_generator import _uses_legacy_process_state  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
-    from datamodel_code_generator._process_state import PROCESS_STATE_LOCK  # noqa: PLC0415
-
+def _run_models(
+    input_: _GenerationInput, effective: GenerateConfig, config: TargetConfig, *, compares: bool = False
+) -> _Models:
     if _uses_legacy_process_state(effective):
         with PROCESS_STATE_LOCK:
-            return _generate_models(input_, effective, config, Path.cwd(), use_output_cwd=True)
+            return _generate_models(
+                input_, effective, config, working_directory(), use_output_cwd=True, compares=compares
+            )
     with PROCESS_STATE_LOCK:
-        cwd = Path.cwd()
-    return _generate_models(input_, effective, config, cwd, use_output_cwd=False)
+        cwd = working_directory()
+    return _generate_models(input_, effective, config, cwd, use_output_cwd=False, compares=compares)
 
 
-def _plan(  # noqa: PLR0913
-    input_: _GenerationInput,
-    model_config: GenerateConfig,
-    config: TargetConfig,
-    generator: TargetGenerator,
-    *,
-    publish: bool,
-    timestamp: str | None = None,
-    models_module: bool = False,
-    shown_root: Path | None = None,
-) -> PlannedTarget:
-    """Render one target; a run that publishes it cannot leave a lock update another caller owns unpublished.
-
-    The files carry `timestamp` as their generation timestamp, or the current time without one. With
-    `models_module`, models generated as one file are planned as the module that the suffixless output names.
-    Warnings name target paths relative to `shown_root`, or to the working directory without one.
-    """
-    effective = prepare_target(input_, model_config, generator)
-    if publish and effective.remote_lock_resolved and getattr(effective.remote_lock, "update", False):
-        raise config_error(
-            code="E_CONFIG_CONFLICT",
-            option_path="model_config.update_lock",
-            message="A target run cannot publish a remote lock update that another caller owns",
-        )
-    if not effective.disable_timestamp and effective._generation_timestamp is None:  # noqa: SLF001
-        effective = effective.model_copy()
-        effective._generation_timestamp = (  # noqa: SLF001
-            timestamp or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        )
-    models = _run_models(input_, effective, config)
-    try:
-        return _Planner(
-            models, effective, config, generator, models_module=models_module, shown_root=shown_root
-        ).planned()
-    finally:
-        models.product.close()
-
-
-def render_target(
-    input_: _GenerationInput, *, model_config: GenerateConfig, config: TargetConfig, generator: TargetGenerator
-) -> GeneratedProject:
-    """Render one target and its models once, returning every generated file without writing it."""
-    return _plan(input_, model_config, config, generator, publish=False).project
-
-
-def plan_target(  # noqa: PLR0913
+def plan_target(
     input_: _GenerationInput,
     *,
     model_config: GenerateConfig,
@@ -819,29 +1157,46 @@ def plan_target(  # noqa: PLR0913
     timestamp: str | None = None,
     models_module: bool = False,
     shown_root: Path | None = None,
+    job: str = "",
+    compares: bool = False,
 ) -> PlannedTarget:
-    """Render one target like `render_target` for a caller that publishes it later, alone or with other files.
+    """Render one target and its models without writing them, for a caller that compares or publishes them later.
 
     A caller that publishes it with other files owns the remote lock the models record into, so the target leaves
-    the lock out. Targets published together pass on the `timestamp` of the first, so the models they share carry
-    one generation timestamp. `models_module` plans models generated as one file as the module `<output>.py`, and
-    warnings name target paths relative to `shown_root`, or to the working directory without one.
+    the lock out; one that will `publish` it alone cannot leave a lock update another caller owns unpublished. Targets
+    published together pass on the `timestamp` of the first, so the models they share carry one generation timestamp;
+    without one, the files carry the current time. `models_module` plans models generated as one file as the module
+    `<output>.py`, warnings name target paths relative to `shown_root`, or to the working directory without one, and
+    refusals name the batch `job` that plans the target. A target planned for `compares` against another input reads no
+    destination, so its models are not refused for a layout that cannot replace it.
     """
-    return _plan(
-        input_,
-        model_config,
-        config,
-        generator,
-        publish=publish,
-        timestamp=timestamp,
-        models_module=models_module,
-        shown_root=shown_root,
-    )
+    effective = prepare_target(input_, model_config, generator)
+    config.check_target(effective.target_python_version)
+    if publish and effective.remote_lock_resolved and getattr(effective.remote_lock, "update", False):
+        raise config_error(
+            code="E_CONFIG_CONFLICT",
+            option_path="model_config.update_lock",
+            message="A target run cannot publish a remote lock update that another caller owns",
+        )
+    if not effective.disable_timestamp and effective._generation_timestamp is None:  # noqa: SLF001
+        effective = effective.model_copy()
+        effective._generation_timestamp = (  # noqa: SLF001
+            timestamp or current_timestamp()
+        )
+    models = _run_models(input_, effective, config, compares=compares)
+    try:
+        return _Planner(
+            models, effective, config, generator, models_module=models_module, shown_root=shown_root, job=job
+        ).planned()
+    finally:
+        models.product.close()
 
 
 def generate_target(
     input_: _GenerationInput, *, model_config: GenerateConfig, config: TargetConfig, generator: TargetGenerator
 ) -> GeneratedProject:
     """Render one target and its models once, then write every changed file together, as an atomic model run does."""
-    publish_target(planned := _plan(input_, model_config, config, generator, publish=True))
+    publish_target(
+        planned := plan_target(input_, model_config=model_config, config=config, generator=generator, publish=True)
+    )
     return planned.project

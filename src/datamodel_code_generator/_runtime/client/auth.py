@@ -12,15 +12,20 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast, get_args
 
 import httpx2
+from typing_extensions import override
 
-from .errors import ConfigurationError, SDKError
+from ..model_codecs.media import TCHARS
+from ..model_codecs.parameters import cookie_octets, header_text
+from .errors import ConfigurationError, KnownReasonError, called
+from .positions import cookie_name, note_placed
 from .security import Credentials
+from .timing import checked_instance
 from .urls import request_origin
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator, Mapping
 
-    from .client import AsyncSend, Send
+    from .positions import AsyncSend, Send
     from .security import Placement, SecurityScheme
     from .urls import Origin
 
@@ -33,6 +38,7 @@ __all__ = (
     "Secret",
     "TokenSource",
     "UserPassword",
+    "checked_text",
 )
 
 AuthReason: TypeAlias = Literal[
@@ -51,26 +57,23 @@ OAuthErrorCode: TypeAlias = Literal[
     "invalid_scope",
 ]
 
-OAUTH_ERROR_CODES: Final[tuple[str, ...]] = get_args(OAuthErrorCode)
+OAUTH_ERROR_CODES: Final[tuple[str, ...]] = tuple(map(str, get_args(OAuthErrorCode)))
 Secret: TypeAlias = str | Callable[[], str]
 UserPassword: TypeAlias = tuple[str, str] | Callable[[], tuple[str, str]]
 
 _UNAUTHORIZED: Final = 401
 _CHALLENGE_ITEMS: Final = re.compile(r'(?:[^,"]|"(?:[^"\\]|\\.)*(?:"|$))+')
-_CHALLENGE: Final = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+)(?![ \t]*=)(?:[ \t]+(.*))?", re.DOTALL)
+_CHALLENGE: Final = re.compile(rf"({TCHARS})(?![ \t]*=)(?:[ \t]+(.*))?", re.DOTALL)
 _INVALID_TOKEN: Final = re.compile(r'error[ \t]*=[ \t]*(?:invalid_token|"invalid_token")', re.IGNORECASE)
-_HEADER_UNSAFE: Final = re.compile(r"[\x00-\x1f\x7f]")
-_COOKIE_UNSAFE: Final = re.compile(r'[\x00-\x20\x7f";,\\]')
+_SURROGATE: Final = re.compile(r"[\ud800-\udfff]")
 
 
-class AuthError(SDKError):
+class AuthError(KnownReasonError[AuthReason]):
     """Credential acquisition or a token exchange failed; the error itself keeps no credential material.
 
     A `provider_failed` error's cause is the application's own exception from its credential callable or callback. An
     OAuth rejection keeps the token endpoint's status and its standard error code.
     """
-
-    reason: AuthReason
 
     def __init__(
         self,
@@ -86,6 +89,7 @@ class AuthError(SDKError):
         self.status_code = status_code
         self.oauth_error: OAuthErrorCode | None = oauth_error
 
+    @override
     def _details(self) -> tuple[tuple[str, object], ...]:
         return (*super()._details(), ("status_code", self.status_code), ("oauth_error", self.oauth_error))
 
@@ -109,10 +113,10 @@ class SchemeCredentials(Credentials):
         """Keep the credentials given, leaving out None."""
         super().__init__(values)
         for name, value in self.values.items():
-            if not (isinstance(value, (str, tuple, TokenSource)) or callable(value)):
-                raise ConfigurationError(field_path=(name,), reason="invalid_type")
+            checked_instance(value, (str, tuple, TokenSource), (name,), callables=True)
 
-    def auth(  # noqa: PLR0913, PLR6301
+    @override
+    def auth(
         self,
         placements: tuple[Placement, ...],
         *,
@@ -133,16 +137,25 @@ class SchemeCredentials(Credentials):
         )
 
 
+def provider_failure(error: Exception) -> AuthError:
+    """Return the `provider_failed` error of an application's credential callable or callback, keeping its failure."""
+    return AuthError(reason="provider_failed", cause=error)
+
+
+def checked_text(field: str, *texts: str) -> None:
+    """Refuse credential text that UTF-8 cannot encode, a lone surrogate, which no request can send, by its field."""
+    if any(_SURROGATE.search(text) for text in texts):
+        raise ConfigurationError(field_path=(field,), reason="invalid_value")
+
+
+def basic_credentials(user: str, password: str) -> str:
+    """Return the credentials of the Basic scheme for a user and a password, as RFC 7617 writes them in UTF-8."""
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+
+
 def _called(value: object) -> object:
     """Return a credential's value for this request, calling a callable credential."""
-    if not callable(value):
-        return value
-    try:
-        return value()
-    except SDKError:
-        raise
-    except Exception as error:  # noqa: BLE001 - The application's callable failed; its cause is kept.
-        raise AuthError(reason="provider_failed", cause=error) from None
+    return called(value, provider_failure) if callable(value) else value
 
 
 def _pair(value: object) -> tuple[str, str] | None:
@@ -156,28 +169,37 @@ def _pair(value: object) -> tuple[str, str] | None:
 
 
 def _text(scheme: SecurityScheme, value: object) -> str:
-    """Return the wire text of a resolved credential, refusing a value of another type than its scheme's."""
+    """Return the wire text of a resolved credential, refusing a value of another type than its scheme's.
+
+    Text that UTF-8 cannot encode is refused as an unusable value, before any position takes it.
+    """
     if scheme.kind == "basic":
         if (pair := _pair(value)) is None:
             raise ConfigurationError(field_path=(scheme.name,), reason="invalid_type")
-        return "Basic " + base64.b64encode(f"{pair[0]}:{pair[1]}".encode()).decode("ascii")
+        checked_text(scheme.name, *pair)
+        return basic_credentials(*pair)
     if not isinstance(value, str):
         raise ConfigurationError(field_path=(scheme.name,), reason="invalid_type")
+    checked_text(scheme.name, value)
     return f"Bearer {value}" if scheme.kind == "bearer" else value
 
 
 def _place(request: httpx2.Request, scheme: SecurityScheme, text: str) -> None:
-    """Put a credential at its scheme's position, replacing any value already there."""
+    """Put a credential at its scheme's position, replacing any value already there.
+
+    A header credential must be header text, visible ASCII with inner spaces and tabs, as every header the client sends;
+    a cookie credential must be a cookie value.
+    """
     name = scheme.wire_name
     match scheme.location:
         case "query":
             request.url = request.url.copy_set_param(name, text)
             return
         case "cookie":
-            unsafe = _COOKIE_UNSAFE.search(text) is not None
+            unsafe = not cookie_octets(text)
         case _:
-            unsafe = _HEADER_UNSAFE.search(text) is not None
-    if unsafe or not text.isascii():
+            unsafe = not header_text(text)
+    if unsafe:
         raise ConfigurationError(field_path=(scheme.name,), reason="invalid_value")
     if scheme.location == "header":
         request.headers[name] = text
@@ -186,9 +208,22 @@ def _place(request: httpx2.Request, scheme: SecurityScheme, text: str) -> None:
         part
         for value in request.headers.get_list("cookie")
         for part in (item.strip(" \t") for item in value.split(";"))
-        if part and part.partition("=")[0].strip() != name
+        if part and cookie_name(part) != name
     ]
     request.headers["Cookie"] = "; ".join((*kept, f"{name}={text}"))
+
+
+def _revealing(scheme: SecurityScheme, value: object, text: str) -> tuple[str, ...]:
+    """Return the texts that reveal a placed credential, which a tool clears from the values it returns.
+
+    They are an API key as given and as a query field encodes it, a bearer token, or a Basic user, password, and the
+    credentials they write.
+    """
+    if scheme.kind != "api_key":
+        return (text.partition(" ")[2], *(_pair(value) or ()))
+    if scheme.location == "query":
+        return (text, str(httpx2.QueryParams({scheme.wire_name: text})).partition("=")[2])
+    return (text,)
 
 
 def _rejected(response: httpx2.Response, request: httpx2.Request, *, challenge_less: bool) -> bool:
@@ -233,6 +268,7 @@ class SchemeAuth(httpx2.Auth):
         async_send: AsyncSend | None = None,
     ) -> None:
         """Keep the placements, the origin they go to, whether a sent request replays, and the token senders."""
+        super().__init__()
         self.placements = placements
         self.origin = origin
         self.replayable = replayable
@@ -252,7 +288,9 @@ class SchemeAuth(httpx2.Auth):
 
     def _applied(self, request: httpx2.Request, values: list[object]) -> None:
         for (scheme, _), value in zip(self.placements, values, strict=True):
-            _place(request, scheme, _text(scheme, value))
+            text = _text(scheme, value)
+            _place(request, scheme, text)
+            note_placed(*_revealing(scheme, value, text))
 
     def _values(self, request: httpx2.Request, stale: dict[int, str] | None) -> tuple[list[object], dict[int, str]]:
         send = _timed(request, self.send)
@@ -278,6 +316,7 @@ class SchemeAuth(httpx2.Auth):
             values.append(_called(value))
         return values, tokens
 
+    @override
     def sync_auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response, None]:
         """Send the request with its credentials, and once more with a renewed token after a rejection."""
         if self._skipped(request):
@@ -287,11 +326,12 @@ class SchemeAuth(httpx2.Auth):
         self._applied(request, values)
         response = yield request
         if self._renewing(response, request, tokens):
-            response.read()
+            _ = response.read()
             values, _ = self._values(request, tokens)
             self._applied(request, values)
             yield request
 
+    @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         """Send the request with its credentials, and once more with a renewed token after a rejection."""
         if self._skipped(request):
@@ -301,7 +341,7 @@ class SchemeAuth(httpx2.Auth):
         self._applied(request, values)
         response = yield request
         if self._renewing(response, request, tokens):
-            await response.aread()
+            _ = await response.aread()
             values, _ = await self._avalues(request, tokens)
             self._applied(request, values)
             yield request

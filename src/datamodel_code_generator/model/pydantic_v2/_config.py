@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from datamodel_code_generator.enums import TargetPydanticVersion, _is_pydantic_version_at_least
+from datamodel_code_generator._requirements import pydantic_target_meets
+from datamodel_code_generator.enums import TargetPydanticVersion
+from datamodel_code_generator.model._decisions.extra_keys import CONFIG_EXTRA_KEYS, ConfigExtra, get_config_extra
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from datamodel_code_generator.types import DataType
 
@@ -20,43 +22,27 @@ class ConfigAttribute(NamedTuple):
     invert: bool
 
 
-ConfigExtra = Literal["'allow'", "'forbid'", "'ignore'"]
 ConfigParameterValue = bool | ConfigExtra | Literal['"python-re"'] | dict[str, Any]
-_CONFIG_EXTRA_KEYS: frozenset[str] = frozenset({
-    "additionalProperties",
-    "allow_extra_fields",
-    "extra_fields",
-    "force_extra_allow",
-    "unevaluatedProperties",
-})
 
 
-def get_config_extra(extra_template_data: dict[str, Any]) -> ConfigExtra | None:
-    """Get extra field configuration for ConfigDict."""
-    if extra_template_data.get("force_extra_allow"):
-        return "'allow'"
+def config_attributes(*, by_name: str, frozen: bool) -> list[ConfigAttribute]:
+    """Return the template-data keys a ``ConfigDict`` takes, writing population by field name as ``by_name``.
 
-    additional_properties = extra_template_data.get("additionalProperties")
-    unevaluated_properties = extra_template_data.get("unevaluatedProperties")
-    allow_extra_fields = extra_template_data.get("allow_extra_fields")
-    extra_fields = extra_template_data.get("extra_fields")
-
-    config_extra: ConfigExtra | None = None
-    if allow_extra_fields or extra_fields == "allow":
-        config_extra = "'allow'"
-    elif extra_fields == "forbid":
-        config_extra = "'forbid'"
-    elif extra_fields == "ignore":
-        config_extra = "'ignore'"
-    elif additional_properties is True:
-        config_extra = "'allow'"
-    elif additional_properties is False:
-        config_extra = "'forbid'"
-    elif unevaluated_properties is True:
-        config_extra = "'allow'"
-    elif unevaluated_properties is False:
-        config_extra = "'forbid'"
-    return config_extra
+    A Pydantic dataclass takes ``frozen`` as a decorator argument (``frozen=False``) instead.
+    """
+    return [
+        ConfigAttribute("allow_population_by_field_name", by_name, invert=False),
+        ConfigAttribute("populate_by_name", by_name, invert=False),
+        *(
+            (
+                ConfigAttribute("allow_mutation", "frozen", invert=True),
+                ConfigAttribute("frozen", "frozen", invert=False),
+            )
+            if frozen
+            else ()
+        ),
+        ConfigAttribute("use_attribute_docstrings", "use_attribute_docstrings", invert=False),
+    ]
 
 
 def get_config_attributes(
@@ -67,13 +53,53 @@ def get_config_attributes(
 ) -> list[ConfigAttribute]:
     """Get config attributes based on target Pydantic version."""
     target_version = extra_template_data.get("target_pydantic_version")
-    match target_version:
-        case TargetPydanticVersion() | str() if _is_pydantic_version_at_least(
-            target_version, TargetPydanticVersion.V2_11
-        ):
-            return config_attributes_v2_11
-        case _:
-            return config_attributes_v2
+    if isinstance(target_version, TargetPydanticVersion | str) and pydantic_target_meets(
+        "pydantic.validate_by_name", target_version
+    ):
+        return config_attributes_v2_11
+    return config_attributes_v2
+
+
+ARBITRARY_TYPES_ALLOWED_KEY = "arbitrary_types_allowed"
+_LEADING_CONFIG_KEYS: frozenset[str] = frozenset({
+    "extra",
+    "populate_by_name",
+    "validate_by_name",
+    "frozen",
+    "use_attribute_docstrings",
+})
+"""The items that ``build_base_config_parameters`` writes before ``arbitrary_types_allowed``."""
+
+
+def names_class_by_text(data_type: DataType) -> bool:
+    """Return whether the data type is a class named by text (``customTypePath``, or an unknown ``x-python-type``).
+
+    Its class is unknown without importing it, so a model that builds it assumes the class needs
+    ``arbitrary_types_allowed``: once the field types are final every model that builds it, from its own field, a
+    base, a collapsed root or a type alias, but a root model, which ``--use-root-model-any-for-custom-type-path`` gives
+    the key by proving the class (``_counts_classes_named_by_text``). The model that declares a ``customTypePath`` type
+    writes it at ``__init__`` already (``build_base_config_parameters``); an ``x-python-type`` that names a class the
+    generator does not know (``DataType.names_unknown_class``) is read only once the field types are final.
+    """
+    return data_type.is_custom_type or data_type.names_unknown_class
+
+
+def with_arbitrary_types_allowed(config_parameters: Mapping[str, object]) -> dict[str, object]:
+    """Return the config items with ``arbitrary_types_allowed`` where ``build_base_config_parameters`` puts it.
+
+    It comes after the items of the model's own settings (``extra``, population by name, ``frozen``, attribute
+    docstrings) and before the others, where a dataclass, which keeps the items in order, writes it.
+    """
+    items = list(config_parameters.items())
+    index = next((index for index, (key, _) in enumerate(items) if key not in _LEADING_CONFIG_KEYS), len(items))
+    return {**dict(items[:index]), ARBITRARY_TYPES_ALLOWED_KEY: True, **dict(items[index:])}
+
+
+def with_extra(config_parameters: Mapping[str, object], extra: str | None) -> dict[str, object]:
+    """Return the config items with ``extra`` set in place, else first, as ``build_base_config_parameters`` puts it."""
+    if "extra" in config_parameters:
+        return {**config_parameters, "extra": extra}
+    return {"extra": extra, **config_parameters}
 
 
 def build_base_config_parameters(
@@ -84,7 +110,15 @@ def build_base_config_parameters(
     config_attributes_v2_11: list[ConfigAttribute],
     include_extra: bool = True,
 ) -> dict[str, ConfigParameterValue]:
-    """Build shared ConfigDict parameters for Pydantic v2 models."""
+    """Build shared ConfigDict parameters for Pydantic v2 models.
+
+    A ``customTypePath`` type (``is_custom_type``) in the fields at ``__init__`` writes ``arbitrary_types_allowed``,
+    and the config keeps it where ``--type-overrides`` later replaces the type (row
+    ``legacy-custom-type-config-at-init``): the class is unknown, so the model assumes it needs the key. Once the
+    field types are final, every model that builds such a class with the config it applies gets the key from the same
+    reading, as do the classes of an input model, which the model's own config allows
+    (``_PydanticV2Model.finalize_type_alias_users``); there the key of an own field read here is already set.
+    """
     config_attributes = get_config_attributes(
         extra_template_data,
         config_attributes_v2=config_attributes_v2,
@@ -92,7 +126,7 @@ def build_base_config_parameters(
     )
     if (
         all_data_types == ()
-        and not (include_extra and not _CONFIG_EXTRA_KEYS.isdisjoint(extra_template_data))
+        and not (include_extra and not CONFIG_EXTRA_KEYS.isdisjoint(extra_template_data))
         and not any(from_ in extra_template_data for from_, _, _ in config_attributes)
     ):
         return {}
@@ -107,9 +141,7 @@ def build_base_config_parameters(
             value: bool = extra_template_data[from_]
             config_parameters[to] = not value if invert else value
 
-    for data_type in all_data_types:
-        if data_type.is_custom_type:  # pragma: no cover
-            config_parameters["arbitrary_types_allowed"] = True
-            break
+    if any(data_type.is_custom_type for data_type in all_data_types):
+        config_parameters[ARBITRARY_TYPES_ALLOWED_KEY] = True
 
     return config_parameters

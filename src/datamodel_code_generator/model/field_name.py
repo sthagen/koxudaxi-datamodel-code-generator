@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from keyword import iskeyword
 from typing import Final
 
+from typing_extensions import override
+
+from datamodel_code_generator._target_unicode import is_python_name
 from datamodel_code_generator.reference import FieldNameResolver
 
 PYDANTIC_BASE_MODEL_ATTRIBUTES: Final = frozenset({
@@ -133,20 +135,21 @@ PYDANTIC_BASE_MODEL_ATTRIBUTES: Final = frozenset({
 class PydanticFieldNameResolver(FieldNameResolver):
     """Resolve field names according to Pydantic BaseModel ownership rules."""
 
+    @override
     def get_valid_name(
         self,
         name: str,
         excludes: set[str] | None = None,
-        ignore_snake_case_field: bool = False,  # noqa: FBT001, FBT002
-        upper_camel: bool = False,  # noqa: FBT001, FBT002
+        ignore_snake_case_field: bool = False,
+        upper_camel: bool = False,
     ) -> str:
         """Convert a name to a valid Pydantic field name."""
         if (
             fast_name := self._get_valid_name_fast_path(
                 name,
                 excludes,
-                ignore_snake_case_field,
-                upper_camel,
+                ignore_snake_case_field=ignore_snake_case_field,
+                upper_camel=upper_camel,
             )
         ) is not None:
             return fast_name
@@ -156,15 +159,16 @@ class PydanticFieldNameResolver(FieldNameResolver):
         self,
         name: str,
         excludes: set[str] | None,
-        ignore_snake_case_field: bool,  # noqa: FBT001
-        upper_camel: bool,  # noqa: FBT001
+        *,
+        ignore_snake_case_field: bool,
+        upper_camel: bool,
     ) -> str | None:
         """Skip normalization for ordinary Pydantic field names."""
         if type(self) is not PydanticFieldNameResolver:
             return None
-        if not name.isascii() or not name.isidentifier() or name.startswith("_"):
+        if not is_python_name(name, rule="ascii") or name.startswith("_"):
             return None
-        if iskeyword(name) or self.capitalise_enum_members or upper_camel:
+        if self.capitalise_enum_members or upper_camel:
             return None
         if self.snake_case_field and not ignore_snake_case_field:
             return None
@@ -172,7 +176,8 @@ class PydanticFieldNameResolver(FieldNameResolver):
             return None
         return name if self._validate_field_name(name) else None
 
-    def _validate_field_name(self, field_name: str) -> bool:  # noqa: PLR6301
+    @override
+    def _validate_field_name(self, field_name: str) -> bool:
         """Check whether a field would shadow a Pydantic BaseModel attribute."""
         return field_name not in PYDANTIC_BASE_MODEL_ATTRIBUTES
 
@@ -182,7 +187,8 @@ class MsgspecFieldNameResolver(FieldNameResolver):
 
     FIELD_ASSIGNMENT_HELPER = "field"
 
-    def _validate_field_name(self, field_name: str) -> bool:  # noqa: PLR6301
+    @override
+    def _validate_field_name(self, field_name: str) -> bool:
         return field_name != "field"
 
 

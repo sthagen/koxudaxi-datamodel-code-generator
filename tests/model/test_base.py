@@ -11,7 +11,6 @@ from errno import ENOENT
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 from typing_extensions import TypedDict, Unpack
@@ -34,7 +33,6 @@ from datamodel_code_generator.model.base import (
     DataModel,
     DataModelFieldBase,
     TemplateBase,
-    _annotation_typing_import_names,
     _clear_custom_template_caches,
     _get_custom_template_signature,
     _get_environment,
@@ -47,7 +45,6 @@ from datamodel_code_generator.model.base import (
     _RenderedDataModelField,
     _safe_dataclass_arguments,
     _safe_extra_template_data,
-    _TypingImportRequirements,
     comment_safe,
     escape_docstring,
     format_docstring,
@@ -98,9 +95,10 @@ from datamodel_code_generator.python_literal import (
 )
 from datamodel_code_generator.reference import Reference
 from datamodel_code_generator.types import ANY, NONE, DataType, Types
+from tests.capabilities import needs
 from tests.conftest import assert_output
 
-_SYMLINK_CREATION_SKIP = pytest.mark.skipif(os.name == "nt", reason="symlink creation requires elevated privileges")
+_SYMLINK_CREATION_SKIP = needs("symlinks")
 
 
 class A(TemplateBase):
@@ -112,18 +110,16 @@ class A(TemplateBase):
 
     @property
     def template_file_path(self) -> Path:
-        """Return the template file path."""
         return self._path
 
     def render(self) -> str:
-        """Render the template."""
         return ""
 
 
 class B(DataModel):
     """Test helper class for DataModel testing with template path."""
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D107
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
 
     TEMPLATE_FILE_PATH = ""
@@ -214,13 +210,12 @@ def test_msgspec_apply_discriminator_tag() -> None:
         reference=Reference(path="Pet", original_name="Pet", name="Pet"),
     )
 
-    model.apply_discriminator_tag(field, "kind", "pet")
-
+    assert model.apply_discriminator_tag(field, "kind", "pet") is True
     assert model.extra_template_data["base_class_kwargs"] == {
         "tag_field": "'kind'",
         "tag": "'pet'",
     }
-    assert field.extras["is_classvar"] is True
+    assert field.extras == {}
 
 
 def test_msgspec_custom_template_data_keeps_raw_options() -> None:
@@ -256,18 +251,21 @@ def test_builtin_pydantic_config_literals_are_safe() -> None:
         def __str__(self) -> str:
             return "config object"
 
-    config_items = _safe_config_dict_items({
-        "alias_generator": "to_camel",
-        "legacy": "True",
-        "quoted": "'quoted'",
-        "number": "'1'",
-        "broken": "'broken\\'",
-        "nested": [{"value": "safe"}, ("one",)],
-        "fallback": StringOnly(),
-        "regex_engine": '"python-re"',
-        "not-valid": True,
-        "class": True,
-    })
+    config_items = _safe_config_dict_items(
+        {
+            "alias_generator": "to_camel",
+            "legacy": "True",
+            "quoted": "'quoted'",
+            "number": "'1'",
+            "broken": "'broken\\'",
+            "nested": [{"value": "safe"}, ("one",)],
+            "fallback": StringOnly(),
+            "regex_engine": '"python-re"',
+            "not-valid": True,
+            "class": True,
+        },
+        PythonVersion.PY_314,
+    )
 
     assert config_items == [
         ("alias_generator", "to_camel"),
@@ -779,8 +777,7 @@ def test_default_apply_discriminator_tag_is_noop() -> None:
         reference=Reference(path="Pet", original_name="Pet", name="Pet"),
     )
 
-    model.apply_discriminator_tag(field, "kind", "pet")
-
+    assert model.apply_discriminator_tag(field, "kind", "pet") is False
     assert model.extra_template_data == {}
     assert field.extras == {}
 
@@ -933,12 +930,12 @@ def test_legacy_relative_custom_root_template_remains_trusted() -> None:
     model = BaseModel(
         fields=[],
         reference=Reference(path="Model", original_name="Model", name="Model"),
-        custom_template_dir=Path("tests/data/templates_old_style"),
+        custom_template_dir=Path("tests/data/templates/pydantic"),
         extra_template_data=defaultdict(dict, {"Model": {"comment": RawComment()}}),
     )
 
     assert model._uses_custom_root_template
-    assert Path(model.template.filename).resolve() == Path("tests/data/templates_old_style/BaseModel.jinja2").resolve()
+    assert Path(model.template.filename).resolve() == Path("tests/data/templates/pydantic/BaseModel.jinja2").resolve()
     assert "\nraw_custom_marker = True" in model.render()
 
 
@@ -1007,7 +1004,6 @@ def test_direct_data_models_reuse_bounded_custom_template_cache(tmp_path: Path) 
             _refresh_custom_template_paths(tmp_path / f"signature-{index}")
         assert_output(
             f"{len(_missing_custom_template_state.signatures)}\n",
-            Path(__file__).parent.parent / "data/expected/model/custom_template_signature_cache_size.txt",
         )
     finally:
         _clear_custom_template_caches()
@@ -1065,13 +1061,6 @@ def test_custom_template_signature_tolerates_stat_errors(
 
     assert_output(
         _get_custom_template_signature(tmp_path).hex() + "\n",
-        Path(__file__).parent.parent
-        / "data/expected/model"
-        / (
-            "custom_template_signature_dangling_link.txt"
-            if failed_path_kind == "file"
-            else "custom_template_signature_empty.txt"
-        ),
     )
 
 
@@ -1084,7 +1073,6 @@ def test_custom_template_signature_tracks_root_directory_symlink(tmp_path: Path)
 
     assert_output(
         _get_custom_template_signature(template_directory).hex() + "\n",
-        Path(__file__).parent.parent / "data/expected/model/custom_template_signature_root_link.txt",
     )
 
 
@@ -1100,7 +1088,6 @@ def test_data_model_create_typed_extra_field_unsupported() -> None:
 
 
 def test_pydantic_v2_base_model_create_typed_extra_field() -> None:
-    """Test Pydantic v2 typed extra field creation."""
     data_type = DataType(type="str", is_dict=True)
 
     field = BaseModel.create_typed_extra_field(
@@ -1202,7 +1189,6 @@ def test_pydantic_v2_base_model_typed_extra_dict_key_capability_fails_closed() -
 
 
 def test_data_model_dedup_key_uses_model_base_to_hashable_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test DataModel deduplication resolves to_hashable through model.base."""
     calls: list[object] = []
 
     def fake_to_hashable(value: object) -> tuple[str, int]:
@@ -1281,40 +1267,18 @@ def test_data_model_parent_and_reference_path_changes_invalidate_field_semantics
     assert not field.self_reference()
 
 
+@pytest.mark.usefixtures("parse_memo")
 def test_field_deep_copy_drops_transient_semantic_caches() -> None:
     """Copied fields must recompute transient renderer and self-reference state."""
-    field = PydanticV2DataModelField(name="value", data_type=DataType(type="str"))
-    field.__dict__["_computed_default_factory"] = "list"
-    field.__dict__["_self_reference_cache"] = True
+    node_reference = Reference(path="Node", original_name="Node", name="Node")
+    field = PydanticV2DataModelField(name="value", data_type=DataType(reference=node_reference))
+    BaseModel(fields=[field], reference=node_reference)
+    assert field.self_reference()
 
     copied = field.copy_deep()
+    BaseModel(fields=[copied], reference=Reference(path="Other", original_name="Other", name="Other"))
 
-    assert "_computed_default_factory" not in copied.__dict__
-    assert "_self_reference_cache" not in copied.__dict__
-
-
-def test_field_semantic_cache_invalidation_supports_legacy_parent_hook() -> None:
-    """External parent implementations with only the legacy import hook remain compatible."""
-
-    class ImportsOnlyParent:
-        def __init__(self) -> None:
-            self.cache_cleared = False
-
-        def clear_imports_cache(self) -> None:
-            self.cache_cleared = True
-
-    parent = ImportsOnlyParent()
-    field = DataModelFieldBase(name="value", data_type=DataType(type="str"))
-    field.parent = parent  # ty: ignore[invalid-assignment]
-
-    field.invalidate_semantic_caches()
-
-    assert parent.cache_cleared
-
-    parent.cache_cleared = False
-    field.force_field_assignment()
-
-    assert parent.cache_cleared
+    assert not copied.self_reference()
 
 
 def test_pydantic_v2_extra_type_hint_keeps_non_dict_hint() -> None:
@@ -1474,8 +1438,8 @@ def test_pydantic_v2_missing_sentinel_default_keeps_explicit_default() -> None:
     assert IMPORT_MISSING not in field.imports
 
 
-def test_pydantic_v2_missing_sentinel_type_hint_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test defensive MISSING type-hint branches."""
+def test_pydantic_v2_missing_sentinel_type_hint_fallbacks() -> None:
+    """Test the MISSING type hint of an empty hint."""
     field = PydanticV2DataModelField(
         name="value",
         data_type=DataType(type="str", use_union_operator=True),
@@ -1483,10 +1447,6 @@ def test_pydantic_v2_missing_sentinel_type_hint_fallbacks(monkeypatch: pytest.Mo
     )
 
     assert field._type_hint_with_missing_sentinel("") == "MISSING"
-
-    monkeypatch.setattr(PydanticV2DataModelField, "_use_union_operator", property(lambda _self: None))
-
-    assert field._type_hint_with_missing_sentinel("str") == "str"
 
 
 def test_rendered_pydantic_v2_field_uses_structured_values() -> None:
@@ -1626,7 +1586,7 @@ def test_pydantic_v2_empty_field_render_plan_is_shared_for_builtin_fields() -> N
 
 
 def test_pydantic_v2_empty_field_render_plan_falls_back_for_extensions_and_field_syntax() -> None:
-    """Custom templates, subclasses, and Field() features retain the conventional plan."""
+    """Custom templates and subclasses build the conventional plan, which writes no call; Field() features write one."""
     plain = PydanticV2DataModelField(name="plain", data_type=DataType(type="str"), required=True)
     BaseModel(fields=[plain], reference=Reference(path="Plain", name="Plain"))
     shared_plan = plain._get_field_render_plan()
@@ -1680,7 +1640,9 @@ def test_pydantic_v2_empty_field_render_plan_falls_back_for_extensions_and_field
         ),
     ):
         assert field.parent is model
-        assert field._get_field_render_plan() is not shared_plan
+        assert (field._get_field_render_plan() == shared_plan) is (
+            field is custom_field or field is custom_template_field
+        )
 
     assert hook_calls == 1
     assert str(constrained_field) == "Field(None, min_length=1)"
@@ -1723,7 +1685,7 @@ def test_pydantic_class_var_factory_state_is_access_order_independent() -> None:
     )
 
     assert field.has_default_factory_in_field is False
-    assert field._get_field_data_and_default_factory() == ({}, None)
+    assert field._render_plan().call is None
     assert field._rendered_field_values() == (None, None)
     assert field.field is None
     assert field.has_default_factory_in_field is False
@@ -1784,8 +1746,8 @@ def test_msgspec_struct_default_render_plan_requires_convert_import() -> None:
         has_default=True,
     )
 
-    assert str(field) == "field(default_factory=lambda: convert({'value': 'Field('},  type=Nested))"
-    assert field._get_field_data() == {"default_factory": "lambda: convert({'value': 'Field('},  type=Nested)"}
+    assert str(field) == "field(default_factory=lambda: convert({'value': 'Field('}, type=Nested))"
+    assert field._get_field_data() == {"default_factory": "lambda: convert({'value': 'Field('}, type=Nested)"}
     assert IMPORT_MSGSPEC_FIELD in field.imports
     assert IMPORT_MSGSPEC_CONVERT in field.imports
 
@@ -1803,7 +1765,7 @@ def test_msgspec_empty_struct_default_uses_conversion_factory() -> None:
     )
     MsgspecStruct(reference=Reference(path="#/Owner", name="Owner"), fields=[field])
 
-    assert str(field) == "field(default_factory=lambda: convert({},  type=Nested))"
+    assert str(field) == "field(default_factory=lambda: convert({}, type=Nested))"
     assert IMPORT_MSGSPEC_FIELD in field.imports
     assert IMPORT_MSGSPEC_CONVERT in field.imports
     assert IMPORT_MSGSPEC_UNSET not in field.imports
@@ -1943,8 +1905,8 @@ def test_field_semantic_policy_api() -> None:
     assert pydantic_field.type_hint == "ClassVar[str]"
     assert base_field.enable_structured_default_validation() is False
     assert pydantic_field.enable_structured_default_validation() is True
+    pydantic_field.extras["validate_default"] = True
     assert pydantic_field.enable_structured_default_validation() is False
-    assert pydantic_field.extras["validate_default"] is True
 
 
 def test_rendered_data_model_field_caches_delegated_attributes() -> None:
@@ -2156,10 +2118,10 @@ def test_pydantic_dataclass_render_computes_plan_once() -> None:
     plan_calls = 0
 
     class CountingField(PydanticDataclassField):
-        def _get_field_render_plan(self) -> Any:
+        def _build_render_plan(self) -> Any:
             nonlocal plan_calls
             plan_calls += 1
-            return super()._get_field_render_plan()
+            return super()._build_render_plan()
 
     field = CountingField(
         name="value",
@@ -2496,6 +2458,39 @@ def test_msgspec_simple_unset_fast_path_does_not_mutate_nullable_reference(
     assert field.type_hint == expected_type_hint
     assert IMPORT_OPTIONAL in field.imports
     assert child.is_optional is False
+
+
+def test_data_type_union_with_an_optional_any_member_becomes_optional() -> None:
+    """A constructed union drops an optional ``Any`` member and is optional instead; an ``Any``-only union stays."""
+    union = DataType(data_types=[DataType(type="str"), DataType(type="Any", is_optional=True)])
+    only_any = DataType(data_types=[DataType(type="Any", is_optional=True), DataType(type="Any")])
+
+    assert union.is_optional
+    assert [data_type.type for data_type in union.data_types] == ["str"]
+    assert [data_type.type for data_type in only_any.data_types] == ["Any", "Any"]
+
+
+def test_data_type_deepcopy_keeps_the_source_of_a_nullable_reference_none() -> None:
+    """Deep copies keep a dropped None dropped and a model's None coming back; no generation copies such a type."""
+    reference = Reference(path="#/NullableModel", name="NullableModel")
+    reference.source = ReferenceSource(nullable=True)
+    data_type = DataType(reference=reference)
+    assert data_type.type_hint == "Optional[NullableModel]"
+    own, from_model = deepcopy(data_type), deepcopy(data_type)
+    own._strip_null(own=True)
+    from_model._strip_null(own=False)
+
+    assert deepcopy(own).type_hint == "NullableModel"
+    assert deepcopy(from_model).type_hint == "Optional[NullableModel]"
+
+
+def test_data_type_deepcopy_keeps_the_enum_of_its_member_literals() -> None:
+    """A deep copy keeps the enum whose members its ``Literal`` renders, so every module still imports the class."""
+    reference = Reference(path="#/Kind", name="Kind")
+    data_type = DataType(type="str")
+    data_type._set_enum_member_literal_reference(reference)
+
+    assert deepcopy(data_type)._enum_member_literal_reference is reference
 
 
 def test_msgspec_simple_unset_fast_path_falls_back_for_nested_optional_union() -> None:
@@ -3186,18 +3181,18 @@ def test_field_import_fallback_collects_explicit_typing_names_with_ast() -> None
 
 
 def test_field_import_fallback_collects_dict_key_typing_names() -> None:
-    """Test dict key annotations contribute structured typing imports."""
+    """Test dict key annotations contribute structured typing imports, beside the Any written for the missing value."""
     field = DataModelFieldBase(
         name="a",
         data_type=DataType(is_dict=True, dict_key=DataType(type="Optional[str]")),
         required=True,
     )
 
-    assert field.imports == (IMPORT_DICT, IMPORT_OPTIONAL)
+    assert field.imports == (IMPORT_ANY, IMPORT_DICT, IMPORT_OPTIONAL)
 
 
 def test_field_import_fallback_collects_nullable_reference_in_union() -> None:
-    """Test nullable references inside complex types contribute Optional structurally."""
+    """Test nullable references inside complex types contribute Optional structurally, from the member and the union."""
     reference = Reference(path="#/definitions/User", name="User")
     reference.source = ReferenceSource(nullable=True)
     field = DataModelFieldBase(
@@ -3206,110 +3201,25 @@ def test_field_import_fallback_collects_nullable_reference_in_union() -> None:
         required=True,
     )
 
-    assert field.imports == (IMPORT_OPTIONAL, IMPORT_UNION)
-
-
-def test_field_import_cache_normalizes_union_on_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test cached import lookup still applies union Optional side effects."""
-    DataModelFieldBase._field_imports_cache.clear()
-    try:
-        primed_field = DataModelFieldBase(
-            name="a",
-            data_type=DataType(data_types=[DataType(type="str"), DataType(type=NONE)]),
-            required=True,
-        )
-
-        assert primed_field.imports == (IMPORT_OPTIONAL,)
-        assert primed_field.data_type.is_optional is True
-
-        uncached = Mock(side_effect=AssertionError("unexpected uncached import collection"))
-        monkeypatch.setattr(DataModelFieldBase, "_collect_field_imports_uncached", uncached)
-        cached_field = DataModelFieldBase(
-            name="a",
-            data_type=DataType(data_types=[DataType(type="str"), DataType(type=NONE)]),
-            required=True,
-        )
-
-        assert cached_field.data_type.is_optional is False
-        assert cached_field.imports == (IMPORT_OPTIONAL,)
-        assert cached_field.data_type.is_optional is True
-        uncached.assert_not_called()
-    finally:
-        DataModelFieldBase._field_imports_cache.clear()
+    assert field.imports == (IMPORT_OPTIONAL, IMPORT_OPTIONAL, IMPORT_UNION)
+    assert field.data_type.data_types[0].is_optional is False
 
 
 def test_field_import_cache_distinguishes_fixed_tuple_item_count() -> None:
-    """Fixed-length empty and Any tuples need distinct cached imports."""
-    DataModelFieldBase._field_imports_cache.clear()
-    try:
-        empty_tuple = DataModelFieldBase(
-            name="empty",
-            data_type=DataType(is_tuple=True, tuple_item_count=0),
-            required=True,
-        )
-        any_tuple = DataModelFieldBase(
-            name="values",
-            data_type=DataType(is_tuple=True, tuple_item_count=2),
-            required=True,
-        )
+    """Fixed-length empty and Any tuples need distinct imports."""
+    empty_tuple = DataModelFieldBase(
+        name="empty",
+        data_type=DataType(is_tuple=True, tuple_item_count=0),
+        required=True,
+    )
+    any_tuple = DataModelFieldBase(
+        name="values",
+        data_type=DataType(is_tuple=True, tuple_item_count=2),
+        required=True,
+    )
 
-        assert empty_tuple.imports == (Import.from_full_path("typing.Tuple"),)
-        assert any_tuple.imports == (IMPORT_ANY, Import.from_full_path("typing.Tuple"))
-    finally:
-        DataModelFieldBase._field_imports_cache.clear()
-
-
-def test_field_import_cache_normalizes_nullable_reference_on_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test cached import lookup still applies reference nullable side effects."""
-    DataModelFieldBase._field_imports_cache.clear()
-    try:
-        primed_reference = Reference(path="#/definitions/User", name="User")
-        primed_reference.source = ReferenceSource(nullable=True)
-        primed_field = DataModelFieldBase(
-            name="user",
-            data_type=DataType(data_types=[DataType(reference=primed_reference), DataType(type="int")]),
-            required=True,
-        )
-
-        assert primed_field.imports == (IMPORT_OPTIONAL, IMPORT_UNION)
-        assert primed_field.data_type.data_types[0].is_optional is True
-
-        uncached = Mock(side_effect=AssertionError("unexpected uncached import collection"))
-        monkeypatch.setattr(DataModelFieldBase, "_collect_field_imports_uncached", uncached)
-        cached_reference = Reference(path="#/definitions/User", name="User")
-        cached_reference.source = ReferenceSource(nullable=True)
-        cached_field = DataModelFieldBase(
-            name="user",
-            data_type=DataType(data_types=[DataType(reference=cached_reference), DataType(type="int")]),
-            required=True,
-        )
-
-        assert cached_field.data_type.data_types[0].is_optional is False
-        assert cached_field.imports == (IMPORT_OPTIONAL, IMPORT_UNION)
-        assert cached_field.data_type.data_types[0].is_optional is True
-        uncached.assert_not_called()
-    finally:
-        DataModelFieldBase._field_imports_cache.clear()
-
-
-def test_field_import_cache_evicts_oldest_entry() -> None:
-    """Test the bounded field imports cache evicts the oldest entry."""
-    DataModelFieldBase._field_imports_cache.clear()
-    original_max_size = DataModelFieldBase._FIELD_IMPORTS_CACHE_MAX_SIZE
-    try:
-        DataModelFieldBase._FIELD_IMPORTS_CACHE_MAX_SIZE = 1
-        field = DataModelFieldBase(name="a", data_type=DataType(type="str"), required=True)
-        first_key: tuple[Any, ...] = ("first",)
-        second_key: tuple[Any, ...] = ("second",)
-
-        field._set_cached_field_imports(first_key, ())
-        field._set_cached_field_imports(second_key, (IMPORT_OPTIONAL,))
-
-        assert first_key not in DataModelFieldBase._field_imports_cache
-        assert DataModelFieldBase._field_imports_cache[second_key] == (IMPORT_OPTIONAL,)
-    finally:
-        DataModelFieldBase._FIELD_IMPORTS_CACHE_MAX_SIZE = original_max_size
-        DataModelFieldBase._field_imports_cache.clear()
+    assert empty_tuple.imports == (Import.from_full_path("typing.Tuple"),)
+    assert any_tuple.imports == (IMPORT_ANY, Import.from_full_path("typing.Tuple"))
 
 
 @pytest.mark.parametrize(
@@ -3411,31 +3321,28 @@ def test_field_import_fallback_keeps_union_operator_optional_in_forward_ref_mode
     assert field.imports == ()
 
 
-def test_typing_import_requirements_ignore_unknown_import_name() -> None:
-    """Test unknown annotation names leave structured import requirements unchanged."""
-    requirements = _TypingImportRequirements(optional=True)
-
-    assert requirements.with_import_name("Literal") is requirements
-
-
-def test_annotation_typing_import_names_ignores_invalid_annotation() -> None:
+def test_field_imports_ignore_invalid_explicit_type_text() -> None:
     """Test invalid explicit type strings do not fall back to ad hoc string matching."""
-    assert _annotation_typing_import_names("List[") == frozenset()
+    field = DataModelFieldBase(name="a", data_type=DataType(type="List["), required=True)
+
+    assert field.imports == ()
 
 
 @pytest.mark.parametrize(
-    ("annotation", "expected_names"),
+    ("type_name", "expected_imports"),
     [
-        ("str", frozenset()),
-        ("Optional", frozenset({IMPORT_OPTIONAL.import_})),
+        ("str", ()),
+        ("Optional", (IMPORT_OPTIONAL,)),
     ],
 )
-def test_annotation_typing_import_names_handles_identifier_fast_path(
-    annotation: str,
-    expected_names: frozenset[str],
+def test_field_imports_handle_identifier_type_text(
+    type_name: str,
+    expected_imports: tuple[Import, ...],
 ) -> None:
-    """Test identifier annotations skip AST parsing unless they are typing imports."""
-    assert _annotation_typing_import_names(annotation) == expected_names
+    """Test identifier type texts skip AST parsing unless they are typing imports."""
+    field = DataModelFieldBase(name="a", data_type=DataType(type=type_name), required=True)
+
+    assert field.imports == expected_imports
 
 
 @pytest.mark.parametrize(
@@ -3463,21 +3370,18 @@ def test_sanitize_module_name(name: str, expected_true: str, expected_false: str
     ],
 )
 def test_get_module_path_with_file_path(treat_dot_as_module: bool, expected: list[str]) -> None:
-    """Test module path generation with a file path."""
     file_path = Path("inputs/array-commons.schema.json")
     result = get_module_path("array-commons.schema", file_path, treat_dot_as_module=treat_dot_as_module)
     assert result == expected
 
 
 def test_get_module_path_without_file_path_treat_dot_true() -> None:
-    """Test module path generation without a file path with treat_dot_as_module=True."""
     result = get_module_path("my_module.submodule", None, treat_dot_as_module=True)
     expected = ["my_module"]
     assert result == expected
 
 
 def test_get_module_path_without_file_path_treat_dot_false() -> None:
-    """Test module path generation without a file path with treat_dot_as_module=False."""
     result = get_module_path("my_module.submodule", None, treat_dot_as_module=False)
     expected: list[str] = []
     assert result == expected
@@ -3497,7 +3401,6 @@ def test_get_module_path_without_file_path_treat_dot_false() -> None:
 def test_get_module_path_without_file_path_parametrized(
     treat_dot_as_module: bool, name: str, expected: list[str]
 ) -> None:
-    """Test module path generation without file path for various module names."""
     result = get_module_path(name, None, treat_dot_as_module=treat_dot_as_module)
     assert result == expected
 
@@ -3519,8 +3422,31 @@ def test_copy_deep_with_dict_key() -> None:
     assert dict_value_type.type == "str"
 
 
+def test_copy_deep_owns_nested_types_aliases_and_default() -> None:
+    """Test that copy_deep gives the copy its own nested types, validation aliases and default."""
+    inner = DataType(type="str")
+    middle = DataType(data_types=[inner], is_list=True)
+    top = DataType(data_types=[middle], is_optional=True)
+    field = DataModelFieldBase(name="a", data_type=top, default=[1], validation_aliases=["x"], required=False)
+
+    copied = field.copy_deep()
+
+    assert copied.data_type.parent is copied
+    assert copied.data_type.data_types[0].parent is copied.data_type
+    assert copied.data_type.data_types[0].data_types[0] is not inner
+    assert copied.validation_aliases == ["x"]
+    assert copied.validation_aliases is not field.validation_aliases
+    assert copied.default == [1]
+    assert copied.default is not field.default
+    copied.data_type.data_types[0].data_types[0].type = "int"
+    copied.validation_aliases.append("y")
+    copied.default.append(2)
+    assert field.data_type.data_types[0].data_types[0].type == "str"
+    assert field.validation_aliases == ["x"]
+    assert field.default == [1]
+
+
 def test_copy_deep_with_extras() -> None:
-    """Test that copy_deep properly deep copies extras."""
     field = DataModelFieldBase(
         name="a",
         data_type=DataType(type="str"),
@@ -3542,14 +3468,11 @@ def test_copy_deep_with_extras() -> None:
         (None, None),
         ("", ""),
         ("no special chars", "no special chars"),
-        # Backslash escaping
         (r"backslash \ here", r"backslash \\ here"),
         (r"path C:\Users\name", r"path C:\\Users\\name"),
         (r"escape \n sequence", r"escape \\n sequence"),
-        # Triple quote escaping
         ('"""', r"\"\"\""),
         ('contains """quotes"""', r"contains \"\"\"quotes\"\"\""),
-        # Both backslash and triple quotes
         (r'both \ and """', r"both \\ and \"\"\""),
         (r'path C:\"""file"""', r"path C:\\\"\"\"file\"\"\""),
     ],
@@ -3602,7 +3525,6 @@ def test_comment_safe(input_value: str | None, expected: str | None) -> None:
     ],
 )
 def test_inline_comment_safe(input_value: str | None, expected: str | None) -> None:
-    """Test inline comment escaping."""
     assert inline_comment_safe(input_value) == expected
 
 
@@ -3613,12 +3535,10 @@ def test_format_docstring_uses_multiline_format_by_default() -> None:
 
 @pytest.mark.parametrize("empty_value", [None, "", "   "])
 def test_format_docstring_returns_empty_string_for_empty_values(empty_value: str | None) -> None:
-    """Test format_docstring returns an empty string for empty values."""
     assert not format_docstring(empty_value, 4)
 
 
 def test_format_docstring_uses_single_line_when_enabled() -> None:
-    """Test format_docstring emits one-line docstrings when enabled."""
     assert format_docstring("Description", 4, use_single_line_docstring=True) == '"""Description"""'
 
 
@@ -3638,7 +3558,6 @@ def test_format_docstring_keeps_escaped_triple_quotes_without_extra_escape() -> 
 
 
 def test_inline_field_docstring_escapes_special_chars() -> None:
-    """Test inline_field_docstring property escapes special characters."""
     field = DataModelFieldBase(
         name="test_field",
         data_type=DataType(type="str"),
@@ -3650,7 +3569,6 @@ def test_inline_field_docstring_escapes_special_chars() -> None:
 
 
 def test_inline_field_docstring_escapes_triple_quotes() -> None:
-    """Test inline_field_docstring property escapes triple quotes."""
     field = DataModelFieldBase(
         name="test_field",
         data_type=DataType(type="str"),

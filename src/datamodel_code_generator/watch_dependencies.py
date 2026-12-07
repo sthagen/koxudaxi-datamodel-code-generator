@@ -5,40 +5,35 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.util import source_from_cache
 from pathlib import Path
 from stat import S_ISDIR
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Protocol
 
-if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+from datamodel_code_generator._config_fields import (
+    WATCHED_DIRECTORY_FIELDS,
+    WATCHED_FILE_FIELDS,
+    WATCHED_OUTPUT_FIELDS,
+    WATCHED_PATH_FIELDS,
+    names_file,
+)
+from datamodel_code_generator._context_scope import context_values
+from datamodel_code_generator._paths import (
+    concrete,
+    existing_ancestor,
+    expand_user,
+    lexical,
+    names_directory,
+    resolved,
+    same_file,
+    working_directory,
+)
+from datamodel_code_generator.util import _find_pyproject_toml as _nearest_pyproject_toml
 
-_JSON_CONFIG_FIELDS = frozenset({
-    "aliases",
-    "base_class_map",
-    "client_operations",
-    "client_protocols",
-    "client_resource_names",
-    "custom_formatters_kwargs",
-    "default_values",
-    "duplicate_name_suffix",
-    "enum_field_as_literal_map",
-    "extra_template_data",
-    "import_overrides",
-    "model_name_map",
-    "serialization_aliases",
-    "server_body_modes",
-    "server_handler_modes",
-    "server_operation_names",
-    "server_parameter_names",
-    "server_primary_responses",
-    "server_router_names",
-    "type_overrides",
-    "validators",
-})
-_TARGET_OUTPUT_FIELDS = ("server_output", "client_output")
+if TYPE_CHECKING:
+    from collections.abc import Collection, Generator, Iterable, Mapping
 
 
 class _Weakrefable:
@@ -79,7 +74,7 @@ class _DependencySnapshot:
     output: Path | None
     outputs: dict[Path, bool]
     recovery_paths: frozenset[Path]
-    polling_fingerprints: dict[Path, tuple[int, int, int]] | None
+    fingerprints: dict[Path, tuple[int, int, int]]
     watch_roots: tuple[Path, ...]
 
 
@@ -97,16 +92,12 @@ _current_collector: ContextVar[_CollectedGeneration | None] = ContextVar("watch_
 _MISSING_PATH_FINGERPRINT = (-1, -1, -1)
 
 
-def _lexical_path(path: Path) -> Path:
-    return Path(os.path.abspath(path.expanduser()))  # noqa: PTH100
-
-
 def _path_variants(path: Path) -> frozenset[Path]:
     """Keep lexical and resolved locations so symlink retargeting remains observable."""
-    lexical_path = _lexical_path(path)
+    lexical_path = lexical(path)
     try:
-        parent_resolved_path = lexical_path.parent.resolve(strict=False) / lexical_path.name
-        resolved_path = lexical_path.resolve(strict=False)
+        parent_resolved_path = concrete(lexical_path)
+        resolved_path = resolved(lexical_path)
     except (OSError, ValueError):
         return frozenset({lexical_path})
     return frozenset({lexical_path, parent_resolved_path, resolved_path})
@@ -115,7 +106,7 @@ def _path_variants(path: Path) -> frozenset[Path]:
 def _symlink_event_paths(path: Path) -> frozenset[Path]:
     """Return symlink ancestors and parents whose events can repoint a lexical path."""
     event_paths: set[Path] = set()
-    current = _lexical_path(path)
+    current = lexical(path)
     while current != current.parent:
         try:
             if current.is_symlink():
@@ -130,7 +121,38 @@ def _symlink_event_paths(path: Path) -> frozenset[Path]:
 
 
 def _resolved_path(path: Path) -> Path:
-    return _lexical_path(path).resolve(strict=False)
+    return resolved(lexical(path))
+
+
+def _is_written_output(
+    path: Path,
+    path_variants: frozenset[Path],
+    outputs: Mapping[Path, bool],
+    files: frozenset[Path],
+    recovery_paths: frozenset[Path],
+) -> bool:
+    """Return whether a path is one the run writes, so no change to it is the user's.
+
+    That is an output, such as a lock the run updates, or a path in an output directory that is no dependency file. A
+    recovery candidate, a file a failed generation read, never is: the next generation must notice its repair.
+    """
+    if path_variants & recovery_paths:
+        return False
+    try:
+        location = resolved(path)
+    except (OSError, ValueError):
+        location = path
+    return any(
+        location == output or (is_directory and location.is_relative_to(output) and not path_variants & files)
+        for output, is_directory in outputs.items()
+    )
+
+
+def _read_files(files: frozenset[Path], outputs: Mapping[Path, bool], recovery_paths: frozenset[Path]) -> set[Path]:
+    """Return the dependency files whose fingerprints count: those the run does not write itself."""
+    return {
+        path for path in files if not _is_written_output(path, _path_variants(path), outputs, files, recovery_paths)
+    }
 
 
 def _path_fingerprint(path: Path) -> tuple[int, int, int]:
@@ -141,41 +163,62 @@ def _path_fingerprint(path: Path) -> tuple[int, int, int]:
     return status.st_ino, status.st_mtime_ns, status.st_size
 
 
+def _is_directory(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _configured_path(config_values: Mapping[str, Any], field_name: str, fallback: str | Path | None) -> Path | None:
     value = config_values.get(field_name, fallback)
     if isinstance(value, (str, Path)):
-        return Path(value)
+        return Path(value) if names_file(field_name, value) else None
     return Path(fallback) if isinstance(fallback, str) else fallback
 
 
 def _logical_working_directory() -> Path:
-    working_directory = Path.cwd()
-    logical_working_directory = Path(os.environ.get("PWD", working_directory)).expanduser()
+    physical = working_directory()
+    logical = expand_user(Path(os.environ.get("PWD", physical)))
     try:
-        return logical_working_directory if logical_working_directory.samefile(working_directory) else working_directory
+        return logical if same_file(logical, physical) else physical
     except OSError:
-        return working_directory
+        return physical
 
 
 def _nearest_existing_directory(path: Path) -> Path:
-    while not path.is_dir():
-        if path == path.parent:
-            return path
-        path = path.parent
-    return path
+    return existing_ancestor(path)
+
+
+def _holds_output(directory: Path, outputs: Iterable[Path]) -> bool:
+    """Return whether writing an output can change a dependency directory's own fingerprint."""
+    return any(
+        output.is_relative_to(variant) or variant.is_relative_to(output)
+        for variant in _path_variants(directory)
+        for output in outputs
+    )
 
 
 def _watch_roots(
-    files: frozenset[Path], directories: frozenset[Path], event_paths: frozenset[Path]
+    files: frozenset[Path], directories: frozenset[Path], event_paths: frozenset[Path], *, polling: bool
 ) -> tuple[Path, ...]:
-    """Return minimal existing roots covering every dependency and recovery event."""
-    roots = {_nearest_existing_directory(path.parent) for path in files}
-    # Keep configured directory roots stable when the directory itself is
-    # removed and recreated. Its parent still receives the relevant event.
-    roots.update(_nearest_existing_directory(path.parent) for path in directories)
-    roots.update(_nearest_existing_directory(path) for path in event_paths)
+    """Return minimal existing roots covering every dependency and recovery event.
+
+    A polling watcher rescans each root by its path, so its roots are the existing dependencies themselves: it keeps
+    scanning a root that vanished, and the dependency fingerprints notice a missing one appearing. Native events stop at
+    a vanished root, so they watch the parents, where creation, removal and recreation are reported.
+    """
+    if polling:
+        roots = {resolved(path) for path in files | directories if path.exists()}
+    else:
+        roots = {_nearest_existing_directory(path.parent) for path in files}
+        # Keep configured directory roots stable when the directory itself is
+        # removed and recreated. Its parent still receives the relevant event.
+        roots.update(_nearest_existing_directory(path.parent) for path in directories)
+        roots.update(_nearest_existing_directory(path) for path in event_paths)
+        roots = {path for path in roots if path.is_dir()}
     watch_roots: list[Path] = []
-    for root in sorted((path for path in roots if path.is_dir()), key=lambda path: (len(path.parts), path.as_posix())):
+    for root in sorted(roots, key=lambda path: (len(path.parts), path.as_posix())):
         if not any(root.is_relative_to(ancestor) for ancestor in watch_roots):
             watch_roots.append(root)
     return tuple(watch_roots)
@@ -219,7 +262,7 @@ class WatchDependencies(_Weakrefable):
         event_paths = frozenset(
             files | static_symlink_events | self._generation_symlink_events | failed_generation_symlink_events
         )
-        watch_roots = _watch_roots(files, directories, event_paths)
+        watch_roots = _watch_roots(files, directories, event_paths, polling=self._polling_fingerprints_enabled)
         outputs = self._outputs.copy()
         if candidate is not None:
             outputs.update(candidate.outputs)
@@ -229,17 +272,11 @@ class WatchDependencies(_Weakrefable):
         collector = _current_collector.get()
         generation_fingerprints = (
             collector.polling_fingerprints if collector is not None and collector.owner is self else None
-        )
-        polling_fingerprints = (
-            {
-                path: generation_fingerprints[path]
-                if generation_fingerprints is not None and path in generation_fingerprints
-                else _path_fingerprint(path)
-                for path in files | directories
-            }
-            if self._polling_fingerprints_enabled
-            else None
-        )
+        ) or {}
+        fingerprints = {
+            path: generation_fingerprints[path] if path in generation_fingerprints else _path_fingerprint(path)
+            for path in _read_files(files, outputs, recovery_paths) | directories
+        }
         output = next(iter(self._outputs)) if len(self._outputs) == 1 else None
         return _DependencySnapshot(
             files,
@@ -248,7 +285,7 @@ class WatchDependencies(_Weakrefable):
             output,
             outputs,
             recovery_paths,
-            polling_fingerprints,
+            fingerprints,
             watch_roots,
         )
 
@@ -256,18 +293,18 @@ class WatchDependencies(_Weakrefable):
         self._snapshot = self._create_snapshot()
 
     def enable_polling_fingerprints(self) -> None:
-        """Track exact dependencies only while a polling watcher needs directory events."""
+        """Judge events and polls by the fingerprints every generation records, as a polling watcher needs."""
         with self._lock:
             if not self._polling_fingerprints_enabled:
                 self._polling_fingerprints_enabled = True
-                self._publish()
+                self.refresh_watch_roots()
 
     @staticmethod
     def _add_path(
         path: Path,
         paths: set[Path],
         symlink_events: set[Path],
-        polling_fingerprints: dict[Path, tuple[int, int, int]] | None = None,
+        fingerprints: dict[Path, tuple[int, int, int]] | None = None,
     ) -> None:
         try:
             path_variants = _path_variants(path)
@@ -275,10 +312,10 @@ class WatchDependencies(_Weakrefable):
             symlink_events.update(_symlink_event_paths(path))
         except (OSError, ValueError):
             return
-        if polling_fingerprints is not None:
+        if fingerprints is not None:
             for dependency in path_variants:
-                if dependency not in polling_fingerprints:
-                    polling_fingerprints[dependency] = _path_fingerprint(dependency)
+                if dependency not in fingerprints:
+                    fingerprints[dependency] = _path_fingerprint(dependency)
 
     @staticmethod
     def _add_output(path: Path | None, outputs: dict[Path, bool], *, is_directory: bool | None = None) -> None:
@@ -293,42 +330,49 @@ class WatchDependencies(_Weakrefable):
             try:
                 is_directory = S_ISDIR(resolved_path.stat().st_mode)
             except OSError:
-                is_directory = not resolved_path.suffix
+                is_directory = names_directory(resolved_path)
         outputs[resolved_path] = is_directory
 
     def _add_config(
         self,
         candidate: _StaticDependencies,
-        config: _WatchConfig,
-        *,
         config_values: Mapping[str, Any],
-        pyproject_path: Path | None,
+        config: _WatchConfig | None = None,
+        pyproject_path: Path | None = None,
     ) -> None:
-        """Add one validated configuration to a staged static dependency graph."""
+        """Add one configuration to a staged static dependency graph.
 
-        def add_file(path: Path | None) -> None:
+        A validated `config` supplies the paths `config_values` lacks, the outputs and the project file; without one,
+        only the raw values count, before validation can fail.
+        """
+        fallbacks = {} if config is None else {name: getattr(config, name) for name in WATCHED_PATH_FIELDS}
+
+        def add(path: Path | None, paths: set[Path]) -> None:
             if path is not None:
-                self._add_path(path, candidate.files, candidate.symlink_events)
+                self._add_path(path, paths, candidate.symlink_events)
 
-        def add_directory(path: Path | None) -> None:
-            if path is not None:
-                self._add_path(path, candidate.directories, candidate.symlink_events)
+        def read(name: str) -> Path | None:
+            return _configured_path(config_values, name, fallbacks.get(name))
 
-        input_path = _configured_path(config_values, "input", config.input)
-        if input_path is not None:
-            (add_directory if input_path.is_dir() else add_file)(input_path)
-        add_file(pyproject_path or _nearest_pyproject_toml(_logical_working_directory()))
-        add_file(_configured_path(config_values, "custom_file_header_path", config.custom_file_header_path))
-        add_directory(_configured_path(config_values, "custom_template_dir", config.custom_template_dir))
-        add_directory(_configured_path(config_values, "http_local_ref_path", config.http_local_ref_path))
-        for field_name in _JSON_CONFIG_FIELDS:
-            value = config_values.get(field_name)
-            add_file(Path(value) if isinstance(value, (str, Path)) else None)
-        self._add_output(config.output, candidate.outputs)
-        # Metadata is always a single file, including when its name has no suffix.
-        self._add_output(config.emit_model_metadata, candidate.outputs, is_directory=False)
-        for field_name in _TARGET_OUTPUT_FIELDS:
-            self._add_output(getattr(config, field_name, None), candidate.outputs, is_directory=True)
+        input_path = read("input")
+        add(input_path, candidate.directories if input_path is not None and input_path.is_dir() else candidate.files)
+        if config is not None:
+            add(pyproject_path or _nearest_pyproject_toml(_logical_working_directory()), candidate.files)
+        for name in WATCHED_FILE_FIELDS:
+            add(read(name), candidate.files)
+        for name in WATCHED_DIRECTORY_FIELDS:
+            add(read(name), candidate.directories)
+        for name, is_directory in WATCHED_OUTPUT_FIELDS:
+            self._add_output(
+                read(name) if config is None else getattr(config, name, None),
+                candidate.outputs,
+                is_directory=is_directory,
+            )
+
+    def _set_pending(self, candidate: _StaticDependencies) -> None:
+        with self._lock:
+            self._pending_static = candidate
+            self._publish()
 
     def configure(
         self,
@@ -338,25 +382,19 @@ class WatchDependencies(_Weakrefable):
     ) -> None:
         """Stage a static graph without exposing a generation-sized membership gap."""
         candidate = _StaticDependencies()
-        self._add_config(candidate, config, config_values=config_values, pyproject_path=None)
-        with self._lock:
-            self._pending_static = candidate
-            self._publish()
+        self._add_config(candidate, config_values, config)
+        self._set_pending(candidate)
 
     def configure_many(self, configs: Iterable[tuple[_WatchConfig, Mapping[str, Any], Path]]) -> None:
         """Stage the union of all validated batch-job dependency graphs."""
         candidate = _StaticDependencies()
         for config, config_values, pyproject_path in configs:
-            self._add_config(candidate, config, config_values=config_values, pyproject_path=pyproject_path)
-        with self._lock:
-            self._pending_static = candidate
-            self._publish()
+            self._add_config(candidate, config_values, config, pyproject_path)
+        self._set_pending(candidate)
 
     def begin_raw_attempt(self) -> None:
         """Discard an older unvalidated candidate before recording the latest replan."""
-        with self._lock:
-            self._pending_static = _StaticDependencies()
-            self._publish()
+        self._set_pending(_StaticDependencies())
 
     def add_recovery_file(self, path: Path) -> None:
         """Add an unvalidated input to the latest candidate's recovery graph."""
@@ -369,75 +407,51 @@ class WatchDependencies(_Weakrefable):
     def stage_raw_config(self, config_values: Mapping[str, Any]) -> None:
         """Stage lexical raw paths before typed config validation can fail."""
         candidate = _StaticDependencies()
+        self._add_config(candidate, config_values)
+        self._set_pending(candidate)
 
-        def add_file(value: object) -> None:
-            if isinstance(value, (str, Path)):
-                self._add_path(Path(value), candidate.files, candidate.symlink_events)
-
-        def add_directory(value: object) -> None:
-            if isinstance(value, (str, Path)):
-                self._add_path(Path(value), candidate.directories, candidate.symlink_events)
-
-        input_value = config_values.get("input")
-        if isinstance(input_value, (str, Path)):
-            (add_directory if Path(input_value).is_dir() else add_file)(input_value)
-        add_file(config_values.get("custom_file_header_path"))
-        add_directory(config_values.get("custom_template_dir"))
-        add_directory(config_values.get("http_local_ref_path"))
-        for field_name in _JSON_CONFIG_FIELDS:
-            add_file(config_values.get(field_name))
-        if isinstance(output := config_values.get("output"), (str, Path)):
-            self._add_output(Path(output), candidate.outputs)
-        if isinstance(metadata := config_values.get("emit_model_metadata"), (str, Path)):
-            self._add_output(Path(metadata), candidate.outputs, is_directory=False)
-        for field_name in _TARGET_OUTPUT_FIELDS:
-            if isinstance(target_output := config_values.get(field_name), (str, Path)):
-                self._add_output(Path(target_output), candidate.outputs, is_directory=True)
+    def _fail(self, collected: _CollectedGeneration) -> None:
+        """Keep the candidate and the files a failed generation observed for recovery."""
         with self._lock:
-            self._pending_static = candidate
+            self._failed_static = self._pending_static
+            self._pending_static = None
+            self._failed_generation_files = collected.files
+            self._failed_generation_symlink_events = collected.symlink_events
             self._publish()
 
     @contextmanager
-    def generation(self) -> Iterator[_CollectedGeneration]:
+    def generation(self) -> Generator[_CollectedGeneration]:
         """Collect one generation privately, publishing a complete graph only at its end."""
         collected = _CollectedGeneration(self)
         # A completed generation must acknowledge the inputs it observed, not later edits.
-        if self._polling_fingerprints_enabled:
-            collected.polling_fingerprints = {path: _path_fingerprint(path) for path in self._snapshot.files}
-        token = _current_collector.set(collected)
-        try:
-            yield collected
-        except BaseException:
-            with self._lock:
-                self._failed_static = self._pending_static
-                self._pending_static = None
-                self._failed_generation_files = collected.files
-                self._failed_generation_symlink_events = collected.symlink_events
-                self._publish()
-            raise
-        else:
-            with self._lock:
-                if collected.failed:
-                    self._failed_static = self._pending_static
-                    self._pending_static = None
-                    self._failed_generation_files = collected.files
-                    self._failed_generation_symlink_events = collected.symlink_events
+        snapshot = self._snapshot
+        observed = _read_files(snapshot.files, snapshot.outputs, snapshot.recovery_paths) | {
+            directory for directory in snapshot.directories if not _holds_output(directory, snapshot.outputs)
+        }
+        collected.polling_fingerprints = {path: _path_fingerprint(path) for path in observed}
+        with context_values({_current_collector: collected}):
+            try:
+                yield collected
+            except BaseException:
+                self._fail(collected)
+                raise
+            else:
+                with self._lock:
+                    if collected.failed:
+                        self._fail(collected)
+                        return
+                    if self._pending_static is not None:
+                        self._static_files = self._pending_static.files
+                        self._static_directories = self._pending_static.directories
+                        self._static_symlink_events = self._pending_static.symlink_events
+                        self._outputs = self._pending_static.outputs
+                        self._pending_static = None
+                    self._generation_files = collected.files
+                    self._generation_symlink_events = collected.symlink_events
+                    self._failed_static = None
+                    self._failed_generation_files.clear()
+                    self._failed_generation_symlink_events.clear()
                     self._publish()
-                    return
-                if self._pending_static is not None:
-                    self._static_files = self._pending_static.files
-                    self._static_directories = self._pending_static.directories
-                    self._static_symlink_events = self._pending_static.symlink_events
-                    self._outputs = self._pending_static.outputs
-                    self._pending_static = None
-                self._generation_files = collected.files
-                self._generation_symlink_events = collected.symlink_events
-                self._failed_static = None
-                self._failed_generation_files.clear()
-                self._failed_generation_symlink_events.clear()
-                self._publish()
-        finally:
-            _current_collector.reset(token)
 
     def _apply_remote_lock_plans(self, plans: Iterable[Any]) -> tuple[tuple[Any, ...], set[Path]]:
         """Return effective lock plans and intent for the current generation attempt."""
@@ -524,6 +538,20 @@ class WatchDependencies(_Weakrefable):
         """Return existing roots cached when the dependency graph was published."""
         return self._snapshot.watch_roots
 
+    def refresh_watch_roots(self) -> None:
+        """Recompute the cached roots after one vanished before a watcher could start on it."""
+        with self._lock:
+            snapshot = self._snapshot
+            self._snapshot = replace(
+                snapshot,
+                watch_roots=_watch_roots(
+                    snapshot.files,
+                    snapshot.directories,
+                    snapshot.event_paths,
+                    polling=self._polling_fingerprints_enabled,
+                ),
+            )
+
     @staticmethod
     def _includes_snapshot(snapshot: _DependencySnapshot, path_variants: frozenset[Path]) -> bool:
         if path_variants & snapshot.event_paths:
@@ -535,47 +563,52 @@ class WatchDependencies(_Weakrefable):
         )
 
     @staticmethod
-    def _snapshot_polling_dependencies_changed(
-        snapshot: _DependencySnapshot, path_variants: frozenset[Path] | None = None
-    ) -> bool:
+    def _dependencies_changed(snapshot: _DependencySnapshot, path_variants: frozenset[Path] | None = None) -> bool:
         return any(
             _path_fingerprint(dependency) != fingerprint
-            for dependency, fingerprint in (snapshot.polling_fingerprints or {}).items()
+            for dependency, fingerprint in snapshot.fingerprints.items()
             if path_variants is None or any(dependency.is_relative_to(path_variant) for path_variant in path_variants)
         )
 
-    def _polling_dependencies_changed(self) -> bool:
-        """Return whether a polling watcher missed an exact dependency event."""
-        return self._snapshot_polling_dependencies_changed(self._snapshot)
+    def _changed_since_generation(self) -> bool:
+        """Return whether a dependency differs from what the last generation read."""
+        return self._dependencies_changed(self._snapshot)
+
+    def _saw_changes(self, paths: Collection[str]) -> bool:
+        """Return whether every changed path is as the last generation found it when it started.
+
+        The dependency fingerprints record that state. They decide a path that is a dependency, an existing directory,
+        whose entries report their own changes, and one below a dependency that was missing then: when no fingerprint
+        changed since, such a path is unchanged. Any other path, and any path without fingerprints, may have changed.
+        """
+        if not self._polling_fingerprints_enabled:
+            return not paths
+        snapshot = self._snapshot
+        fingerprints = snapshot.fingerprints
+        return not self._dependencies_changed(snapshot) and all(
+            _is_directory(Path(path))
+            or any(
+                path_variant in fingerprints
+                or any(fingerprints.get(parent) == _MISSING_PATH_FINGERPRINT for parent in path_variant.parents)
+                for path_variant in _path_variants(Path(path))
+            )
+            for path in paths
+        )
 
     def includes(self, path: Path) -> bool:
         """Return whether an event belongs to the immutable current dependency graph."""
         return self._includes_snapshot(self._snapshot, _path_variants(path))
 
     def accepts_event(self, path: Path, *, accept_directory_events: bool = False) -> bool:
-        """Accept recovery candidates before output exclusions and optional directory events."""
+        """Accept dependency events, and optional directory events, except on paths the run writes."""
         snapshot = self._snapshot
-        try:
-            resolved_path = path.resolve(strict=False)
-        except (OSError, ValueError):
-            resolved_path = path
         path_variants = _path_variants(path)
-        if path_variants & snapshot.recovery_paths:
-            return True
-        if any(
-            resolved_path == output
-            or (is_directory and resolved_path.is_relative_to(output) and not path_variants & snapshot.files)
-            for output, is_directory in snapshot.outputs.items()
-        ):
+        if _is_written_output(path, path_variants, snapshot.outputs, snapshot.files, snapshot.recovery_paths):
             return False
         includes_dependency = self._includes_snapshot(snapshot, path_variants)
         if includes_dependency or not accept_directory_events:
             return includes_dependency
-        try:
-            is_directory = path.is_dir()
-        except OSError:
-            is_directory = False
-        if not is_directory:
+        if not _is_directory(path):
             return False
         has_dependency_below = any(
             dependency.is_relative_to(path_variant)
@@ -587,7 +620,9 @@ class WatchDependencies(_Weakrefable):
         has_output_below = any(
             output.is_relative_to(path_variant) for path_variant in path_variants for output in snapshot.outputs
         )
-        return not has_output_below or self._snapshot_polling_dependencies_changed(snapshot, path_variants)
+        return not has_output_below or (
+            self._polling_fingerprints_enabled and self._dependencies_changed(snapshot, path_variants)
+        )
 
 
 def collector_is_active() -> bool:
@@ -617,11 +652,3 @@ def record_module_dependency(module: object) -> Path | None:
             module_path = Path(source_from_cache(str(module_path)))
     record_local_dependency(module_path)
     return module_path
-
-
-def _nearest_pyproject_toml(path: Path) -> Path | None:
-    for parent in (path, *path.parents):
-        candidate = parent / "pyproject.toml"
-        if candidate.is_file():
-            return candidate
-    return None

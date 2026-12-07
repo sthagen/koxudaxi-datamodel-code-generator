@@ -49,6 +49,9 @@ def _failure(call: Any) -> BaseException | None:
     return None
 
 
+_BLOCK: Final = "the block's own error"
+
+
 class _Sends:
     """A native request hook reporting each request and running a pending action just before it is sent."""
 
@@ -64,11 +67,23 @@ class _Sends:
 
 
 class _AsyncSends(_Sends):
-    async def __call__(self, request: httpx2.Request) -> None:  # ty: ignore[invalid-method-override]
+    async def __call__(self, request: httpx2.Request) -> None:  # ty: ignore[incompatible-method-override]
         self.lines.append(f"    async request hook {request.method} {request.url}")
         if (action := self.action) is not None:
             self.action = None
             await action()
+
+
+def _left(pager: Any) -> None:
+    """Leave a pager's `with` block by the block's own error."""
+    with pager:
+        raise LookupError(_BLOCK)
+
+
+async def _aleft(pager: Any) -> None:
+    """Leave an asyncio pager's `async with` block by the block's own error."""
+    async with pager:
+        raise LookupError(_BLOCK)
 
 
 def _received(lines: list[str]) -> Any:
@@ -187,6 +202,7 @@ def _concurrency(harness: Harness, exchange: Exchange, lines: list[str]) -> None
         def concurrent() -> None:
             record(lines, "item while fetching", lambda: next(pager))
             record(lines, "close while fetching", pager.close)
+            record(lines, "block error while fetching", lambda: _left(pager))
 
         sends.action = concurrent
         exchange.respond(users("1"))
@@ -220,6 +236,7 @@ def _defaults(harness: Harness, exchange: Exchange, lines: list[str]) -> None:
                 failure = describe(error)
             lines.append(f"  {label}: items={count} failure={failure} progress={progress(pager)}")
             pager.close()
+            quiet.responders.clear()
     for label, pagination in (
         ("default item budget", None),
         ("explicit item budget", protocols.PaginationOptions(max_items=values["explicit_items"])),
@@ -358,6 +375,7 @@ async def _async_sessions(harness: Harness, lines: list[str]) -> None:
                 failure = describe(error)
             lines.append(f"  async {label}: items={count} failure={failure} progress={progress(pager)}")
             await pager.aclose()
+            quiet.responders.clear()
     for label, pagination in (
         ("default item budget", None),
         ("explicit item budget", protocols.PaginationOptions(max_items=values["explicit_items"])),
@@ -412,6 +430,7 @@ async def _async_sessions(harness: Harness, lines: list[str]) -> None:
         async def concurrent() -> None:
             await arecord(lines, "async item while fetching", lambda pager=pager: anext(pager))
             await arecord(lines, "async close while fetching", pager.aclose)
+            await arecord(lines, "async block error while fetching", lambda pager=pager: _aleft(pager))
 
         sends.action = concurrent
         exchange.respond(users("1"))

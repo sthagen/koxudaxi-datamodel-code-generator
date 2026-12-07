@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, TypeAlias
 
 import pytest
 from hypothesis import HealthCheck, assume, given, settings
@@ -18,13 +19,18 @@ from jsonschema import Draft7Validator
 from jsonschema import ValidationError as JsonSchemaValidationError
 from packaging.version import Version
 from pydantic import VERSION as PYDANTIC_VERSION
-from pydantic import ValidationError
+from pydantic import AfterValidator, TypeAdapter, ValidationError
 
 from datamodel_code_generator.format import PythonVersion
+from scripts.check_ratchets import NO_SEED_LINE
 from tests.conftest import assert_inputs_not_mutated, assert_output
-from tests.main.conftest import DATA_PATH, EXPECTED_MAIN_PATH, JSON_SCHEMA_DATA_PATH
-from tests.main.payload_validation.codegen import PayloadAdapterError, generate_payload_runtime
-from tests.main.payload_validation.schema import _schema_exclusion_reason
+from tests.main.conftest import (
+    DATA_PATH,
+    EXPERIMENTAL_MISSING_IMPORT_WARNING,
+    JSON_SCHEMA_DATA_PATH,
+)
+from tests.main.payload_validation.codegen import PayloadAdapterError, PayloadRuntime, generate_payload_runtime
+from tests.main.payload_validation.schema import _referenced_openapi_components, _schema_exclusion_reason
 
 from .payload_validation import (
     BACKEND_ACCEPTANCE_EXCLUDED_CASES,
@@ -33,16 +39,11 @@ from .payload_validation import (
     BACKEND_UNASSERTED_MUTATION_CONSTRAINTS,
     PAYLOAD_MUTATION_CONSTRAINTS,
     PAYLOAD_VALIDATION_BACKENDS,
-    PYDANTIC_V2_0_RUNTIME_MAX_VERSION,
-    PYDANTIC_V2_0_RUNTIME_ROUND_TRIP_EXCLUDED_CASES,
-    PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES,
-    PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN_VERSION,
-    PYDANTIC_V2_LEGACY_RUNTIME_EXCLUDED_CASES,
-    PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUDED_CASES,
     PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_EXCLUDED_CASES,
     PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_MIN_VERSION,
     PYDANTIC_V2_TYPE_ALIAS_RUNTIME_EXCLUDED_CASES,
     PYDANTIC_V2_TYPE_ALIAS_RUNTIME_MIN_VERSION,
+    REJECTION_EXCLUDED_CASES,
     ROUND_TRIP_EXCLUDED_CASES,
     SCHEMA_CASES,
     GeneratedModelCache,
@@ -51,33 +52,58 @@ from .payload_validation import (
     backend_acceptance_exclusion_reason,
     backend_rejection_exclusion_reason,
     discover_unaccounted_files,
+    discover_unresolved_openapi_candidates,
+    generate_payload_adapter,
     has_rejection_oracle_constraints,
     invalid_payload_mutations,
     load_generated_payload_adapter,
     load_generated_payload_runtime,
     payload_strategy,
     rejection_constraint_ids,
+    runtime_below_stated_floor,
     source_schema_validator,
+    stated_pydantic_floor,
     validate_with_source_schema,
 )
 from .payload_validation import codegen as payload_codegen
 from .payload_validation.conformance import _msgspec_type_statement_exclusion_reason
 from .payload_validation.constants import (
+    PAYLOAD_TARGET_PYDANTIC_VERSION,
     PAYLOAD_TARGET_PYTHON_VERSION,
     PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_EXCLUDED_CASES,
     PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN_VERSION,
-    PYDANTIC_V2_FLOAT_MULTIPLE_OF_CASE_IDS,
-    PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN_VERSION,
+    PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_EXCLUDED_CASES,
+    PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_MIN_VERSION,
+    PYDANTIC_V2_FIRST_RELEASE_RUNTIME_EXCLUDED_CASES,
+    PYDANTIC_V2_FIRST_RELEASE_RUNTIME_ROUND_TRIP_EXCLUDED_CASES,
+    PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_CASE_IDS,
+    PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES,
+    PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN_VERSION,
+    PYDANTIC_V2_PYTHON_RE_SEARCH_RUNTIME_MIN_VERSION,
 )
 from .payload_validation.native_numeric import (
     NATIVE_NUMERIC_SAMPLING_ADAPTERS,
     native_float_multiple_errors,
+    pydantic_payload_dump,
     pydantic_payload_result,
 )
+from .payload_validation.neighbours import (
+    SEED_KEYWORD,
+    differing_line,
+    has_value_neighbour_keywords,
+    has_value_neighbour_seed,
+    model_verdict,
+    neighbour_is_asserted,
+    schema_validator_case,
+    schema_verdict,
+    value_neighbours,
+)
 from .payload_validation.schema import _schema_for_payload_generation
-from .payload_validation.strategy import _bound_float_multiples
-
-NATIVE_NUMERIC_EMPTY_ERRORS = Path(__file__).parents[1] / "data" / "payloads" / "native_numeric_empty_errors.txt"
+from .payload_validation.strategy import (
+    _bound_float_multiples,
+    _regex_agreement_validator,
+    _valid_where_regex_engines_agree,
+)
 
 NUMERIC_SAMPLING_PATH = Path(__file__).parents[1] / "data" / "payloads" / "numeric_sampling.json"
 NUMERIC_SAMPLING_SCHEMAS = json.loads(NUMERIC_SAMPLING_PATH.read_text())
@@ -118,33 +144,58 @@ def _backend_case_mode_from_env(raw_mode: str | None = None) -> BackendCaseMode:
             raise ValueError(msg)
 
 
+INPUTS_ENV = "DCG_PAYLOAD_INPUTS"
+REPOSITORY = Path(__file__).parents[2]
+
+
+def _reached_inputs_from_env(raw_inputs: str | None = None) -> frozenset[Path] | None:
+    """Return the input files that ``DCG_PAYLOAD_INPUTS`` names, or None when it names none.
+
+    The value holds repository paths separated by ``os.pathsep``, like ``PATH`` (a path may hold spaces): the lines
+    ``scripts/related_tests.py --paths-of payload-inputs`` prints for the inputs a change adds or modifies, joined. A
+    path that names no file fails before parametrization.
+    """
+    if raw_inputs is None:
+        raw_inputs = os.environ.get(INPUTS_ENV, "")
+    if not (names := [name for name in raw_inputs.split(os.pathsep) if name.strip()]):
+        return None
+    if missing := [name for name in names if not (REPOSITORY / name).is_file()]:
+        msg = f"{INPUTS_ENV} names no file at {', '.join(missing)}"
+        raise ValueError(msg)
+    return frozenset((REPOSITORY / name).resolve() for name in names)
+
+
 MAX_EXAMPLES = _max_examples_from_env()
-BACKEND_CASE_MODE = _backend_case_mode_from_env()
+REACHED_INPUTS = _reached_inputs_from_env()
+BACKEND_CASE_MODE: BackendCaseMode = "all" if REACHED_INPUTS is not None else _backend_case_mode_from_env()
+"""Every backend the full matrix runs is run over the cases of the inputs a change reaches."""
 PYDANTIC_RUNTIME_VERSION = Version(PYDANTIC_VERSION)
-PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN = Version(PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN_VERSION)
-PYDANTIC_V2_0_RUNTIME_MAX = Version(PYDANTIC_V2_0_RUNTIME_MAX_VERSION)
 PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_MIN = Version(PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_MIN_VERSION)
 PYDANTIC_V2_TYPE_ALIAS_RUNTIME_MIN = Version(PYDANTIC_V2_TYPE_ALIAS_RUNTIME_MIN_VERSION)
-PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN = Version(PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN_VERSION)
+PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_MIN = Version(PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_MIN_VERSION)
+PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN = Version(PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN_VERSION)
 PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN = Version(PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN_VERSION)
+PYDANTIC_V2_PYTHON_RE_SEARCH_RUNTIME_MIN = Version(PYDANTIC_V2_PYTHON_RE_SEARCH_RUNTIME_MIN_VERSION)
 PydanticV2LegacyRuntimeExclusions: TypeAlias = Mapping[PayloadBackend, Mapping[str, str]]
 PydanticV2LegacyRuntimeExclusionGroups: TypeAlias = Sequence[tuple[Version, PydanticV2LegacyRuntimeExclusions]]
 PYDANTIC_V2_LEGACY_RUNTIME_EXCLUSION_GROUPS: PydanticV2LegacyRuntimeExclusionGroups = (
-    (PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN, PYDANTIC_V2_LEGACY_RUNTIME_EXCLUDED_CASES),
-    (PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN, PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES),
+    (PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN, PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES),
     (PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN, PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_EXCLUDED_CASES),
     (PYDANTIC_V2_TYPE_ALIAS_RUNTIME_MIN, PYDANTIC_V2_TYPE_ALIAS_RUNTIME_EXCLUDED_CASES),
     (PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_MIN, PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_EXCLUDED_CASES),
+    (PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_MIN, PYDANTIC_V2_DECIMAL_PRECISION_RUNTIME_EXCLUDED_CASES),
+    *((Version(release), cases) for release, cases in PYDANTIC_V2_FIRST_RELEASE_RUNTIME_EXCLUDED_CASES),
 )
 PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS: PydanticV2LegacyRuntimeExclusionGroups = (
-    (PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN, PYDANTIC_V2_LEGACY_RUNTIME_EXCLUDED_CASES),
-    (PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN, PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES),
+    (PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN, PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_EXCLUDED_CASES),
     (PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN, PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_EXCLUDED_CASES),
-    (PYDANTIC_V2_0_RUNTIME_MAX, PYDANTIC_V2_0_RUNTIME_ROUND_TRIP_EXCLUDED_CASES),
-    (PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN, PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUDED_CASES),
     (PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_MIN, PYDANTIC_V2_MISSING_SENTINEL_RUNTIME_EXCLUDED_CASES),
+    *((Version(release), cases) for release, cases in PYDANTIC_V2_FIRST_RELEASE_RUNTIME_EXCLUDED_CASES),
+    *((Version(release), cases) for release, cases in PYDANTIC_V2_FIRST_RELEASE_RUNTIME_ROUND_TRIP_EXCLUDED_CASES),
 )
-REJECTION_ORACLE_CASES = [case for case in SCHEMA_CASES if has_rejection_oracle_constraints(case)]
+REJECTION_ORACLE_CASES = [
+    case for case in SCHEMA_CASES if case.id not in REJECTION_EXCLUDED_CASES and has_rejection_oracle_constraints(case)
+]
 SCHEMA_CASE_BY_ID = {case.id: case for case in SCHEMA_CASES}
 ROUND_TRIP_CASES = [case for case in SCHEMA_CASES if case.id not in ROUND_TRIP_EXCLUDED_CASES]
 
@@ -177,6 +228,7 @@ BACKEND_ACCEPTANCE_CASE_IDS = {
         "jsonschema/array_field_constraints.json",
         "openapi/api.yaml::components.schemas.Pet",
         "openapi/additional_properties.yaml::components.schemas.Error",
+        "openapi/discriminator_mapping_msgspec_tags.yaml::components.schemas.Cat",
     ),
     PayloadBackend.DATACLASSES: (
         "jsonschema/pydantic_v2_runtime_value.json",
@@ -229,6 +281,24 @@ def _backend_rejection_case_ids(
     )
 
 
+def _outside_reach_marks(
+    case: SchemaCase, reached: frozenset[Path] | None = REACHED_INPUTS
+) -> tuple[pytest.MarkDecorator, ...]:
+    """Skip a case-parametrized test of a case whose input ``DCG_PAYLOAD_INPUTS`` does not name; none when unset.
+
+    A skip, not a narrower parametrization: every item stays collected, so the stored outputs of the other cases stay
+    recorded. The tests of the suite's own tables (exclusions, counts, classifications) read every case either way.
+    """
+    if reached is None or case.source_path.resolve() in reached:
+        return ()
+    return _skip_marks(f"{INPUTS_ENV} does not name the input of {case.id}")
+
+
+def _skip_marks(reason: str | None) -> tuple[pytest.MarkDecorator, ...]:
+    """Skip a parameter for the reason given; none without one."""
+    return (pytest.mark.skip(reason=reason),) if reason else ()
+
+
 def _pydantic_v2_legacy_runtime_exclusion_reason(
     case: SchemaCase,
     backend: PayloadBackend,
@@ -249,16 +319,26 @@ def _pydantic_v2_legacy_runtime_skip_marks(
     runtime_version: Version = PYDANTIC_RUNTIME_VERSION,
     exclusion_groups: PydanticV2LegacyRuntimeExclusionGroups = PYDANTIC_V2_LEGACY_RUNTIME_EXCLUSION_GROUPS,
 ) -> tuple[pytest.MarkDecorator, ...]:
-    if reason := _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, runtime_version, exclusion_groups):
-        return (pytest.mark.skip(reason=reason),)
-    return ()
+    return _skip_marks(_pydantic_v2_legacy_runtime_exclusion_reason(case, backend, runtime_version, exclusion_groups))
+
+
+def _shares_generation(case: SchemaCase) -> pytest.MarkDecorator:
+    """Group the tests that load a case's generated models, so that one process of a run generates them once.
+
+    The parts of a CI shard and the chunks of the xdist workers keep the tests of a group together (tests/conftest.py).
+    """
+    return pytest.mark.xdist_group(f"payload-case:{case.id}")
 
 
 def _pydantic_v2_case_param(case: SchemaCase) -> pytest.ParameterSet:
     return pytest.param(
         case,
         id=case.id,
-        marks=_pydantic_v2_legacy_runtime_skip_marks(case, PayloadBackend.PYDANTIC_V2),
+        marks=(
+            _shares_generation(case),
+            *_outside_reach_marks(case),
+            *_pydantic_v2_legacy_runtime_skip_marks(case, PayloadBackend.PYDANTIC_V2),
+        ),
     )
 
 
@@ -266,10 +346,14 @@ def _pydantic_v2_round_trip_case_param(case: SchemaCase) -> pytest.ParameterSet:
     return pytest.param(
         case,
         id=case.id,
-        marks=_pydantic_v2_legacy_runtime_skip_marks(
-            case,
-            PayloadBackend.PYDANTIC_V2,
-            exclusion_groups=PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
+        marks=(
+            _shares_generation(case),
+            *_outside_reach_marks(case),
+            *_pydantic_v2_legacy_runtime_skip_marks(
+                case,
+                PayloadBackend.PYDANTIC_V2,
+                exclusion_groups=PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
+            ),
         ),
     )
 
@@ -279,7 +363,7 @@ def _backend_case_param(backend: PayloadBackend, case: SchemaCase) -> pytest.Par
         backend,
         case,
         id=f"{backend.value}:{case.id}",
-        marks=_pydantic_v2_legacy_runtime_skip_marks(case, backend),
+        marks=(*_outside_reach_marks(case), *_pydantic_v2_legacy_runtime_skip_marks(case, backend)),
     )
 
 
@@ -314,11 +398,10 @@ def test_numeric_payload_sampling_preserves_source_schemas() -> None:
             normalized[name] = schema
         assert_output(
             json.dumps(normalized, indent=2) + "\n",
-            NUMERIC_SAMPLING_PATH.parents[1] / "expected" / "payloads" / "numeric_sampling.txt",
         )
 
 
-@pytest.mark.parametrize(("name", "schema"), NUMERIC_SAMPLING_SCHEMAS.items())
+@pytest.mark.parametrize(("name", "schema"), list(NUMERIC_SAMPLING_SCHEMAS.items()))
 @settings(
     database=None,
     deadline=None,
@@ -353,8 +436,12 @@ def test_numeric_payload_sampling_validates_generated_models(
         )
         validated, errors = pydantic_payload_result(adapter, payload)
         assert_output(
-            json.dumps([] if errors == expected_errors else {"expected": expected_errors, "actual": errors}, indent=2),
-            NATIVE_NUMERIC_EMPTY_ERRORS,
+            json.dumps(
+                [] if errors == expected_errors else {"expected": expected_errors, "actual": errors},
+                indent=2,
+                default=str,
+            ),
+            name="errors",
         )
         if errors:
             return
@@ -381,14 +468,35 @@ def test_numeric_payload_sampling_reports_unrepresentable_interval(name: str, sc
         payload_strategy(case)
 
 
+def test_payload_openapi_cases_keep_the_components_in_document_order() -> None:
+    """List the components of an OpenAPI case in the order of the document, whatever the hash seed is (#6018)."""
+    components = {f"Component{index}": {"type": "string"} for index in range(12)}
+    schema = {"oneOf": [{"$ref": f"#/components/schemas/{name}"} for name in reversed(components)]}
+
+    assert_output("\n".join(_referenced_openapi_components(schema, components)) + "\n")
+
+
 def test_payload_validation_cases_cover_discovered_schema_files() -> None:
-    """Every discovered schema fixture must be validated or explicitly excluded."""
+    """Every discovered schema fixture must be validated or explicitly excluded; the cases are counted.
+
+    The count of the OpenAPI cases that hold the components they reference shows a change that skips them again, and
+    the count of the OpenAPI candidates skipped for a reference their case cannot resolve shows those skips.
+    The count of the cases that hold a dotted component name, whose models form a package, shows a change that skips
+    them again.
+    """
     unaccounted = discover_unaccounted_files(SCHEMA_CASES)
     if unaccounted:  # pragma: no cover
         pytest.fail(
             "Schema files must be covered by payload validation or added to EXCLUDED_FILES with a reason:\n"
             + "\n".join(unaccounted)
         )
+    counts = Counter(case.input_file_type for case in SCHEMA_CASES)
+    counts["openapi with referenced components"] = sum(
+        bool(case.source_schema["components"]["schemas"]) for case in SCHEMA_CASES if case.input_file_type == "openapi"
+    )
+    counts["openapi skipped for an unresolved internal $ref"] = len(discover_unresolved_openapi_candidates())
+    counts["openapi generated as a package"] = sum(case.modular for case in SCHEMA_CASES)
+    assert_output(json.dumps(dict(sorted(counts.items())), indent=2) + "\n")
 
 
 def test_payload_rejection_oracle_policy_is_classified() -> None:
@@ -484,33 +592,6 @@ def test_payload_backend_full_matrix_exclusions_are_classified() -> None:
             f"{PayloadBackend.DATACLASSES.value}: full-matrix exclusions require reasons:\n"
             + "\n".join(unclassified_dataclasses)
         )
-
-    for backend in (PayloadBackend.PYDANTIC_V2_DATACLASS, PayloadBackend.MSGSPEC):
-        representative_acceptance_cases = set(BACKEND_ACCEPTANCE_CASE_IDS[backend])
-        if unclassified_acceptance := sorted(  # pragma: no cover
-            case.id
-            for case in SCHEMA_CASES
-            if case.input_file_type == "openapi"
-            and case.id not in representative_acceptance_cases
-            and not backend_acceptance_exclusion_reason(case, backend)
-        ):
-            pytest.fail(
-                f"{backend.value}: OpenAPI acceptance exclusions require reasons:\n"
-                + "\n".join(unclassified_acceptance)
-            )
-
-        representative_rejection_cases = set(BACKEND_REJECTION_CASE_IDS.get(backend, ()))
-        if unclassified_rejection := sorted(  # pragma: no cover
-            case.id
-            for case in SCHEMA_CASES
-            if case.input_file_type == "openapi"
-            and case.id not in representative_rejection_cases
-            and has_rejection_oracle_constraints(case, backend)
-            and not backend_rejection_exclusion_reason(case, backend)
-        ):
-            pytest.fail(
-                f"{backend.value}: OpenAPI rejection exclusions require reasons:\n" + "\n".join(unclassified_rejection)
-            )
 
 
 @pytest.mark.parametrize(
@@ -647,6 +728,40 @@ def test_payload_round_trip_exclusions_are_classified() -> None:
         pytest.fail("Payload round-trip exclusions reference unknown cases:\n" + "\n".join(unknown_cases))
 
 
+@pytest.mark.allow_direct_assert(
+    "a rejection exclusion without a reason or a case fails outright: a stored list would let a fix run accept it"
+)
+def test_payload_rejection_exclusions_are_classified() -> None:
+    """Rejection check exclusions must carry reasons and name existing cases that the check would take."""
+    unclassified = sorted(
+        case_id
+        for case_id, reason in REJECTION_EXCLUDED_CASES.items()
+        if not reason
+        or case_id not in SCHEMA_CASE_BY_ID
+        or not has_rejection_oracle_constraints(SCHEMA_CASE_BY_ID[case_id])
+    )
+    assert not unclassified, "Payload rejection exclusions need a reason and a case of the rejection check:\n" + (
+        "\n".join(unclassified)
+    )
+
+
+def test_payload_round_trip_drops_undeclared_properties(generated_model_cache: dict[str, object]) -> None:
+    """Dump two pets that differ only in an undeclared property as equal items, which breaks their uniqueItems.
+
+    The default models ignore undeclared properties (``--extra-fields allow`` keeps them), so
+    jsonschema/unique_items_by_value.json is out of the round trip; the nightly drew this payload once the source of
+    the round trip's check, which seeds its derandomized examples, changed.
+    """
+    case = SCHEMA_CASE_BY_ID["jsonschema/unique_items_by_value.json"]
+    payload = {"codes": [], "pets": [{"id": 0}, {"id": 0, "": None}]}
+    validate_with_source_schema(case, payload)
+    adapter = load_generated_payload_adapter(case, generated_model_cache)
+    dumped = pydantic_payload_dump(adapter, adapter.validate_python(payload))
+    assert_output(
+        json.dumps({"dump": dumped, "source-valid": source_schema_validator(case).is_valid(dumped)}, indent=2) + "\n"
+    )
+
+
 @pytest.mark.parametrize(
     "case_id",
     [
@@ -696,56 +811,54 @@ def test_pydantic_v2_legacy_runtime_exclusions_are_classified() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_pydantic_v2_legacy_runtime_exclusions_are_version_gated() -> None:
-    """Pydantic 2.0 keeps only version-specific skips; newer runtimes keep full coverage."""
-    case = SCHEMA_CASE_BY_ID["jsonschema/lookaround_anyof_nullable.json"]
-    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, PayloadBackend.PYDANTIC_V2, Version("2.0.3"))
+    """Older Pydantic releases keep only version-specific skips; newer runtimes keep full coverage."""
+    case = SCHEMA_CASE_BY_ID["jsonschema/use_decimal_for_multiple_of.json"]
+    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, PayloadBackend.PYDANTIC_V2, Version("2.10.6"))
     assert (
         _pydantic_v2_legacy_runtime_exclusion_reason(
-            case, PayloadBackend.PYDANTIC_V2, PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN
+            case, PayloadBackend.PYDANTIC_V2, PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN
         )
         is None
     )
-    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, PayloadBackend.MSGSPEC, Version("2.0.3")) is None
-    assert _pydantic_v2_legacy_runtime_skip_marks(case, PayloadBackend.PYDANTIC_V2, Version("2.0.3"))
+    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, PayloadBackend.MSGSPEC, Version("2.10.6")) is None
+    assert _pydantic_v2_legacy_runtime_skip_marks(case, PayloadBackend.PYDANTIC_V2, Version("2.10.6"))
     assert not _pydantic_v2_legacy_runtime_skip_marks(
-        case, PayloadBackend.PYDANTIC_V2, PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN
+        case, PayloadBackend.PYDANTIC_V2, PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN
     )
-    for round_trip_case_id, max_version in (
-        ("jsonschema/msgspec_payload_runtime_compatibility.json", PYDANTIC_V2_0_RUNTIME_MAX),
-        ("jsonschema/property_names_ref_enum.json", PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN),
-    ):
-        round_trip_case = SCHEMA_CASE_BY_ID[round_trip_case_id]
-        assert _pydantic_v2_legacy_runtime_exclusion_reason(
+    round_trip_case = SCHEMA_CASE_BY_ID["jsonschema/allof_base64_member_constraints.json"]
+    assert _pydantic_v2_legacy_runtime_exclusion_reason(
+        round_trip_case,
+        PayloadBackend.PYDANTIC_V2,
+        Version("2.9.2"),
+        PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
+    )
+    assert (
+        _pydantic_v2_legacy_runtime_exclusion_reason(
             round_trip_case,
             PayloadBackend.PYDANTIC_V2,
-            Version("2.0.3"),
+            Version("2.10.0"),
             PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
         )
-        assert (
-            _pydantic_v2_legacy_runtime_exclusion_reason(
-                round_trip_case,
-                PayloadBackend.PYDANTIC_V2,
-                max_version,
-                PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
-            )
-            is None
-        )
-        assert (
-            _pydantic_v2_legacy_runtime_exclusion_reason(
-                round_trip_case,
-                PayloadBackend.PYDANTIC_V2,
-                Version("2.0.3"),
-            )
-            is None
-        )
+        is None
+    )
+    assert (
+        _pydantic_v2_legacy_runtime_exclusion_reason(round_trip_case, PayloadBackend.PYDANTIC_V2, Version("2.9.2"))
+        is None
+    )
 
 
 @pytest.mark.parametrize(
-    ("backend", "case_id"),
+    ("backend", "case_id", "legacy_version", "min_version"),
     [
-        pytest.param(backend, case_id, id=f"{backend.value}:{case_id}")
+        pytest.param(
+            backend,
+            case_id,
+            Version("2.10.6"),
+            PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN,
+            id=f"{backend.value}:{case_id}",
+        )
         for backend in (PayloadBackend.PYDANTIC_V2, PayloadBackend.PYDANTIC_V2_DATACLASS)
-        for case_id in PYDANTIC_V2_FLOAT_MULTIPLE_OF_CASE_IDS
+        for case_id in PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_CASE_IDS
     ],
 )
 @pytest.mark.parametrize(
@@ -759,42 +872,29 @@ def test_pydantic_v2_legacy_runtime_exclusions_are_version_gated() -> None:
 def test_pydantic_v2_float_multiple_of_exclusions_are_version_gated(
     backend: PayloadBackend,
     case_id: str,
+    legacy_version: Version,
+    min_version: Version,
     exclusion_groups: PydanticV2LegacyRuntimeExclusionGroups,
 ) -> None:
-    """Pydantic before 2.5.2 rejects some source-valid float multipleOf payloads."""
+    """Pydantic rejects negative float multiples of inexact steps such as 0.1 before 2.11.0."""
     case = SCHEMA_CASE_BY_ID[case_id]
-    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, Version("2.5.1"), exclusion_groups)
-    exclusion_reason = _pydantic_v2_legacy_runtime_exclusion_reason(
-        case, backend, PYDANTIC_V2_FLOAT_MULTIPLE_OF_RUNTIME_MIN, exclusion_groups
-    )
+    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, legacy_version, exclusion_groups)
+    exclusion_reason = _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, min_version, exclusion_groups)
     assert exclusion_reason is None
-
-
-@pytest.mark.parametrize(
-    ("backend", "min_version"),
-    [
-        (PayloadBackend.PYDANTIC_V2, PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN),
-        (PayloadBackend.PYDANTIC_V2_DATACLASS, PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN),
-    ],
-)
-@pytest.mark.allow_direct_assert
-def test_pydantic_v2_legacy_runtime_cross_module_lookaround_exclusions_are_version_gated(
-    backend: PayloadBackend, min_version: Version
-) -> None:
-    """Cross-module lookaround validators need Pydantic 2.5+, or 2.8+ for compiled dataclass alias patterns."""
-    case = SCHEMA_CASE_BY_ID["jsonschema/schema_validators_runtime_root_cross_module/a.json"]
-    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, Version("2.0.3"))
-    assert _pydantic_v2_legacy_runtime_exclusion_reason(case, backend, min_version) is None
 
 
 @pytest.mark.parametrize(
     ("case_id", "legacy_version", "min_version"),
     [
         ("jsonschema/false_reference_fast_path.json", Version("2.9.2"), PYDANTIC_V2_TYPE_ALIAS_RUNTIME_MIN),
-        ("jsonschema/use_decimal_for_multiple_of.json", Version("2.0.3"), PYDANTIC_V2_FULL_PAYLOAD_RUNTIME_MIN),
+        (
+            "jsonschema/use_decimal_for_multiple_of.json",
+            Version("2.10.6"),
+            PYDANTIC_V2_INEXACT_FLOAT_MULTIPLE_OF_RUNTIME_MIN,
+        ),
         (
             "jsonschema/root_alias_constraints/lookaround.json",
-            Version("2.7.4"),
+            Version("2.10.6"),
             PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN,
         ),
     ],
@@ -883,16 +983,73 @@ def test_payload_backend_case_mode_env_rejects_invalid_values(monkeypatch: pytes
         _backend_case_mode_from_env(None)
 
 
+@pytest.mark.parametrize(
+    ("raw_inputs", "expected_inputs"),
+    [
+        (None, None),
+        ("", None),
+        (f" {os.pathsep}", None),
+        ("tests/data/jsonschema/simple_string.json", ("jsonschema/simple_string.json",)),
+        (
+            os.pathsep.join(("tests/data/jsonschema/simple_string.json", "", *["tests/data/openapi/api.yaml"] * 2)),
+            ("jsonschema/simple_string.json", "openapi/api.yaml"),
+        ),
+        (
+            "tests/data/jsonschema/non_identifier_directory_reference/my dir/spaced.json",
+            ("jsonschema/non_identifier_directory_reference/my dir/spaced.json",),
+        ),
+    ],
+)
+@pytest.mark.allow_direct_assert("A pure parser's result is compared with the paths each case names.")
+def test_payload_inputs_env_names_the_inputs_a_change_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_inputs: str | None,
+    expected_inputs: tuple[str, ...] | None,
+) -> None:
+    """The inputs are repository paths joined by ``os.pathsep``; unset or blank names none (every case runs)."""
+    monkeypatch.delenv(INPUTS_ENV, raising=False)
+    reached = _reached_inputs_from_env(raw_inputs)
+    expected = None if expected_inputs is None else frozenset((DATA_PATH / name).resolve() for name in expected_inputs)
+    assert reached == expected
+    monkeypatch.setenv(INPUTS_ENV, "tests/data/openapi/api.yaml")
+    assert _reached_inputs_from_env(None) == frozenset({(DATA_PATH / "openapi/api.yaml").resolve()})
+
+
+def test_payload_inputs_env_rejects_a_path_that_names_no_file() -> None:
+    """A mistyped or deleted input fails before parametrization instead of selecting no case."""
+    with pytest.raises(ValueError, match=r"names no file at tests/data/jsonschema/missing\.json, tests/data$"):
+        _reached_inputs_from_env(f"tests/data/jsonschema/missing.json{os.pathsep}tests/data")
+
+
+@pytest.mark.allow_direct_assert("The selected case ids are compared with the cases of the named inputs.")
+def test_payload_inputs_select_every_case_of_their_inputs() -> None:
+    """The cases of a named input run, an OpenAPI document's every candidate among them; the others are skipped."""
+    reached = _reached_inputs_from_env(
+        f"tests/data/jsonschema/simple_string.json{os.pathsep}tests/data/openapi/api.yaml"
+    )
+    selected = sorted(case.id for case in SCHEMA_CASES if not _outside_reach_marks(case, reached))
+    assert selected == [
+        "jsonschema/simple_string.json",
+        *sorted(case.id for case in SCHEMA_CASES if case.id.startswith("openapi/api.yaml::")),
+    ]
+    assert len(selected) > 2
+    assert [
+        mark.kwargs for mark in _outside_reach_marks(SCHEMA_CASE_BY_ID["jsonschema/extra_fields.json"], reached)
+    ] == [{"reason": "DCG_PAYLOAD_INPUTS does not name the input of jsonschema/extra_fields.json"}]
+    assert not any(_outside_reach_marks(case, None) for case in SCHEMA_CASES)
+
+
 @pytest.mark.allow_direct_assert
 def test_payload_backend_all_case_mode_widens_runtime_validating_backends() -> None:
-    """Full backend mode widens runtime-validating backends and leaves plain dataclasses representative-only."""
+    """Full backend mode widens validating backends over both input types; plain dataclasses stay representative."""
     for backend in (PayloadBackend.PYDANTIC_V2_DATACLASS, PayloadBackend.MSGSPEC):
         representative_acceptance_cases = set(_backend_acceptance_case_ids(backend, "representative"))
         all_acceptance_cases = set(_backend_acceptance_case_ids(backend, "all"))
         assert representative_acceptance_cases < all_acceptance_cases
-        assert any(
-            case_id.startswith("jsonschema/") for case_id in all_acceptance_cases - representative_acceptance_cases
-        )
+        assert {case_id.partition("/")[0] for case_id in all_acceptance_cases - representative_acceptance_cases} == {
+            "jsonschema",
+            "openapi",
+        }
 
         representative_rejection_cases = set(_backend_rejection_case_ids(backend, "representative"))
         all_rejection_cases = set(_backend_rejection_case_ids(backend, "all"))
@@ -908,6 +1065,7 @@ def test_payload_backend_all_case_mode_widens_runtime_validating_backends() -> N
 
 
 @pytest.mark.parametrize("case", PYDANTIC_V2_ACCEPTANCE_CASES)
+@EXPERIMENTAL_MISSING_IMPORT_WARNING
 def test_generated_pydantic_v2_model_accepts_schema_derived_payloads(
     case: SchemaCase,
     generated_model_cache: dict[str, Any],
@@ -935,17 +1093,17 @@ def test_generated_pydantic_v2_model_accepts_schema_derived_payloads(
         validated, errors = pydantic_payload_result(adapter, payload)
         expected = expected_errors or []
         assert_output(
-            json.dumps([] if errors == expected else {"expected": expected, "actual": errors}, indent=2),
-            NATIVE_NUMERIC_EMPTY_ERRORS,
+            json.dumps([] if errors == expected else {"expected": expected, "actual": errors}, indent=2, default=str),
+            name="errors",
         )
         if expected_errors is not None and not errors:
-            dumped = adapter.dump_python(validated, mode="json", by_alias=True, exclude_unset=True)
-            validate_with_source_schema(case, dumped)
+            validate_with_source_schema(case, pydantic_payload_dump(adapter, validated))
 
     check_acceptance()
 
 
 @pytest.mark.parametrize("case", PYDANTIC_V2_ROUND_TRIP_CASES)
+@EXPERIMENTAL_MISSING_IMPORT_WARNING
 def test_generated_pydantic_v2_model_dumps_schema_valid_payloads(
     case: SchemaCase,
     generated_model_cache: dict[str, Any],
@@ -972,48 +1130,58 @@ def test_generated_pydantic_v2_model_dumps_schema_valid_payloads(
         expected_errors = native_float_multiple_errors(case, payload) or []
         validated_payload, errors = pydantic_payload_result(adapter, payload)
         assert_output(
-            json.dumps([] if errors == expected_errors else {"expected": expected_errors, "actual": errors}, indent=2),
-            NATIVE_NUMERIC_EMPTY_ERRORS,
+            json.dumps(
+                [] if errors == expected_errors else {"expected": expected_errors, "actual": errors},
+                indent=2,
+                default=str,
+            ),
+            name="errors",
         )
         if errors:
             return
-        dumped_payload = adapter.dump_python(validated_payload, mode="json", by_alias=True, exclude_unset=True)
-        validate_with_source_schema(case, dumped_payload)
+        validate_with_source_schema(case, pydantic_payload_dump(adapter, validated_payload))
 
     check_round_trip()
 
 
 @pytest.mark.parametrize("case", PYDANTIC_V2_REJECTION_CASES)
-@settings(
-    database=None,
-    deadline=None,
-    derandomize=True,
-    max_examples=MAX_EXAMPLES,
-    suppress_health_check=[
-        HealthCheck.filter_too_much,
-        HealthCheck.function_scoped_fixture,
-        HealthCheck.too_slow,
-    ],
-)
-@given(data=st.data())
+@EXPERIMENTAL_MISSING_IMPORT_WARNING
 def test_generated_pydantic_v2_model_rejects_schema_invalid_payloads(
     case: SchemaCase,
     generated_model_cache: dict[str, Any],
-    data: st.DataObject,
 ) -> None:
-    """Near-miss payloads rejected by the source schema should fail generated validation."""
-    payload = data.draw(payload_strategy(case), label=f"{case.id}:valid")
-    validate_with_source_schema(case, payload)
-    mutations = invalid_payload_mutations(case, payload)
-    assume(bool(mutations))
+    """Check every schema with fresh Hypothesis settings, avoiding parametrization parent chains."""
 
-    mutation = data.draw(st.sampled_from(mutations), label=f"{case.id}:invalid")
-    if source_schema_validator(case).is_valid(mutation.payload):  # pragma: no cover
-        pytest.fail(f"{case.id}: mutation stayed source-valid for {mutation.constraint} at {mutation.path}")
+    @settings(
+        database=None,
+        deadline=None,
+        derandomize=True,
+        max_examples=MAX_EXAMPLES,
+        suppress_health_check=[
+            HealthCheck.data_too_large,
+            HealthCheck.filter_too_much,
+            HealthCheck.function_scoped_fixture,
+            HealthCheck.too_slow,
+        ],
+    )
+    @given(data=st.data())
+    def check_rejection(data: st.DataObject) -> None:
+        """Near-miss payloads rejected by the source schema should fail generated validation."""
+        payload = data.draw(payload_strategy(case), label=f"{case.id}:valid")
+        validate_with_source_schema(case, payload)
+        mutations = invalid_payload_mutations(case, payload)
+        assume(bool(mutations))
 
-    adapter = load_generated_payload_adapter(case, generated_model_cache)
-    with pytest.raises(ValidationError):
-        adapter.validate_python(mutation.payload)
+        mutation = data.draw(st.sampled_from(mutations), label=f"{case.id}:invalid")
+        if source_schema_validator(case).is_valid(mutation.payload):  # pragma: no cover
+            message = f"{case.id}: mutation stayed source-valid for {mutation.constraint} at {mutation.path}"
+            raise ValueError(message)
+
+        adapter = load_generated_payload_adapter(case, generated_model_cache)
+        with pytest.raises(ValidationError):
+            adapter.validate_python(mutation.payload)
+
+    check_rejection()
 
 
 @pytest.mark.parametrize(("backend", "case"), BACKEND_ACCEPTANCE_CASES)
@@ -1079,6 +1247,186 @@ def test_generated_payload_backend_rejects_representative_schema_invalid_payload
     runtime.assert_rejects_python(mutation.payload)
 
 
+VALUE_NEIGHBOUR_CASES = [case for case in SCHEMA_CASES if has_value_neighbour_keywords(case)]
+
+
+def _value_neighbour_param(
+    backend: PayloadBackend, case: SchemaCase, *, schema_validators: bool = False
+) -> pytest.ParameterSet:
+    variant = f"{backend.value}_schema_validators" if schema_validators else backend.value
+    return pytest.param(
+        backend,
+        case,
+        schema_validators,
+        id=f"{variant}:{case.id}",
+        marks=(
+            _shares_generation(case),
+            *_outside_reach_marks(case),
+            *_pydantic_v2_legacy_runtime_skip_marks(case, backend),
+        ),
+    )
+
+
+VALUE_NEIGHBOUR_PARAMS = [
+    *(
+        _value_neighbour_param(PayloadBackend.PYDANTIC_V2, case, schema_validators=schema_validators)
+        for schema_validators in (False, True)
+        for case in VALUE_NEIGHBOUR_CASES
+    ),
+    *(
+        _value_neighbour_param(backend, case)
+        for backend in (PayloadBackend.PYDANTIC_V2_DATACLASS, PayloadBackend.MSGSPEC)
+        for case in VALUE_NEIGHBOUR_CASES
+        if case.id in BACKEND_ACCEPTANCE_CASE_IDS[backend] or backend_acceptance_exclusion_reason(case, backend) is None
+    ),
+]
+
+
+@pytest.mark.parametrize(("backend", "case", "schema_validators"), VALUE_NEIGHBOUR_PARAMS)
+@pytest.mark.allow_direct_assert(
+    "an asserted value neighbour fails outright: a stored list would let a fix run accept the regression"
+)
+@EXPERIMENTAL_MISSING_IMPORT_WARNING
+def test_generated_models_decide_value_neighbours_like_the_schema(
+    backend: PayloadBackend,
+    case: SchemaCase,
+    schema_validators: bool,
+    generated_model_cache: dict[str, object],
+) -> None:
+    """Value neighbours get the validator's verdict where asserted; the backend's other differing ones are stored.
+
+    A model that decides the seed otherwise than the validator stores that line alone. The stored lists only shrink:
+    ``scripts/check_ratchets.py`` fails a line that an item of the base did not store, and a blind line (no seed, or a
+    seed the model rejects: the item checked nothing) anywhere, so the fix command cannot store a regression.
+    """
+    runtime = load_generated_payload_runtime(
+        schema_validator_case(case) if schema_validators else case, generated_model_cache, backend
+    )
+    defaults = load_generated_payload_runtime(case, generated_model_cache, backend) if schema_validators else None
+    asserted: list[str] = []
+    unasserted: list[str] = [] if has_value_neighbour_seed(case) else [NO_SEED_LINE]
+    for neighbour in value_neighbours(case):
+        if (expected := schema_verdict(neighbour, backend)) is None or (
+            (verdict := model_verdict(runtime, neighbour.payload)) == expected
+        ):
+            continue
+        default_agrees = defaults is not None and model_verdict(defaults, neighbour.payload) == expected
+        asserted_here = neighbour_is_asserted(
+            neighbour,
+            backend,
+            verdict,
+            schema_validators=schema_validators,
+            default_agrees=default_agrees,
+        )
+        (asserted if asserted_here else unasserted).append(differing_line(neighbour, verdict))
+        if neighbour.keyword == SEED_KEYWORD:
+            break
+    assert not asserted, f"{case.id}: the models decide asserted value neighbours otherwise:\n" + "\n".join(asserted)
+    assert_output(
+        json.dumps(unasserted, indent=2),
+        varies_with=("integer-literal-takes-int-only", "dataclass-variant-rejects-null-tag"),
+    )
+
+
+def _raise_type_error(value: int) -> int:
+    msg = f"no location for {value}"
+    raise TypeError(msg)
+
+
+def test_value_neighbour_verdict_names_an_error_that_is_no_rejection() -> None:
+    """A model that raises an error other than a validation error gets a verdict naming it, not a test error."""
+    runtime = PayloadRuntime(
+        PayloadBackend.PYDANTIC_V2, int, TypeAdapter(Annotated[int, AfterValidator(_raise_type_error)])
+    )
+    assert_output(json.dumps([model_verdict(runtime, 1), model_verdict(runtime, "a")]))
+
+
+VALUE_NEIGHBOUR_SHAPES: dict[str, dict[str, object]] = {
+    "root_and_empty_property_name": {"enum": [{"": 1}, 1], "properties": {"": {"enum": [1]}}},
+    "required_pattern_property": {
+        "type": "object",
+        "required": ["x"],
+        "patternProperties": {"^x$": {"type": "integer", "minimum": 1}},
+        "additionalProperties": False,
+    },
+    "pattern_property_count": {"type": "object", "patternProperties": {"": {"type": "integer"}}, "maxProperties": 2},
+    "closed_object_count": {
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+        "additionalProperties": False,
+        "maxProperties": 1,
+    },
+    "unique_contains": {
+        "type": "array",
+        "uniqueItems": True,
+        "contains": {"type": "integer", "minimum": 0},
+        "minContains": 2,
+    },
+    "unique_item_count": {
+        "type": "array",
+        "uniqueItems": True,
+        "items": {"type": "integer"},
+        "minItems": 2,
+        "maxItems": 3,
+    },
+    "contains_min_items": {"type": "array", "minItems": 2, "contains": {"const": 1}},
+    "split_numeric_text_bounds": {
+        "type": "object",
+        "properties": {"p": {"allOf": [{"type": "string", "format": "decimal", "minimum": 10}, {"maximum": 10.05}]}},
+        "required": ["p"],
+    },
+    "numeric_text_properties_named_like_keywords": {
+        "type": "object",
+        "properties": {
+            "default": {"type": "string", "format": "decimal", "minimum": 1},
+            "allOf": True,
+            "enum": {"type": "string", "format": "integer", "maximum": 5},
+        },
+        "required": ["default", "enum"],
+    },
+    "numeric_text_that_writes_no_number": {
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "format": "decimal", "minimum": 5},
+            "b": {"type": "string", "format": "decimal", "enum": ["bad"]},
+        },
+        "required": ["a", "b"],
+    },
+    "numeric_text_enum_members": {
+        "type": "object",
+        "properties": {
+            "p": {"type": "string", "format": "decimal", "enum": ["1", "2", "two"], "minimum": 1},
+            "q": {"type": "string", "format": "integer", "const": "3", "maximum": 5},
+        },
+        "required": ["p", "q"],
+    },
+    "integer_exclusive_bound": {"type": "integer", "exclusiveMinimum": 1.9999, "maximum": 2},
+    "integer_exclusive_bound_draft4": {
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "type": "integer",
+        "minimum": 1.9999,
+        "exclusiveMinimum": True,
+        "maximum": 2,
+    },
+}
+"""Schemas whose neighbours each vary one keyword while every other keyword of their schema holds."""
+
+
+@pytest.mark.parametrize("name", VALUE_NEIGHBOUR_SHAPES)
+def test_value_neighbours_keep_every_other_keyword_of_their_schema(name: str) -> None:
+    """The seed follows the schema's rules; each neighbour breaks at most the keyword it varies, at its own label.
+
+    Required properties take their ``patternProperties`` schemas, items of unique arrays differ, an integer next to an
+    exclusive bound is kept; a size or ``contains`` neighbour keeps the other sizes, items and uniqueness of its
+    schema or is left out, and the root's label starts with the keyword while ``/`` names a property named ``""``.
+    """
+    schema = {"$schema": "https://json-schema.org/draft/2020-12/schema", **VALUE_NEIGHBOUR_SHAPES[name]}
+    case = SchemaCase(f"value_neighbour_shape:{name}", "jsonschema", Path(f"{name}.json"), schema, schema, ".json")
+    lines = [f"{neighbour.label}: {'valid' if neighbour.valid else 'invalid'}" for neighbour in value_neighbours(case)]
+    assert_output(json.dumps(lines if has_value_neighbour_seed(case) else [NO_SEED_LINE], indent=2))
+
+
 LITERAL_DATA_PATH = Path(__file__).parents[1] / "data" / "payloads" / "literal_witnesses_schemas.json"
 
 
@@ -1120,6 +1468,38 @@ def test_literal_source_witnesses() -> None:
                 validate_with_source_schema(LITERAL_CASES["unicode"], payload)
 
 
+REGEX_END_ANCHOR_DATA_PATH = Path(__file__).parents[1] / "data" / "payloads" / "regex_end_anchors.json"
+
+
+REGEX_END_ANCHOR_CASES = {
+    name: (SchemaCase(name, "jsonschema", REGEX_END_ANCHOR_DATA_PATH, entry["schema"], entry["schema"], ".json"), entry)
+    for name, entry in json.loads(REGEX_END_ANCHOR_DATA_PATH.read_text(encoding="utf-8")).items()
+}
+
+
+def test_regex_end_anchor_witnesses(generated_model_cache: dict[str, Any]) -> None:
+    """The payload sampler drops what Python's ``$`` accepts before a final newline and the generated model rejects."""
+    results = {}
+    for name, (case, entry) in REGEX_END_ANCHOR_CASES.items():
+        adapter = load_generated_payload_adapter(case, generated_model_cache)
+        sampler = _regex_agreement_validator(case)
+        results[name] = []
+        for payload in entry["payloads"]:
+            try:
+                adapter.validate_python(payload)
+            except ValidationError:
+                model_accepts = False
+            else:
+                model_accepts = True
+            results[name].append({
+                "payload": payload,
+                "source_valid": source_schema_validator(case).is_valid(payload),
+                "sampled": _valid_where_regex_engines_agree(sampler, payload),
+                "model_accepts": model_accepts,
+            })
+    assert_output(json.dumps(results, indent=2) + "\n")
+
+
 PAYLOAD_UNION_DATA_PATH = Path(__file__).parents[1] / "data" / "payloads" / "union_capabilities_schemas.json"
 
 
@@ -1158,7 +1538,6 @@ def test_union_rejection_capabilities() -> None:
         capabilities = {name: sorted(rejection_constraint_ids(case)) for name, case in PAYLOAD_UNION_CASES.items()}
         assert_output(
             json.dumps(capabilities, indent=2) + "\n",
-            PAYLOAD_UNION_DATA_PATH.parents[1] / "expected" / "payloads" / "union_capabilities.txt",
         )
 
 
@@ -1196,9 +1575,7 @@ def test_allof_payload_strategy_classification() -> None:
                 "classification": _schema_exclusion_reason(schema),
                 "source_acceptance": [validator.is_valid(payload) for payload in payloads],
             }
-    assert_output(
-        json.dumps(results, indent=2) + "\n", EXPECTED_MAIN_PATH / "allof_payload_strategy_classification.txt"
-    )
+    assert_output(json.dumps(results, indent=2) + "\n")
 
 
 def test_payload_generation_reports_real_schema_failure(tmp_path: Path) -> None:
@@ -1217,11 +1594,10 @@ def test_payload_generation_reports_real_schema_failure(tmp_path: Path) -> None:
         generate_payload_runtime(
             case, GeneratedModelCache({"base": tmp_path, "adapters": {}}), PayloadBackend.PYDANTIC_V2
         )
-    assert_output(str(caught.value) + "\n", EXPECTED_MAIN_PATH / "payload_generation_missing_reference.txt")
+    assert_output(str(caught.value) + "\n")
 
 
 RUNTIME_COMPATIBILITY_PATH = DATA_PATH / "payloads/runtime_compatibility"
-RUNTIME_COMPATIBILITY_EXPECTED = EXPECTED_MAIN_PATH / "runtime_compatibility"
 
 
 @pytest.mark.parametrize(
@@ -1248,7 +1624,7 @@ def test_payload_runtime_null_aliases(tmp_path: Path, case_id: str, payloads: di
             with pytest.raises(JsonSchemaValidationError):
                 validate_with_source_schema(case, payload)
             runtime.assert_rejects_python(payload)
-        assert_output(json.dumps(result, indent=2) + "\n", RUNTIME_COMPATIBILITY_EXPECTED / "null_aliases.txt")
+        assert_output(json.dumps(result, indent=2) + "\n")
 
 
 @pytest.mark.parametrize("backend", [PayloadBackend.PYDANTIC_V2, PayloadBackend.PYDANTIC_V2_DATACLASS])
@@ -1267,12 +1643,17 @@ def test_payload_runtime_union_options(
         runtime.validate_python(payload)
         assert_output(
             json.dumps({"options": case.backend_extra_args[backend], "validated": payload}, indent=2) + "\n",
-            RUNTIME_COMPATIBILITY_EXPECTED / f"union_{'field' if case_id.endswith('field.json') else 'root'}.txt",
         )
 
 
+@pytest.mark.filterwarnings("ignore:msgspec cannot decode the union Payload:UserWarning")
+@pytest.mark.filterwarnings("ignore:msgspec cannot decode the enum:UserWarning")
 def test_payload_runtime_msgspec_gaps(generated_model_cache: dict[str, Any]) -> None:
-    """Prove classified msgspec gaps with source-valid payloads and real generated modules."""
+    """Prove classified msgspec gaps with source-valid payloads and real generated modules.
+
+    Generation warns about the unions of these gaps that hold an Enum beside another str-like member, and about the
+    enum of mixed values.
+    """
     payloads = json.loads((RUNTIME_COMPATIBILITY_PATH / "msgspec_gaps.json").read_text())
     results = {}
     for case_id, fixture in payloads.items():
@@ -1288,7 +1669,7 @@ def test_payload_runtime_msgspec_gaps(generated_model_cache: dict[str, Any]) -> 
                 "rejection": backend_rejection_exclusion_reason(case, PayloadBackend.MSGSPEC),
                 "error": type(caught.value).__name__,
             }
-    assert_output(json.dumps(results, indent=2) + "\n", RUNTIME_COMPATIBILITY_EXPECTED / "msgspec_gaps.txt")
+    assert_output(json.dumps(results, indent=2) + "\n")
 
 
 def test_payload_runtime_legacy_alias_policy(tmp_path: Path) -> None:
@@ -1307,62 +1688,138 @@ def test_payload_runtime_legacy_alias_policy(tmp_path: Path) -> None:
     else:
         with pytest.raises(TypeError, match="ForwardRef"):
             runtime.validate_python(payload)
-    assert_output(json.dumps(results, indent=2) + "\n", RUNTIME_COMPATIBILITY_EXPECTED / "legacy_alias.txt")
+    assert_output(json.dumps(results, indent=2) + "\n")
 
 
-def test_payload_runtime_version_policies() -> None:
-    """Retain modern Pydantic coverage while classifying old-runtime and bare-alias limits."""
+def test_payload_runtime_version_policies(tmp_path: Path) -> None:
+    """Retain modern Pydantic coverage while classifying old-runtime and bare-alias limits.
+
+    Each witness also records the Pydantic release that its generation states for target 2 on Python 3.11.
+    """
     results = {}
-    for case_id in json.loads((RUNTIME_COMPATIBILITY_PATH / "version_cases.json").read_text()):
+    for case_id, witness in json.loads((RUNTIME_COMPATIBILITY_PATH / "version_cases.json").read_text()).items():
         case = SCHEMA_CASE_BY_ID[case_id]
+        directory = tmp_path / str(len(results))
+        directory.mkdir()
         results[case_id] = {
-            version: {
-                "acceptance": _pydantic_v2_legacy_runtime_exclusion_reason(
-                    case, PayloadBackend.PYDANTIC_V2, Version(version)
-                ),
-                "round_trip": _pydantic_v2_legacy_runtime_exclusion_reason(
-                    case,
-                    PayloadBackend.PYDANTIC_V2,
-                    Version(version),
-                    PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
-                ),
-            }
-            for version in ("2.0.3", "2.5.0")
+            "floor": stated_pydantic_floor(
+                case,
+                directory,
+                PayloadBackend.PYDANTIC_V2,
+                *witness.get("args", ()),
+                "--target-pydantic-version",
+                "2",
+                "--target-python-version",
+                "3.11",
+            ),
+            **{
+                version: {
+                    "acceptance": _pydantic_v2_legacy_runtime_exclusion_reason(
+                        case, PayloadBackend.PYDANTIC_V2, Version(version)
+                    ),
+                    "round_trip": _pydantic_v2_legacy_runtime_exclusion_reason(
+                        case,
+                        PayloadBackend.PYDANTIC_V2,
+                        Version(version),
+                        PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
+                    ),
+                }
+                for version in ("2.8.2", "2.10.6")
+            },
         }
         results[case_id]["dataclass"] = backend_acceptance_exclusion_reason(case, PayloadBackend.PYDANTIC_V2_DATACLASS)
-    assert_output(json.dumps(results, indent=2) + "\n", RUNTIME_COMPATIBILITY_EXPECTED / "versions.txt")
+    assert_output(json.dumps(results, indent=2) + "\n")
 
 
 @pytest.mark.parametrize(
-    ("case_id", "payload"),
-    json.loads((RUNTIME_COMPATIBILITY_PATH / "version_cases.json").read_text()).items(),
+    ("backend", "case_id", "witness"),
+    [
+        *(
+            pytest.param(PayloadBackend.PYDANTIC_V2, case_id, witness, id=case_id)
+            for case_id, witness in json.loads((RUNTIME_COMPATIBILITY_PATH / "version_cases.json").read_text()).items()
+        ),
+        *(
+            pytest.param(
+                PayloadBackend(backend),
+                case_id,
+                {**payloads, "invalid": [payloads["invalid"]]},
+                id=f"alias:{backend}:{case_id}",
+            )
+            for backend, cases in json.loads(
+                (RUNTIME_COMPATIBILITY_PATH / "alias_version_cases.json").read_text()
+            ).items()
+            for case_id, payloads in cases.items()
+        ),
+    ],
+)
+@pytest.mark.allow_direct_assert(
+    "a start-anchored witness on a runtime that checks patterns only at the start fails outright when the generation"
+    " states no floor: no generated output carries that fact"
 )
 def test_payload_runtime_pydantic_version_witnesses(
-    case_id: str, payload: Any, generated_model_cache: dict[str, Any]
+    backend: PayloadBackend, case_id: str, witness: dict[str, Any], tmp_path: Path
 ) -> None:
-    """Verify old-runtime failures and restored round trips with actual Pydantic adapters."""
+    """The installed Pydantic runs the generated models fully exactly when it is not older than the stated floor.
+
+    Each witness is generated for the newest target the installed Pydantic runs, given explicitly, and the
+    generation states the release its models need above that target. Below it the models fail to build, reject the
+    schema-valid payload, or accept the schema-invalid payloads that the newer release rejects; from it on they
+    validate the payload, reject the invalid ones and dump schema-valid data. Lookaround patterns that a model's
+    ``regex_engine`` serves, also through a type alias it reaches, need 2.9, an alias of a model or a ``type``
+    statement needs 2.10, a pattern on a union of ``str`` and ``bytes`` 2.2, and a pattern on bytes 2.14. Releases
+    before 2.9 check a ``regex_engine`` pattern only at the start of the value, so a witness whose patterns all match
+    there (``start_anchored``) is decided like the schema below that floor too: there it checks that the generation
+    states the floor and runs fully. A limit that no generated construct explains, such as a bare dataclass alias
+    whose string pattern no model config serves, keeps its exclusion reason.
+    """
     case = SCHEMA_CASE_BY_ID[case_id]
-    validate_with_source_schema(case, payload)
-    if _pydantic_v2_legacy_runtime_exclusion_reason(case, PayloadBackend.PYDANTIC_V2):
-        with pytest.raises(PayloadAdapterError, match="look-around"):
-            generate_payload_runtime(case, generated_model_cache, PayloadBackend.PYDANTIC_V2)
-        return
-    adapter = load_generated_payload_adapter(case, generated_model_cache)
-    validated = adapter.validate_python(payload)
-    if _pydantic_v2_legacy_runtime_exclusion_reason(
+    args = (*case.backend_extra_args.get(backend, ()), *witness.get("args", ()))
+    case = replace(
         case,
-        PayloadBackend.PYDANTIC_V2,
-        exclusion_groups=PYDANTIC_V2_LEGACY_RUNTIME_ROUND_TRIP_EXCLUSION_GROUPS,
-    ):
-        with pytest.raises(UserWarning, match="serializer warnings"):
-            adapter.dump_python(validated, mode="json")
+        backend_extra_args={
+            **case.backend_extra_args,
+            backend: (*args, "--target-pydantic-version", PAYLOAD_TARGET_PYDANTIC_VERSION),
+        },
+    )
+    cache = GeneratedModelCache({"base": tmp_path, "adapters": {}})
+    validate_with_source_schema(case, witness["valid"])
+    if _pydantic_v2_legacy_runtime_exclusion_reason(case, backend):
+        with pytest.raises(PayloadAdapterError, match=r"look-around|backreferences"):
+            generate_payload_runtime(case, cache, backend)
         return
+    try:
+        adapter = generate_payload_adapter(case, cache, backend)
+    except PayloadAdapterError:
+        if runtime_below_stated_floor(case, cache, backend) is None:
+            raise
+        return
+    below_floor = runtime_below_stated_floor(case, cache, backend)
+    start_only = (
+        witness.get("start_anchored", False) and PYDANTIC_RUNTIME_VERSION < PYDANTIC_V2_PYTHON_RE_SEARCH_RUNTIME_MIN
+    )
+    assert not (start_only and below_floor is None), (
+        f"{case_id}: the generation states no floor for the patterns Pydantic {PYDANTIC_VERSION} checks"
+    )
+    if below_floor is not None and not (
+        start_only and Version(below_floor) == PYDANTIC_V2_PYTHON_RE_SEARCH_RUNTIME_MIN
+    ):
+        try:
+            adapter.validate_python(witness["valid"])
+        except ValidationError:
+            return
+        for invalid_payload in witness["invalid"]:
+            adapter.validate_python(invalid_payload)
+        return
+    validated = adapter.validate_python(witness["valid"])
+    for invalid_payload in witness["invalid"]:
+        with pytest.raises(ValidationError):
+            adapter.validate_python(invalid_payload)
     validate_with_source_schema(case, adapter.dump_python(validated, mode="json"))
 
 
 @pytest.mark.skipif(
     PYDANTIC_RUNTIME_VERSION < PYDANTIC_V2_COMPILED_PATTERN_RUNTIME_MIN,
-    reason="Pydantic before 2.8.0 cannot validate compiled patterns",
+    reason="Pydantic before 2.11.0 runs target 2, which keeps string patterns that a bare alias cannot validate",
 )
 def test_payload_runtime_dataclass_lookaround_alias(tmp_path: Path) -> None:
     """A bare dataclass alias compiles its lookaround pattern, so it validates without a consuming dataclass."""
@@ -1397,4 +1854,4 @@ def test_payload_runtime_alias_fallback(tmp_path: Path, name: str, fixture: dict
         with pytest.raises(PayloadAdapterError) as caught:
             generate_payload_runtime(case, cache, backend)
         result = str(caught.value)
-    assert_output(result + "\n", RUNTIME_COMPATIBILITY_EXPECTED / f"fallback_{name}.txt")
+    assert_output(result + "\n")

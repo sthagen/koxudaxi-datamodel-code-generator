@@ -2,31 +2,33 @@
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import importlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import shutil
 import sys
 import textwrap
 import time
+import typing
 import warnings
 from argparse import Namespace
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import fields as dataclass_fields
-from dataclasses import is_dataclass
+from collections.abc import Callable, Collection, Generator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stdout, suppress
 from functools import cache
 from pathlib import Path
-from typing import Any, Literal, get_type_hints
+from typing import Any, Literal
 
 import black
+import hypothesis
 import pytest
 from packaging import version
 from pydantic import VERSION as PYDANTIC_VERSION
 from pydantic import TypeAdapter, ValidationError
-from pydantic.errors import PydanticUndefinedAnnotation
 
 from datamodel_code_generator import (
     DataModelType,
@@ -38,15 +40,16 @@ from datamodel_code_generator import (
 )
 from datamodel_code_generator.__main__ import Exit, main
 from datamodel_code_generator.arguments import arg_parser
-from datamodel_code_generator.format import Formatter, PythonVersion, is_supported_in_black
+from datamodel_code_generator.format import Formatter, PythonVersion, PythonVersionMin, is_supported_in_black
 from tests.conftest import (
-    AssertFileContent,
-    _infer_expected_file,
+    _CURRENT_ITEMS,
+    _compare_derived,
+    _derived_output_role,
+    _normalize_line_endings,
+    _output_tree,
     _validation_stats,
-    assert_directory_content,
     assert_generate_wrote_file,
     assert_inputs_not_mutated,
-    assert_output,
     assert_warnings_contain,
     freeze_time,
     validate_generated_code,
@@ -74,14 +77,47 @@ InputFileTypeLiteral = Literal[
 ]
 CopyFilesMapping = Sequence[tuple[Path, Path]]
 
+
+def _pin_hypothesis_without_local_constants() -> None:
+    """Make the payload draws depend on the test alone (#6093).
+
+    Hypothesis draws a share of its integers, floats, strings and bytes from a pool of constants. Besides a fixed
+    pool, the pool holds the constants it scans from every loaded module outside the standard library, site-packages
+    and test files, so a test drew other payloads depending on which tests the worker had run before, although the
+    payload tests set ``derandomize=True`` and ``database=None``. Hypothesis has no setting or environment variable
+    for it, so the function that collects those constants returns an empty pool and the draws keep the fixed pool and
+    the seed of the test. The session fails when a Hypothesis release stops reading its pool through that function.
+    """
+    pinned = False
+    with suppress(AttributeError, ImportError, TypeError):
+        from hypothesis.internal.conjecture import providers
+        from hypothesis.internal.constants_ast import Constants
+
+        no_constants = Constants()
+        providers._get_local_constants = lambda: no_constants
+        pinned = providers.HypothesisProvider(None)._local_constants is no_constants
+    if not pinned:  # pragma: no cover
+        msg = (
+            f"Hypothesis {hypothesis.__version__} does not read its local constants through "
+            "hypothesis.internal.conjecture.providers._get_local_constants any more, or Constants() cannot be built, "
+            "so the payload tests would draw payloads that depend on the modules the worker has loaded (#6093). "
+            "Update _pin_hypothesis_without_local_constants in tests/main/conftest.py for this release."
+        )
+        raise RuntimeError(msg)
+
+
+_pin_hypothesis_without_local_constants()
+
 _TEST_DEFAULT_FORMATTER_ENV = "DATAMODEL_CODE_GENERATOR_TEST_DEFAULT_FORMATTER"
 _BUILTIN_FORMATTER_VALUE = "builtin"
+_EXPORT_OLDER_TARGET_OUTPUTS = "DATAMODEL_CODE_GENERATOR_EXPORT_OLDER_TARGET_OUTPUTS"
 _BUILTIN_FORMATTER_LINE_LENGTH = 88
 _BUILTIN_FORMATTER_CONFIG = "[tool.datamodel-codegen]\nbuiltin-format-line-length = 88\n"
 _CLI_FORMATTER_RELATED_OPTIONS = frozenset({
     "--custom-formatters",
     "--custom-formatters-kwargs",
     "--formatters",
+    "--no-formatters",
     "--profile",
     "--skip-string-normalization",
     "--use-double-quotes",
@@ -171,11 +207,6 @@ def target_pydantic_args(target_pydantic_version: str | None) -> list[str]:
     return [] if target_pydantic_version is None else ["--target-pydantic-version", target_pydantic_version]
 
 
-def target_pydantic_expected_suffix(target_pydantic_version: str | None) -> str:
-    """Name the expected output for a target; an unset target shares the newest target's output."""
-    return "target_2" if target_pydantic_version == "2" else "target_2_12"
-
-
 UNSET_TARGET_PYDANTIC_VERSION = TargetPydanticVersion.V2_12.value
 """The oldest Pydantic an unset target runs on: the newest forms, but MISSING keeps its experimental import."""
 
@@ -210,10 +241,6 @@ DEFAULT_VALUES_DATA_PATH: Path = DATA_PATH / "default_values"
 EXPECTED_OPENAPI_PATH: Path = EXPECTED_MAIN_PATH / "openapi"
 EXPECTED_ASYNC_API_PATH: Path = EXPECTED_MAIN_PATH / "asyncapi"
 EXPECTED_JSON_SCHEMA_PATH: Path = EXPECTED_MAIN_PATH / "jsonschema"
-EXPECTED_GRAPHQL_PATH: Path = EXPECTED_MAIN_PATH / "graphql"
-EXPECTED_XML_SCHEMA_PATH: Path = EXPECTED_MAIN_PATH / "xmlschema"
-EXPECTED_PROTOBUF_PATH: Path = EXPECTED_MAIN_PATH / "protobuf"
-EXPECTED_AVRO_PATH: Path = EXPECTED_MAIN_PATH / "avro"
 EXPECTED_JSON_PATH: Path = EXPECTED_MAIN_PATH / "json"
 EXPECTED_CSV_PATH: Path = EXPECTED_MAIN_PATH / "csv"
 
@@ -238,15 +265,46 @@ def auto_freeze_time() -> Generator[None, None, None]:
 
 
 @pytest.fixture
+def warnings_on_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Show every warning, as ``<category>: <message>`` on stderr, in the order the run shows it.
+
+    Garbage that earlier tests of the worker left is collected first, so the warnings its collection raises (such as
+    ``ResourceWarning`` of a file an earlier test left open) are not shown as the run's own.
+    """
+    gc.collect()
+    warnings.simplefilter("always")
+
+    def show(message: Warning | str, category: type[Warning], *_: object, **__: object) -> None:
+        sys.stderr.write(f"{category.__name__}: {message}\n")
+
+    monkeypatch.setattr(warnings, "showwarning", show)
+
+
+@pytest.fixture
 def output_file(tmp_path: Path) -> Path:
-    """Return standard output file path."""
     return tmp_path / "output.py"
 
 
 @pytest.fixture
 def output_dir(tmp_path: Path) -> Path:
-    """Return standard output directory path."""
     return tmp_path / "model"
+
+
+@pytest.fixture
+def directory_listing(monkeypatch: pytest.MonkeyPatch) -> Callable[..., AbstractContextManager[None]]:
+    """Return a context manager that makes ``Path.rglob`` list files in path order or in reverse path order."""
+    rglob = Path.rglob
+
+    @contextmanager
+    def listed(*, reverse: bool) -> Generator[None]:
+        def listing(self: Path, pattern: str, **kwargs: bool | None) -> Iterator[Path]:
+            return iter(sorted(rglob(self, pattern, **kwargs), reverse=reverse))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "rglob", listing)
+            yield
+
+    return listed
 
 
 @pytest.fixture
@@ -303,7 +361,6 @@ def _copy_files(copy_files: CopyFilesMapping | None) -> None:
 
 
 def _assert_exit_code(return_code: Exit, expected_exit: Exit, context: str) -> None:
-    """Assert exit code matches expected value."""
     if return_code != expected_exit:  # pragma: no cover
         pytest.fail(f"Expected exit code {expected_exit!r}, got {return_code!r}\n{context}")
 
@@ -311,23 +368,31 @@ def _assert_exit_code(return_code: Exit, expected_exit: Exit, context: str) -> N
 def _assert_captured_output(
     capsys: pytest.CaptureFixture[str] | None,
     *,
-    expected_stdout_path: Path | None = None,
     expected_stderr: str | None = None,
     expected_stderr_contains: str | None = None,
     assert_no_stderr: bool = False,
+    derived_stdout: bool = False,
+    stdout_suffix: str = ".txt",
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
 ) -> None:
     if not any((
-        expected_stdout_path is not None,
         expected_stderr is not None,
         expected_stderr_contains is not None,
         assert_no_stderr,
+        derived_stdout,
     )):
         return
     if capsys is None:  # pragma: no cover
         pytest.fail("capsys is required when captured output assertions are set")
     captured = capsys.readouterr()
-    if expected_stdout_path is not None:
-        assert_output(captured.out, expected_stdout_path)
+    if derived_stdout:
+        _compare_derived(
+            _normalize_line_endings(captured.out),
+            role=_derived_output_role(".stdout", name),
+            suffix=stdout_suffix,
+            varies_with=varies_with,
+        )
     if expected_stderr is not None and captured.err != expected_stderr:  # pragma: no cover
         pytest.fail(f"Expected stderr:\n{expected_stderr}\n\nActual stderr:\n{captured.err}")
     if expected_stderr_contains is not None and expected_stderr_contains not in captured.err:  # pragma: no cover
@@ -366,6 +431,17 @@ def _forget_generated_package(package_name: str) -> dict[str, Any]:
     }
 
 
+def _clear_typing_caches() -> None:
+    """Drop the parametrized aliases ``typing`` caches, which outlive the generated package that made them.
+
+    Up to Python 3.13 ``typing`` caches ``Union["Event", str]`` by its arguments and keeps, on the cached
+    ``ForwardRef``, the class it was last evaluated to: a package generated later under the same name would read the
+    ``Event`` of an earlier one, and resolve that class's hints in its own modules.
+    """
+    for clear in vars(typing)["_cleanups"]:
+        clear()
+
+
 @contextmanager
 def _generated_package_module(output_path: Path, module_path: str) -> Generator[Any, None, None]:
     """Temporarily import a generated package module without leaking module cache state."""
@@ -376,12 +452,14 @@ def _generated_package_module(output_path: Path, module_path: str) -> Generator[
     parent_directory = str(output_path.parent)
     sys.path.insert(0, parent_directory)
     importlib.invalidate_caches()
+    _clear_typing_caches()
     try:
         yield importlib.import_module(module_name)
     finally:
         sys.path.remove(parent_directory)
         _forget_generated_package(package_name)
         sys.modules.update(previous_modules)
+        _clear_typing_caches()
 
 
 def _assert_generated_package_model_validation(
@@ -458,7 +536,7 @@ def _builtin_default_formatter_config(output_path: Path | None, *, enabled: bool
         yield
         return
     pyproject_toml = _builtin_default_formatter_config_path(output_path)
-    if pyproject_toml.is_file():
+    if pyproject_toml.is_file() or not pyproject_toml.parent.is_dir():
         yield
         return
     pyproject_toml.write_text(_BUILTIN_FORMATTER_CONFIG, encoding="utf-8")
@@ -608,7 +686,7 @@ def _extend_args(
 
 
 def _run_main(
-    input_path: Path,
+    input_path: Path | None,
     output_path: Path,
     input_file_type: InputFileTypeLiteral | None = None,
     *,
@@ -666,10 +744,12 @@ def run_main_with_args(
     *,
     expected_exit: Exit = Exit.OK,
     capsys: pytest.CaptureFixture[str] | None = None,
-    expected_stdout_path: Path | None = None,
     expected_stderr: str | None = None,
     expected_stderr_contains: str | None = None,
     assert_no_stderr: bool = False,
+    derived_stdout: bool = False,
+    stdout_suffix: str = ".txt",
+    varies_with: tuple[str, ...] = (),
     use_parsed_source_cache: bool = True,
     use_builtin_default_formatter: bool = True,
     isolate_model_template_cache: bool = False,
@@ -680,10 +760,12 @@ def run_main_with_args(
         args: Command line arguments to pass to main()
         expected_exit: Expected exit code (default: Exit.OK)
         capsys: pytest capsys fixture for capturing output assertions
-        expected_stdout_path: Path to file with expected stdout content
         expected_stderr: Exact expected stderr
         expected_stderr_contains: Expected stderr substring
         assert_no_stderr: Assert stderr is empty
+        derived_stdout: Compare stdout with the output pytest stores for the test
+        stdout_suffix: Suffix of the stored stdout for derived_stdout (default: ".txt")
+        varies_with: Capabilities of tests/capabilities.py whose facts decide the stored stdout
         use_parsed_source_cache: Enable the process-local parsed source cache for generation-style commands
         use_builtin_default_formatter: Add the test-suite builtin formatter default when applicable
         isolate_model_template_cache: Clear cached Jinja model templates before and after execution
@@ -709,10 +791,12 @@ def run_main_with_args(
     _assert_exit_code(return_code, expected_exit, f"Args: {args}")
     _assert_captured_output(
         capsys,
-        expected_stdout_path=expected_stdout_path,
         expected_stderr=expected_stderr,
         expected_stderr_contains=expected_stderr_contains,
         assert_no_stderr=assert_no_stderr,
+        derived_stdout=derived_stdout,
+        stdout_suffix=stdout_suffix,
+        varies_with=varies_with,
     )
     return return_code
 
@@ -722,7 +806,6 @@ def run_main_with_system_exit(
     *,
     expected_code: int | Exit,
     capsys: pytest.CaptureFixture[str] | None = None,
-    expected_stdout_path: Path | None = None,
     expected_stderr: str | None = None,
     expected_stderr_contains: str | None = None,
     assert_no_stderr: bool = False,
@@ -747,7 +830,6 @@ def run_main_with_system_exit(
         pytest.fail(f"Expected SystemExit code {expected_code!r}, got {exc_info.value.code!r}\nArgs: {args}")
     _assert_captured_output(
         capsys,
-        expected_stdout_path=expected_stdout_path,
         expected_stderr=expected_stderr,
         expected_stderr_contains=expected_stderr_contains,
         assert_no_stderr=assert_no_stderr,
@@ -802,15 +884,18 @@ def run_generate_file_and_assert(
     input_path: Path,
     output_path: Path,
     input_file_type: InputFileType | None = None,
-    assert_func: AssertFileContent | None = None,
-    expected_file: str | Path | None = None,
-    expected_directory: Path | None = None,
     transform: Callable[[str], str] | None = None,
     expected_warnings: Sequence[str] | None = None,
     unchanged_inputs: Mapping[str, object] | None = None,
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
     **generate_kwargs: Any,
 ) -> None:
-    """Execute generate() for a path input and assert file or directory output."""
+    """Execute generate() for a path input and assert file or directory output.
+
+    ``name`` names the output pytest stores; two runs under one name must write equal output. ``varies_with`` names
+    the capabilities of ``tests/capabilities.py`` whose facts decide it.
+    """
     __tracebackhide__ = True
 
     input_: Path = input_path
@@ -844,18 +929,7 @@ def run_generate_file_and_assert(
                 )
             assert_warnings_contain(warning_records, *expected_warnings)
 
-    if expected_directory is not None:
-        assert_directory_content(output_path, expected_directory)
-    else:
-        if expected_file is None:
-            frame = inspect.currentframe()
-            assert frame is not None
-            assert frame.f_back is not None
-            expected_file = _infer_expected_file(frame.f_back.f_code.co_name)
-            del frame
-
-        assert assert_func is not None
-        assert_func(output_path, expected_file, transform=transform)
+    _compare_output(output_path, transform, name=name, varies_with=varies_with)
     with _enable_test_parsed_source_cache(), assert_inputs_not_mutated(unchanged_inputs):
         _assert_builtin_generate_formatter_parity(
             input_=input_,
@@ -868,14 +942,20 @@ def run_generate_file_and_assert(
 def run_generate_and_assert(
     *,
     input_: Any,
-    expected_file: Path | None = None,
     expected_error: type[Exception] | None = None,
     expected_error_match: str | None = None,
     assert_input_unchanged: bool = False,
     unchanged_inputs: Mapping[str, object] | None = None,
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
     **generate_kwargs: Any,
 ) -> None:
-    """Execute generate() and assert returned text, written text, or an expected error."""
+    """Execute generate() and assert returned text, written text, or an expected error.
+
+    An expected error without ``expected_error_match`` compares the error text with the output pytest stores for the
+    test. ``name`` names a stored output; two runs under one name must give equal output. ``varies_with`` names the
+    capabilities of ``tests/capabilities.py`` whose facts decide it.
+    """
     __tracebackhide__ = True
 
     guarded_inputs = dict(unchanged_inputs or {})
@@ -887,8 +967,13 @@ def run_generate_and_assert(
         if expected_error is not None:
             with pytest.raises(expected_error, match=expected_error_match) as error:
                 generate(input_=input_, **options)
-            if expected_file is not None:
-                assert_output(f"{error.value}\n", expected_file)
+            if expected_error_match is None:
+                _compare_derived(
+                    _normalize_line_endings(f"{error.value}\n"),
+                    role=_derived_output_role(name=name),
+                    suffix=".txt",
+                    varies_with=varies_with,
+                )
             return
         result = generate(input_=input_, **options)
     if isinstance(config := generate_kwargs.get("config"), GenerateConfig):
@@ -900,8 +985,39 @@ def run_generate_and_assert(
         result = output_path.read_text(encoding=encoding)
     if not isinstance(result, str):  # pragma: no cover
         pytest.fail(f"Expected generate() to return str, got {type(result).__name__}")
-    assert expected_file is not None
-    assert_output(result, expected_file)
+    _compare_derived(
+        _normalize_line_endings(result), role=_derived_output_role(name=name), suffix=".py", varies_with=varies_with
+    )
+
+
+def _compare_output(
+    output_path: Path,
+    transform: Callable[[str], str] | None,
+    encoding: str = "utf-8",
+    *,
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
+) -> None:
+    """Compare a generated file or directory with the output stored under the test's name.
+
+    A directory output compares the whole tree. A test's second and later outputs are stored as
+    ``<name>.2<suffix>`` and so on (an output given ``name="x"`` as ``<name>.x<suffix>``), and a path generation did
+    not write is not compared.
+    """
+    __tracebackhide__ = True
+    if not output_path.exists():
+        return
+    role = _derived_output_role(name=name)
+    if output_path.is_dir():
+        tree = {
+            relative: _normalize_line_endings(transform(text)) if transform else text
+            for relative, text in _output_tree(output_path, "*", encoding).items()
+        }
+        _compare_derived(tree, role=role, tree=True, varies_with=varies_with)
+        return
+    content = output_path.read_text(encoding=encoding)
+    value = _normalize_line_endings(transform(content) if transform else content)
+    _compare_derived(value, role=role, suffix=output_path.suffix, varies_with=varies_with)
 
 
 def run_main_and_assert(  # noqa: PLR0912
@@ -912,22 +1028,20 @@ def run_main_and_assert(  # noqa: PLR0912
     extra_args: Sequence[str] | None = None,
     expected_exit: Exit = Exit.OK,
     # Output verification options (use one)
-    assert_func: AssertFileContent | None = None,
-    expected_file: str | Path | None = None,
-    expected_output: str | None = None,
-    expected_directory: Path | None = None,
-    output_to_expected: Sequence[tuple[str, str | Path]] | None = None,
     file_should_not_exist: Path | Sequence[Path] | None = None,
     output_should_not_exist: bool = False,
     # Verification options
-    ignore_whitespace: bool = False,
     transform: Callable[[str], str] | None = None,
     # Capture options
     capsys: pytest.CaptureFixture[str] | None = None,
-    expected_stdout_path: Path | None = None,
     expected_stderr: str | None = None,
     expected_stderr_contains: str | None = None,
     assert_no_stderr: bool = False,
+    derived_stdout: bool = False,
+    stdout_suffix: str = ".txt",
+    # Name of the outputs pytest stores for the test, and the facts they vary with
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
     # Other options
     copy_files: CopyFilesMapping | None = None,
     # stdin options
@@ -948,7 +1062,7 @@ def run_main_and_assert(  # noqa: PLR0912
     This is the unified helper function for testing file-based input.
 
     Input options:
-        input_path: Path to input schema file
+        input_path: Path to input schema file (none with an --input-model in extra_args)
         stdin_path: Path to file that will be used as stdin (requires monkeypatch)
         monkeypatch: pytest monkeypatch fixture for mocking stdin
 
@@ -962,23 +1076,26 @@ def run_main_and_assert(  # noqa: PLR0912
         copy_files: Files to copy before running
 
     Output verification (use one):
-        assert_func + expected_file: Compare with expected file using assert function
-        expected_output: Compare with string directly
-        expected_directory: Compare entire directory
-        output_to_expected: Compare multiple files
         file_should_not_exist: Assert a file does NOT exist
         output_should_not_exist: Assert output_path does NOT exist
 
     Verification modifiers:
-        ignore_whitespace: Ignore whitespace when comparing (for expected_output)
         transform: Transform output before comparison
 
     Capture verification:
         capsys: pytest capsys fixture
-        expected_stdout_path: Compare stdout with file
         expected_stderr: Assert exact stderr match
         expected_stderr_contains: Assert stderr contains string
         assert_no_stderr: Assert stderr is empty
+        derived_stdout: Compare stdout with the output pytest stores for the test, also when output_path is set
+            (a stdout-only run without another stdout or output check always does)
+        stdout_suffix: Suffix of the stored stdout (default: ".txt")
+
+    Stored output names:
+        name: Names the outputs pytest stores for this run (``<test>.<name><suffix>``) instead of numbering them;
+            two runs of one test under one name must give equal output
+        varies_with: The capabilities of tests/capabilities.py whose facts decide this run's outputs; their stored
+            lines key on the clauses that hold
 
     Code validation options:
         skip_code_validation: Skip all code validation (compile and exec)
@@ -994,6 +1111,12 @@ def run_main_and_assert(  # noqa: PLR0912
         runtime_validation_data: Data passed to model_validate on the generated model
     """
     __tracebackhide__ = True
+    compare_stdout = derived_stdout or (
+        output_path is None
+        and expected_exit == Exit.OK
+        and file_should_not_exist is None
+        and not output_should_not_exist
+    )
     runtime_validation_options = (
         runtime_validation_module,
         runtime_validation_model_name,
@@ -1007,7 +1130,7 @@ def run_main_and_assert(  # noqa: PLR0912
             "must be passed together"
         )
 
-    # Handle stdin input
+    stdout: io.StringIO | None = None
     if stdin_path is not None:
         if monkeypatch is None:  # pragma: no cover
             pytest.fail("monkeypatch is required when using stdin_path")
@@ -1042,38 +1165,34 @@ def run_main_and_assert(  # noqa: PLR0912
         with (
             _enable_test_parsed_source_cache(),
             _builtin_default_formatter_config(output_path, enabled=use_builtin_default),
+            redirect_stdout(io.StringIO()) if compare_stdout and capsys is None else nullcontext() as stdout,
         ):
             return_code = main(args)
     # Standard file input
     else:
-        if input_path is None:  # pragma: no cover
+        if input_path is None and "--input-model" not in (extra_args or ()):  # pragma: no cover
             pytest.fail("input_path is required")
         return_code = _run_main(input_path, output_path, input_file_type, extra_args=extra_args, copy_files=copy_files)
 
     _assert_exit_code(return_code, expected_exit, f"Input: {input_path}")
+    if stdout is not None:
+        _compare_derived(
+            _normalize_line_endings(stdout.getvalue()),
+            role=_derived_output_role(".stdout", name),
+            suffix=stdout_suffix,
+            varies_with=varies_with,
+        )
 
     _assert_captured_output(
         capsys,
-        expected_stdout_path=expected_stdout_path,
         expected_stderr=expected_stderr,
         expected_stderr_contains=expected_stderr_contains,
         assert_no_stderr=assert_no_stderr,
+        derived_stdout=(compare_stdout and capsys is not None) or (derived_stdout and stdout is None),
+        stdout_suffix=stdout_suffix,
+        name=name,
+        varies_with=varies_with,
     )
-
-    output_verification_modes = (
-        int(assert_func is not None and output_to_expected is None)
-        + int(expected_output is not None)
-        + int(expected_directory is not None)
-        + int(output_to_expected is not None)
-        + int(file_should_not_exist is not None)
-        + int(output_should_not_exist)
-    )
-    if output_verification_modes > 1:  # pragma: no cover
-        pytest.fail(
-            "Output verification options are mutually exclusive; use exactly one of "
-            "standalone assert_func, expected_output, expected_directory, output_to_expected, "
-            "file_should_not_exist, or output_should_not_exist"
-        )
 
     if output_should_not_exist:
         if output_path is None:  # pragma: no cover
@@ -1087,45 +1206,19 @@ def run_main_and_assert(  # noqa: PLR0912
                 for missing_path in missing_paths:
                     _assert_file_does_not_exist(missing_path)
 
-    # Skip output verification if expected_exit is not OK
     if expected_exit != Exit.OK:
         return
-    if output_should_not_exist or file_should_not_exist is not None:  # pragma: no cover
+    if output_should_not_exist or file_should_not_exist is not None:
         return
 
-    # Output verification
-    if expected_directory is not None:
-        if output_path is None:  # pragma: no cover
-            pytest.fail("output_path is required when using expected_directory")
-        assert_directory_content(output_path, expected_directory)
-    elif output_to_expected is not None:
-        if output_path is None:  # pragma: no cover
-            pytest.fail("output_path is required when using output_to_expected")
-        if assert_func is None:  # pragma: no cover
-            pytest.fail("assert_func is required when using output_to_expected")
-        for output_relative, exp_file in output_to_expected:
-            assert_func(output_path / output_relative, exp_file)
-    elif expected_output is not None:
-        if output_path is None:  # pragma: no cover
-            pytest.fail("output_path is required when using expected_output")
-        actual_output = output_path.read_text(encoding="utf-8")
-        if ignore_whitespace:
-            if "".join(actual_output.split()) != "".join(expected_output.split()):  # pragma: no cover
-                pytest.fail(
-                    f"Output mismatch (ignoring whitespace)\nExpected:\n{expected_output}\n\nActual:\n{actual_output}"
-                )
-        elif actual_output != expected_output:  # pragma: no cover
-            pytest.fail(f"Output mismatch\nExpected:\n{expected_output}\n\nActual:\n{actual_output}")
-    elif assert_func is not None:
-        if output_path is None:  # pragma: no cover
-            pytest.fail("output_path is required when using assert_func")
-        if expected_file is None:
-            frame = inspect.currentframe()
-            assert frame is not None
-            assert frame.f_back is not None
-            expected_file = _infer_expected_file(frame.f_back.f_code.co_name)
-            del frame
-        assert_func(output_path, expected_file, transform=transform)
+    if output_path is not None:
+        _compare_output(
+            output_path,
+            transform,
+            _get_argument_value(extra_args, "--encoding") or "utf-8",
+            name=name,
+            varies_with=varies_with,
+        )
 
     with _enable_test_parsed_source_cache():
         _assert_builtin_cli_formatter_parity(
@@ -1169,7 +1262,6 @@ def run_main_and_assert(  # noqa: PLR0912
 
 
 def _get_argument_value(arguments: Sequence[str] | None, argument_name: str) -> str | None:
-    """Extract argument value from arguments."""
     if arguments is None:
         return None
     argument_list = list(arguments)
@@ -1180,7 +1272,6 @@ def _get_argument_value(arguments: Sequence[str] | None, argument_name: str) -> 
 
 
 def _parse_target_version(extra_arguments: Sequence[str] | None) -> tuple[int, int] | None:
-    """Parse target Python version from arguments."""
     if (target_version := _get_argument_value(extra_arguments, "--target-python-version")) is None:
         return None
     try:
@@ -1196,18 +1287,19 @@ def _should_skip_compile(extra_arguments: Sequence[str] | None) -> bool:
     return target_version > sys.version_info[:2]
 
 
-def _should_skip_exec(extra_arguments: Sequence[str] | None, *, force_exec: bool = False) -> bool:
+def _should_skip_exec(
+    extra_arguments: Sequence[str] | None, *, force_exec: bool = False, runtime: tuple[int, int] | None = None
+) -> bool:
     """Check if exec should be skipped based on model type and Python version.
 
     Args:
         extra_arguments: CLI arguments passed to the test.
-        force_exec: If True, skip version mismatch check and allow exec on current Python version.
-            This only works when target version <= runtime version (older target on newer runtime).
+        force_exec: If True, import the output whenever the target is not newer than the runtime.
+            An unset target is the generator's default, the oldest supported version.
             When target > runtime, compile will be skipped entirely regardless of this flag.
+        runtime: The Python that would run the output, by default this one.
     """
-    if (target_version := _parse_target_version(extra_arguments)) is None:
-        return True
-    if not force_exec and target_version != sys.version_info[:2]:
+    if not force_exec and _parse_target_version(extra_arguments) != (runtime or sys.version_info[:2]):
         return True
     return _get_argument_value(extra_arguments, "--base-class") is not None
 
@@ -1230,10 +1322,12 @@ def _validate_output_files(
     """
     if _should_skip_compile(extra_arguments):
         return
-    should_exec = not _should_skip_exec(extra_arguments, force_exec=force_exec_validation)
+    encoding = _get_argument_value(extra_arguments, "--encoding") or "utf-8"
+    should_exec = not _should_skip_exec(extra_arguments, force_exec=force_exec_validation) and encoding == "utf-8"
     if output_path.is_file() and output_path.suffix == ".py":
+        _export_older_target_output(output_path, [output_path], extra_arguments, force_exec=force_exec_validation)
         validate_generated_code(
-            output_path.read_text(encoding="utf-8"),
+            output_path.read_text(encoding=encoding),
             str(output_path),
             do_exec=should_exec and not force_exec_validation,
         )
@@ -1241,22 +1335,64 @@ def _validate_output_files(
             _import_generated_output(output_path)
         return
 
-    if not output_path.is_dir():  # pragma: no cover
+    if not output_path.is_dir():
         return
-    for python_file in output_path.rglob("*.py"):
-        validate_generated_code(python_file.read_text(encoding="utf-8"), str(python_file), do_exec=False)
+    python_files = sorted(output_path.rglob("*.py"))
+    _export_older_target_output(output_path, python_files, extra_arguments, force_exec=force_exec_validation)
+    for python_file in python_files:
+        validate_generated_code(python_file.read_text(encoding=encoding), str(python_file), do_exec=False)
     if should_exec:
         _import_generated_output(output_path)
 
 
-def _generated_output_import_code(output_path: Path) -> str:
-    return textwrap.dedent(
-        f"""
+def _export_older_target_output(
+    output_path: Path, python_files: Sequence[Path], extra_arguments: Sequence[str] | None, *, force_exec: bool
+) -> None:
+    """Copy an output for a Python older than this one, for ``scripts/import_exported_outputs.py`` on that Python.
+
+    With ``DATAMODEL_CODE_GENERATOR_EXPORT_OLDER_TARGET_OUTPUTS`` naming a directory, each output whose target (the
+    generator's default when unset) is older than the runtime goes to a folder named by its contents, with the
+    modules beside it that it can import and a ``case.json``: the test, the target, the target Pydantic version, the
+    encoding of the output, and whether a run on the target's Python imports the output or only compiles it.
+    """
+    if (export_root := os.environ.get(_EXPORT_OLDER_TARGET_OUTPUTS)) is None:
+        return
+    target = _parse_target_version(extra_arguments) or PythonVersionMin.version_key
+    if target >= sys.version_info[:2]:
+        return
+    item = _CURRENT_ITEMS[-1]
+    encoding = _get_argument_value(extra_arguments, "--encoding") or "utf-8"
+    imports = (
+        item.get_closest_marker("imports_from_newer_python") is None
+        and encoding == "utf-8"
+        and not _should_skip_exec(extra_arguments, force_exec=force_exec, runtime=target)
+    )
+    pydantic = _get_argument_value(extra_arguments, "--target-pydantic-version") or UNSET_TARGET_PYDANTIC_VERSION
+    files = [*python_files, *(path for path in output_path.parent.glob("*.py") if path != output_path)]
+    digest = hashlib.sha256(repr((target, imports, pydantic, encoding)).encode())
+    for python_file in files:
+        digest.update(python_file.relative_to(output_path.parent).as_posix().encode() + python_file.read_bytes())
+    case = Path(export_root) / digest.hexdigest()[:20]
+    for python_file in files:
+        (copy := case / python_file.relative_to(output_path.parent)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(python_file, copy)
+    case_data = {
+        "node": item.nodeid,
+        "target": target,
+        "imports": imports,
+        "pydantic": pydantic,
+        "encoding": encoding,
+    }
+    (case / "case.json").write_text(json.dumps({**case_data, "output": output_path.name}), encoding="utf-8")
+    (Path(export_root) / "import_code.py").write_text(_GENERATED_OUTPUT_IMPORT_CODE, encoding="utf-8")
+
+
+_GENERATED_OUTPUT_IMPORT_CODE = textwrap.dedent(
+    """
         import importlib.util
         import sys
+        import warnings
         from pathlib import Path
-
-        imported_packages = []
 
 
         def _import_file(path, module_name):
@@ -1265,7 +1401,7 @@ def _generated_output_import_code(output_path: Path) -> str:
             try:
                 spec = importlib.util.spec_from_file_location(module_name, path)
                 if spec is None or spec.loader is None:
-                    raise ImportError(f"Unable to load generated module from {{path}}")
+                    raise ImportError(f"Unable to load generated module from {path}")
                 module = importlib.util.module_from_spec(spec)
                 sys.modules[module_name] = module
                 spec.loader.exec_module(module)
@@ -1278,8 +1414,6 @@ def _generated_output_import_code(output_path: Path) -> str:
         def _import_package(parent_directory, package_name):
             package_path = parent_directory / package_name
             parent_directory_value = str(parent_directory)
-            imported_modules = []
-            imported_packages.append(package_name)
             sys.path.insert(0, parent_directory_value)
             try:
                 spec = importlib.util.spec_from_file_location(
@@ -1288,42 +1422,49 @@ def _generated_output_import_code(output_path: Path) -> str:
                     submodule_search_locations=[str(package_path)],
                 )
                 if spec is None or spec.loader is None:
-                    raise ImportError(f"Unable to load generated package {{package_path}}")
+                    raise ImportError(f"Unable to load generated package {package_path}")
                 module = importlib.util.module_from_spec(spec)
                 sys.modules[package_name] = module
-                imported_modules.append(package_name)
                 spec.loader.exec_module(module)
 
                 for python_file in package_path.rglob("*.py"):
                     if python_file.name == "__init__.py":
                         continue
                     relative_path = python_file.relative_to(package_path)
-                    module_name = f"{{package_name}}.{{'.'.join(relative_path.with_suffix('').parts)}}"
+                    module_name = f"{package_name}.{'.'.join(relative_path.with_suffix('').parts)}"
                     submodule_spec = importlib.util.spec_from_file_location(module_name, python_file)
                     if submodule_spec is None or submodule_spec.loader is None:
-                        raise ImportError(f"Unable to load generated module from {{python_file}}")
+                        raise ImportError(f"Unable to load generated module from {python_file}")
                     submodule = importlib.util.module_from_spec(submodule_spec)
                     sys.modules[module_name] = submodule
-                    imported_modules.append(module_name)
                     submodule_spec.loader.exec_module(submodule)
             finally:
                 if parent_directory_value in sys.path:
                     sys.path.remove(parent_directory_value)
-                for module_name in reversed(imported_modules):
-                    sys.modules.pop(module_name, None)
+                for module_name in [name for name in sys.modules if name.partition(".")[0] == package_name]:
+                    sys.modules.pop(module_name)
 
 
-        output_path = Path({str(output_path.absolute())!r})
-        if output_path.is_file():
-            _import_file(output_path, "_datamodel_codegen_generated_output")
-        elif (output_path / "__init__.py").exists():
-            _import_package(output_path.parent, output_path.name)
-        else:
-            for directory in output_path.iterdir():
-                if directory.is_dir() and (directory / "__init__.py").exists():
-                    _import_package(output_path, directory.name)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Field name .* shadows an attribute in parent", UserWarning)
+            warnings.filterwarnings("ignore", "Field .* conflicts with protected namespace", UserWarning)
+            warnings.filterwarnings("ignore", "The `MISSING` sentinel is no longer experimental", DeprecationWarning)
+            if output_path.is_file():
+                _import_file(output_path, "_datamodel_codegen_generated_output")
+            elif (output_path / "__init__.py").exists():
+                _import_package(output_path.parent, output_path.name)
+            else:
+                for directory in output_path.iterdir():
+                    if directory.is_dir() and (directory / "__init__.py").exists():
+                        _import_package(output_path, directory.name)
         """
-    )
+)
+"""Code that imports the generated file or packages at ``output_path``, a name the namespace running it defines."""
+
+
+def _generated_output_import_code(output_path: Path) -> str:
+    prefix = f"from pathlib import Path\noutput_path = Path({str(output_path.absolute())!r})\n"
+    return prefix + _GENERATED_OUTPUT_IMPORT_CODE
 
 
 def _get_concurrent_interpreters_module() -> Any | None:
@@ -1379,12 +1520,7 @@ def _import_generated_output(output_path: Path) -> None:
     start_time = time.perf_counter()
     try:
         if not _try_import_generated_output_in_subinterpreter(output_path):
-            namespace: dict[str, Any] = {}
-            try:
-                exec(_generated_output_import_code(output_path), namespace)
-            finally:
-                for package_name in namespace.get("imported_packages", ()):
-                    _forget_generated_package(package_name)
+            exec(_generated_output_import_code(output_path), {})
         _validation_stats.record_exec(time.perf_counter() - start_time)
     except Exception as exception:  # pragma: no cover
         _validation_stats.record_error(str(output_path), f"{type(exception).__name__}: {exception}")
@@ -1414,26 +1550,6 @@ def _model_json_validator(model: Any) -> Callable[[str], Any]:
     """Return a JSON validation callable for a generated Pydantic model or dataclass."""
     if callable(validate_json := getattr(model, "model_validate_json", None)):
         return validate_json
-    if not is_dataclass(model):
-        return TypeAdapter(model).validate_json
-    try:
-        return TypeAdapter(model).validate_json
-    except PydanticUndefinedAnnotation:
-        pass
-
-    module_namespace = vars(sys.modules[model.__module__])
-    for candidate in tuple(module_namespace.values()):
-        if not (isinstance(candidate, type) and candidate.__module__ == model.__module__ and is_dataclass(candidate)):
-            continue
-        resolved_annotations = get_type_hints(
-            candidate,
-            globalns=module_namespace,
-            localns=module_namespace,
-            include_extras=True,
-        )
-        candidate.__annotations__.update(resolved_annotations)
-        for field in dataclass_fields(candidate):
-            field.type = resolved_annotations.get(field.name, field.type)
     return TypeAdapter(model).validate_json
 
 
@@ -1466,7 +1582,10 @@ def assert_generated_model_json_validation(
     expected_repr: str | None = None,
     invalid_keyword_arguments: Sequence[tuple[Mapping[str, Any], str]] = (),
 ) -> None:
-    """Import a generated module and validate JSON data through a generated Pydantic model or dataclass."""
+    """Import a generated module and validate JSON data through a generated Pydantic model or dataclass.
+
+    The repr of the parsed value equals ``expected_repr``.
+    """
     with _generated_model(output_path, module_name, model_name) as model:
         validate_json = _model_json_validator(model)
         parsed = validate_json(valid_json)
@@ -1529,11 +1648,11 @@ def run_main_url_and_assert(
     url: str,
     output_path: Path,
     input_file_type: InputFileTypeLiteral | None,
-    assert_func: AssertFileContent,
-    expected_file: str | Path,
     extra_args: Sequence[str] | None = None,
     transform: Callable[[str], str] | None = None,
     force_exec_validation: bool = False,
+    name: str | None = None,
+    varies_with: tuple[str, ...] = (),
 ) -> None:
     """Execute main() with URL input and assert output.
 
@@ -1541,16 +1660,22 @@ def run_main_url_and_assert(
         url: URL to fetch schema from
         output_path: Path to output file
         input_file_type: Type of input file (openapi, jsonschema, graphql, etc.)
-        assert_func: The assert_file_content function to use for verification
-        expected_file: Expected output filename
         extra_args: Additional CLI arguments
         transform: Optional function to transform output before comparison
         force_exec_validation: Run exec() even when target Python version differs from
             the test environment (only effective when target <= runtime).
+        name: Names the output pytest stores (``<test>.<name><suffix>``) instead of numbering it
+        varies_with: The capabilities of tests/capabilities.py whose facts decide the output
     """
     __tracebackhide__ = True
     return_code = _run_main_url(url, output_path, input_file_type, extra_args=extra_args)
     _assert_exit_code(return_code, Exit.OK, f"URL: {url}")
-    assert_func(output_path, expected_file, transform=transform)
+    _compare_output(
+        output_path,
+        transform,
+        _get_argument_value(extra_args, "--encoding") or "utf-8",
+        name=name,
+        varies_with=varies_with,
+    )
 
     _validate_output_files(output_path, extra_args, force_exec_validation=force_exec_validation)

@@ -3,7 +3,12 @@
 Usage:
     python scripts/build_preset_docs.py
     python scripts/build_preset_docs.py --check
+    python scripts/build_preset_docs.py --pages [DIR]
     python scripts/build_preset_docs.py --format json
+
+The preset pages (docs/presets.md, docs/preset-history.md) are built when the site is deployed and not committed, as
+the upgrade guide's pages are, so ``--check`` compares the other outputs only and ``--pages`` writes the two pages
+alone, into DIR (default: docs/).
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS_PATH = ROOT / "docs" / "presets.md"
+DOCS_PRESET_HISTORY_PATH = ROOT / "docs" / "preset-history.md"
 DOCS_GETTING_STARTED_PATH = ROOT / "docs" / "getting-started.md"
 DOCS_FASTAPI_SERVER_PATH = ROOT / "docs" / "fastapi-server.md"
 README_PATH = ROOT / "README.md"
@@ -29,8 +35,6 @@ QUICK_START_TARGET_PYTHON_VERSION = "3.12"
 PRESET_VERSION_DATE_LENGTH = 8
 QUICK_START_BEGIN_MARKER = "<!-- BEGIN AUTO-GENERATED PRESET QUICK START -->"
 QUICK_START_END_MARKER = "<!-- END AUTO-GENERATED PRESET QUICK START -->"
-FASTAPI_QUICK_START_BEGIN_MARKER = "<!-- BEGIN AUTO-GENERATED FASTAPI QUICK START -->"
-FASTAPI_QUICK_START_END_MARKER = "<!-- END AUTO-GENERATED FASTAPI QUICK START -->"
 FASTAPI_PYTHON_API_BEGIN_MARKER = "<!-- BEGIN AUTO-GENERATED FASTAPI PYTHON API -->"
 FASTAPI_PYTHON_API_END_MARKER = "<!-- END AUTO-GENERATED FASTAPI PYTHON API -->"
 README_SUPPORTED_INPUT_BEGIN_MARKER = "<!-- BEGIN AUTO-GENERATED README SUPPORTED INPUT -->"
@@ -60,7 +64,7 @@ if str(SRC_PATH) not in sys.path:
     sys.path.insert(0, str(SRC_PATH))
 
 from datamodel_code_generator.enums import DataModelType, InputFileType  # noqa: E402
-from datamodel_code_generator.preset import get_preset_names, render_presets  # noqa: E402
+from datamodel_code_generator.preset import get_preset_names, render_preset_history, render_presets  # noqa: E402
 
 if TYPE_CHECKING:
     from datamodel_code_generator.preset_names import PresetName
@@ -105,7 +109,9 @@ The current default remains Black/isort, which are still required dependencies. 
 normal generation. The future builtin default is intended to reduce required installation dependencies and version
 constraints; Ruff will still be recommended for projects that use Ruff. Formatters are never selected automatically
 based on installed packages or Ruff configuration. The new `[black]` and `[isort]` extras prepare for later
-optional installation; their ranges and environment markers match the current required dependencies.
+optional installation; their ranges and environment markers match the current required dependencies. The
+`[jinja2]` (custom templates), `[genson]` (JSON, YAML, CSV and dict data input) and `[argcomplete]` (shell
+completion) extras do the same for those dependencies.
 Selecting only a formatter preserves your other generation settings; a preset also supplies model-generation options.
 Explicit formatter selection does not pin formatter versions or guarantee byte-for-byte output stability."""
 
@@ -118,8 +124,23 @@ class GeneratedDoc:
     content: str
 
 
+def build_pages(docs_dir: Path) -> int:
+    """Write the preset pages the docs deploy builds into ``docs_dir``."""
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    for doc in _preset_pages():
+        (docs_dir / doc.path.name).write_text(doc.content, encoding="utf-8")
+    return 0
+
+
+def _preset_pages() -> tuple[GeneratedDoc, GeneratedDoc]:
+    return (
+        GeneratedDoc(DOCS_PATH, render_presets("markdown")),
+        GeneratedDoc(DOCS_PRESET_HISTORY_PATH, render_preset_history()),
+    )
+
+
 def build_docs(*, check: bool) -> int:
-    """Generate or check preset documentation outputs."""
+    """Generate or check preset documentation outputs; a check leaves out the preset pages, which are not committed."""
     preset_names_doc = GeneratedDoc(PRESET_NAMES_PATH, _render_preset_names_module())
     if check:
         if not _doc_is_current(preset_names_doc):
@@ -130,7 +151,7 @@ def build_docs(*, check: bool) -> int:
 
     docs = _generate_docs(preset_names_doc)
     if not check:
-        for doc in docs:
+        for doc in (*_preset_pages(), *docs):
             doc.path.write_text(doc.content, encoding="utf-8")
         return 0
 
@@ -187,7 +208,6 @@ def _generate_docs(preset_names_doc: GeneratedDoc) -> tuple[GeneratedDoc, ...]:
     )
     return (
         preset_names_doc,
-        GeneratedDoc(DOCS_PATH, render_presets("markdown")),
         GeneratedDoc(README_PATH, readme_content),
         GeneratedDoc(
             DOCS_GETTING_STARTED_PATH,
@@ -205,12 +225,7 @@ def _generate_docs(preset_names_doc: GeneratedDoc) -> tuple[GeneratedDoc, ...]:
         GeneratedDoc(
             DOCS_FASTAPI_SERVER_PATH,
             _replace_marked_section(
-                _replace_marked_section(
-                    DOCS_FASTAPI_SERVER_PATH.read_text(encoding="utf-8"),
-                    FASTAPI_QUICK_START_BEGIN_MARKER,
-                    FASTAPI_QUICK_START_END_MARKER,
-                    _render_fastapi_quick_start(standard_preset_name),
-                ),
+                DOCS_FASTAPI_SERVER_PATH.read_text(encoding="utf-8"),
                 FASTAPI_PYTHON_API_BEGIN_MARKER,
                 FASTAPI_PYTHON_API_END_MARKER,
                 _render_fastapi_python_api(standard_preset_name),
@@ -237,15 +252,7 @@ def _preset_version_sort_key(name: str) -> tuple[str, str]:
 
 
 def _render_preset_names_module() -> str:
-    preset_names = get_preset_names()
-    if len(preset_names) == 1:
-        names_literal = f'("{preset_names[0]}",)'
-        preset_name_type = f'Literal["{preset_names[0]}"]'
-    else:
-        names = "\n".join(f'    "{name}",' for name in preset_names)
-        names_literal = f"(\n{names}\n)"
-        literal_names = "\n".join(f'    "{name}",' for name in preset_names)
-        preset_name_type = f"Literal[\n{literal_names}\n]"
+    names = "\n".join(f'    "{name}",' for name in get_preset_names())
     return f'''"""Generated built-in preset names for CLI choices.
 
 Generated by scripts/build_preset_docs.py. Do not edit manually.
@@ -253,14 +260,20 @@ Generated by scripts/build_preset_docs.py. Do not edit manually.
 
 from __future__ import annotations
 
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, get_args
 
-PresetName: TypeAlias = {preset_name_type}
-PRESET_NAMES: Final[tuple[PresetName, ...]] = {names_literal}
+PresetName: TypeAlias = Literal[
+{names}
+]
+PRESET_NAMES: Final[tuple[PresetName, ...]] = get_args(PresetName)
 '''
 
 
 def _replace_marked_section(markdown_text: str, begin_marker: str, end_marker: str, generated: str) -> str:
+    """Replace the text between two markers, indenting it, and the end marker, as the begin marker's line is.
+
+    A begin marker inside a content tab or an admonition keeps its generated block in that container.
+    """
     if (start := markdown_text.find(begin_marker)) == -1:
         msg = f"Could not find generated section begin marker: {begin_marker}"
         raise ValueError(msg)
@@ -268,7 +281,10 @@ def _replace_marked_section(markdown_text: str, begin_marker: str, end_marker: s
     if (end := markdown_text.find(end_marker, content_start)) == -1:
         msg = f"Could not find generated section end marker after {begin_marker}: {end_marker}"
         raise ValueError(msg)
-    return markdown_text[:content_start] + "\n" + generated.rstrip() + "\n" + markdown_text[end:]
+    line_prefix = markdown_text[markdown_text.rfind("\n", 0, start) + 1 : start]
+    indent = line_prefix if line_prefix.isspace() else ""
+    body = "\n".join(f"{indent}{line}" if line else "" for line in generated.rstrip().splitlines())
+    return f"{markdown_text[:content_start]}\n{body}\n{indent}{markdown_text[end:]}"
 
 
 def _render_readme_supported_input() -> str:
@@ -336,25 +352,6 @@ def _render_shell_command(command: tuple[str, ...]) -> str:
     return "\n".join(lines)
 
 
-def _render_fastapi_quick_start(preset_name: str) -> str:
-    return f"""```bash
-datamodel-codegen \\
-  --input openapi.yaml \\
-  --input-file-type openapi \\
-  --openapi-scopes schemas api \\
-  --output-model-type pydantic_v2.BaseModel \\
-  --preset {preset_name} \\
-  --output models.py \\
-  --generate-server fastapi \\
-  --server-output server \\
-  --server-package server \\
-  --server-model-package models
-```
-
-The preset supplies the model options, as in the model [quick start](getting-started.md).
-"""
-
-
 def _render_fastapi_python_api(preset_name: str) -> str:
     return f"""```python
 from pathlib import Path
@@ -367,11 +364,11 @@ generate(
     openapi_scopes=[OpenAPIScope.Schemas, OpenAPIScope.Api],
     output_model_type=DataModelType.PydanticV2BaseModel,
     preset="{preset_name}",
-    output=Path("models.py"),
+    output=Path("app/models.py"),
     generate_server=ServerType.FastAPI,
-    server_output=Path("server"),
-    server_package="server",
-    server_model_package="models",
+    server_output=Path("app/server"),
+    server_package="app.server",
+    server_model_package="app.models",
 )
 ```
 """
@@ -446,6 +443,11 @@ See [CLI Reference]({README_CLI_REFERENCE_LINK}) for all options. See [Presets](
 For more schema-aware output that preserves schema-authored names, reuses models, and embeds generated
 documentation, use [`{practical_preset_name}`]({practical_preset_url}).
 
+**Not sure which options fit your schema?** Add `--recommend-options` to the command above (experimental). It
+analyses the schema and prints the options to add on top of the latest preset with the reason for each, and a ready
+command and `pyproject.toml` block. See
+[Option recommendations](https://datamodel-code-generator.koxudaxi.dev/recommend-options/).
+
 <details>
 <summary>Input (<code>{QUICK_START_SCHEMA_NAME}</code>)</summary>
 
@@ -502,6 +504,10 @@ See [CLI Reference]({DOCS_CLI_REFERENCE_LINK}) for all options. See [Presets]({D
 For more schema-aware output that preserves schema-authored names, reuses models, and embeds generated
 documentation, use [`{practical_preset_name}`]({practical_preset_link}).
 
+**Not sure which options fit your schema?** Add `--recommend-options` to the command above (experimental). It
+analyses the schema and prints the options to add on top of the latest preset with the reason for each, and a ready
+command and `pyproject.toml` block. See [Option recommendations](recommend-options.md).
+
 <details>
 <summary>Input (<code>{QUICK_START_SCHEMA_NAME}</code>)</summary>
 
@@ -542,9 +548,20 @@ def parse_args() -> argparse.Namespace:
         "--check",
         action="store_true",
         help=(
-            "Check whether preset docs, preset-powered quick-start examples, and README support lists are up to date "
-            "(docs/presets.md, docs/getting-started.md, and generated sections in README.md and the FastAPI "
-            "server page)"
+            "Check whether the preset names module, preset-powered quick-start examples, and README support lists "
+            "are up to date (preset_names.py, docs/getting-started.md, and generated sections in README.md and the "
+            "FastAPI server page); the preset pages are built at deploy and not compared"
+        ),
+    )
+    parser.add_argument(
+        "--pages",
+        type=Path,
+        nargs="?",
+        const=DOCS_PATH.parent,
+        metavar="DIR",
+        help=(
+            "Write only the preset pages (presets.md, preset-history.md) into DIR (default: docs/), as the docs deploy "
+            "does"
         ),
     )
     parser.add_argument(
@@ -562,6 +579,8 @@ def main() -> int:
     if args.check and args.format:
         print("Error: --check cannot be used with --format", file=sys.stderr)
         return 2
+    if args.pages:
+        return build_pages(args.pages)
     if args.format:
         match args.format:
             case "markdown" | "json":

@@ -11,20 +11,31 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from datamodel_code_generator import DataModelType, Error, _runtime, generate
 from datamodel_code_generator.enums import OpenAPIScope
 from datamodel_code_generator.format import Formatter
+from tests.api_generation.support.backends import backend_settings
 
 if TYPE_CHECKING:
     from contextlib import AbstractContextManager
 
 SOURCE = Path(__file__).parents[2] / "data" / "generation_platform" / "fastapi"
+CLIENT_SOURCE = SOURCE.parent / "client"
+DATA = SOURCE.parents[1]
 PACKAGE = "server"
 RUNTIME = Path(_runtime.__file__).parent
 BUILTIN_TEMPLATES = RUNTIME.parent / "_fastapi" / "templates"
 Modules: TypeAlias = dict[tuple[str, ...], str]
 
 
+def fixture_path(name: str) -> Path:
+    """Return a FastAPI fixture, else the client fixture, else the test input of that name below tests/data.
+
+    Documents that both targets or the model tests read are stored once.
+    """
+    return next((path for folder in (SOURCE, CLIENT_SOURCE) if (path := folder / name).exists()), DATA / name)
+
+
 def _copied(name: str, root: Path) -> Path:
     """Copy a fixture file or directory under the target root, so persistent paths stay relative on every drive."""
-    source, target = SOURCE / name, root / name
+    source, target = fixture_path(name), root / name
     if source.is_dir():
         shutil.copytree(source, target, dirs_exist_ok=True)
     elif source.is_file():
@@ -63,7 +74,7 @@ def _render(
         "input_file_type": "openapi",
         "target_python_version": "3.11",
         "openapi_scopes": [OpenAPIScope.Schemas, OpenAPIScope.Api],
-        "output_model_type": DataModelType(backend),
+        **backend_settings(backend),
         "disable_timestamp": True,
         "formatters": [Formatter.BUILTIN],
         **case.get("model", {}),
@@ -74,15 +85,17 @@ def _render(
     if builtin_sources:
         shutil.copytree(BUILTIN_TEMPLATES, root / "builtin-sources" / "fastapi")
         model["custom_template_dir"] = root / "builtin-sources"
-    source = shutil.copy2(SOURCE / case["input"], root / case["input"])
+    source = _copied(case["input"], root)
     for name in case.get("files", ()):
-        shutil.copy2(SOURCE / name, root / name)
+        _copied(name, root)
     try:
         with in_directory(root):
             files = generate(source, **model, **server_options(case))
     except Error as error:
         return [f"  Error: {error}"]
     lines: list[str] = []
+    snapshots = backend in case.get("package_snapshots", case.get("backends", ["pydantic_v2.BaseModel"]))
+    readme = backend in case.get("readme", ())
     for parts, text in files.items():
         line = f"  {'/'.join(parts)}"
         match Path(*parts).suffix, parts:
@@ -91,12 +104,11 @@ def _render(
                 line += f" ({'copied' if text.endswith(source) else 'changed'} runtime)"
                 if backend in case.get("runtime", ()):
                     modules[parts] = text
-            case ".py", parts:
-                if parts[0] != PACKAGE or backend in case.get(
-                    "package_snapshots", case.get("backends", ["pydantic_v2.BaseModel"])
-                ):
-                    modules[parts] = text
-            case ".md", parts if backend in case.get("readme", ()):
+            case ".py", parts if parts[0] != PACKAGE or snapshots:
+                modules[parts] = text
+            case ".json", parts if snapshots or readme:
+                documents[parts] = text
+            case ".md", parts if readme:
                 documents[parts] = text
             case _:
                 pass
@@ -107,12 +119,13 @@ def _render(
 def fastapi_render(
     case_name: str, root: Path, *, builtin_sources: bool = False
 ) -> tuple[str, dict[str, Modules], Modules]:
-    """Render one fixture for each of its backends, returning a report, every backend's Python modules, and READMEs.
+    """Render one fixture for each of its backends, returning a report, every backend's Python modules, and documents.
 
-    The report lists every file a render returns. The READMEs, under their backend's directory, are those of the
-    backends the case's `readme` names. The report is headed by the case's `expected` name, or its own. With
-    builtin_sources, a custom template directory holds a copy of the builtin server templates, so that every role
-    renders from its Jinja source instead of its compiled renderer.
+    The report lists every file a render returns. The documents, under their backend's directory, are the READMEs of
+    the backends the case's `readme` names and the served OpenAPI documents of those and of the packages it
+    snapshots. The report is headed by the case's `expected` name, or its own. With builtin_sources, a custom template
+    directory holds a copy of the builtin server templates, so that every role renders from its Jinja source instead
+    of its compiled renderer.
     """
     case = json.loads((SOURCE / "cases.json").read_text(encoding="utf-8"))[case_name]
     lines = [f"# {case.get('expected', case_name)}"]

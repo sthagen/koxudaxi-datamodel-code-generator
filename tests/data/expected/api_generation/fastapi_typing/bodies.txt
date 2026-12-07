@@ -1,0 +1,4 @@
+mypy bodies: clean
+pyright bodies: clean
+ty bodies: clean
+pyrefly bodies: clean

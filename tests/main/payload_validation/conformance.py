@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final
 
 from datamodel_code_generator.format import PythonVersion
 
-from .constants import PAYLOAD_TARGET_PYTHON_VERSION
+from .constants import PAYLOAD_TARGET_PYTHON_VERSION, REJECTION_EXCLUDED_CASES
 from .models import PayloadBackend, SchemaCase
 
 if TYPE_CHECKING:
@@ -145,9 +145,6 @@ PYDANTIC_V2_DATACLASS_DEFINITION_RESOLUTION_EXCLUDED_CASES: Final[dict[str, str]
     "jsonschema/collapse_root_models_name_strategy_nested_wrappers.json": (
         "pydantic 2.7 dataclass schema construction cannot resolve generated collapsed-root definitions"
     ),
-    "jsonschema/collapse_root_models_name_strategy_parent.json": (
-        "pydantic 2.7 dataclass schema construction cannot resolve generated collapsed-root definitions"
-    ),
     "jsonschema/collapse_root_models_name_strategy_with_inheritance.json": (
         "pydantic 2.7 dataclass schema construction cannot resolve generated collapsed-root definitions"
     ),
@@ -174,6 +171,19 @@ PYDANTIC_V2_DATACLASS_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
     "openapi/enum_models.yaml::components.schemas.nestedNullableEnum": (
         "pydantic dataclass schema construction warns for defaults attached to nullable enum aliases"
     ),
+    "openapi/allof_with_required_inherited_coverage.yaml::components.schemas.MultipleOfBase": (
+        "the generated float multipleOf 0.6 rejects schema-valid values such as 10066330.8, the native float contract "
+        "of tests/data/payloads/native_float_multiple_contract.json that the Pydantic v2 acceptance check holds"
+    ),
+    **dict.fromkeys(
+        (
+            "jsonschema/enum_const_positions.json",
+            "jsonschema/integer_enum_null.json",
+            "openapi/single_value_enum_as_const/nullable_branches.yaml::components.schemas.Choice",
+        ),
+        "Pydantic 2.12+ warns that the Field default of an alias for a null-only enum or a null const beside a "
+        "string type is unsupported (UnsupportedFieldAttributeWarning)",
+    ),
 }
 DATACLASS_FIELD_ORDER_EXCLUDED_CASES: Final[dict[str, str]] = {
     "jsonschema/discriminator_no_literal.json": (
@@ -181,6 +191,19 @@ DATACLASS_FIELD_ORDER_EXCLUDED_CASES: Final[dict[str, str]] = {
     ),
 }
 MSGSPEC_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
+    "jsonschema/typed_dict_narrowed_keys_python_names.json": (
+        "msgspec cannot decode a child struct that redefines a base field under another spelling of its wire name"
+    ),
+    "jsonschema/collapse_root_models_item_count_aliases.json": (
+        "msgspec cannot decode a union of two array aliases with the same items"
+    ),
+    "jsonschema/read_only_write_only_constrained_root_map.json": (
+        "msgspec collapses an object that carries the string keyword minLength, which its type cannot take, to a "
+        "dict that rejects the declared property"
+    ),
+    "jsonschema/type_union_constraints/modeled_root.json": (
+        "#6490: the render memo check finds a field render plan that differs from the one computed anew"
+    ),
     **dict.fromkeys(
         (
             "jsonschema/allof_outer_constraints/integer_date_time_bounds.json",
@@ -197,28 +220,37 @@ MSGSPEC_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
         ),
         "msgspec conversion rejects unions containing multiple string-like key types",
     ),
-    **dict.fromkeys(
-        (
-            "jsonschema/compound_property_names/nonstring_complex_patterns.json",
-            "jsonschema/compound_property_names/nonstring_length.json",
-            "jsonschema/compound_property_names/nonstring_literal.json",
-            "jsonschema/compound_property_names/nonstring_lookbehind.json",
-            "jsonschema/compound_property_names/unconstrained_oneof.json",
-            "jsonschema/compound_property_names/unrestricted_type_union.json",
-            "jsonschema/compound_property_names/unsupported_mixed.json",
-            "jsonschema/compound_property_names/unsupported_nonstring.json",
-            "jsonschema/compound_property_names/unsupported_nonstring_union.json",
-            "jsonschema/compound_property_names/unsupported_one_constrained.json",
-            "jsonschema/compound_property_names/unsupported_oneof.json",
-        ),
-        "msgspec conversion rejects string constraint metadata on generated non-string property-name aliases",
-    ),
-    **dict.fromkeys(
-        ("jsonschema/root_alias_constraints/null_pattern.json",),
-        "msgspec conversion rejects constraint metadata on generated null-only aliases",
-    ),
     "jsonschema/type_union_constraints/enum_field.json": (
         "msgspec conversion only supports Enum classes with homogeneous str or int values"
+    ),
+    "jsonschema/enum_names_beside_null.json": (
+        "msgspec conversion only supports Enum classes with homogeneous str or int values"
+    ),
+    "jsonschema/enum_multiple_of_big_integer.json": (
+        "msgspec Enum and Literal values only support integers up to 2**63 - 1"
+    ),
+    "jsonschema/enum_const_integral_float.json": (
+        "msgspec conversion only supports Enum classes with homogeneous str or int values"
+    ),
+    "jsonschema/enum_const_non_literal.json": (
+        "msgspec conversion only supports Enum classes with homogeneous str or int values"
+    ),
+    "jsonschema/enum_value_base_kinds.json": (
+        "msgspec conversion only supports Enum classes with homogeneous str or int values"
+    ),
+    "jsonschema/msgspec_enum_value_base_kept.json": (
+        "msgspec conversion only supports Enum classes with homogeneous str or int values; "
+        "test_main_jsonschema_msgspec_enum_value_base_kept decodes the --use-subclass-enum form"
+    ),
+    **dict.fromkeys(
+        (
+            "jsonschema/msgspec_enum_diagnostics/nullable.json",
+            "jsonschema/nullable_enum_literal_typed_dict.json",
+            "jsonschema/preset_enum_shapes.json",
+        ),
+        "default msgspec output keeps the 0.83.0 None member of enums that list null, which msgspec cannot decode "
+        "and generation warns about; test_msgspec_enum_diagnostics_preserve_supported_representations decodes the "
+        "--use-msgspec-nullable-enum-alias form",
     ),
     **dict.fromkeys(
         (
@@ -343,9 +375,6 @@ MSGSPEC_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
     "openapi/enum_models.yaml::components.schemas.version": (
         "msgspec conversion does not accept nullable enum aliases generated from OpenAPI schemas"
     ),
-    "jsonschema/nullable_enum_literal_typed_dict.json": (
-        "msgspec conversion only supports Enum classes with homogeneous str or int values"
-    ),
     "jsonschema/oneof_const_enum_bool.json": (
         "msgspec conversion only supports Enum classes with homogeneous str or int values"
     ),
@@ -376,10 +405,20 @@ MSGSPEC_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
         "msgspec conversion cannot evaluate generated enum field/type name collisions"
     ),
     "jsonschema/strict_types_matrix.json": (
-        "msgspec conversion rejects numeric constraint metadata attached to Decimal types"
+        "msgspec generation warns that it leaves Decimal bounds out of Meta; "
+        "test_main_msgspec_meta_unsupported_types decodes such models"
     ),
     "jsonschema/anyof_const_with_constraints.json": (
-        "msgspec conversion rejects constrained scalar unions that differ from JSON Schema branch semantics"
+        "msgspec generation warns that it leaves the constraints of union members of one type out of Meta; "
+        "test_main_msgspec_union_member_constraints decodes such models"
+    ),
+    **dict.fromkeys(
+        (
+            "jsonschema/msgspec_nested_unions.json",
+            "jsonschema/type_alias_forward_ref.json",
+        ),
+        "msgspec generation warns that msgspec cannot decode their unions of untagged Struct types; "
+        "test_main_msgspec_nested_unions pins the warning",
     ),
     "jsonschema/invalid_model_name.json": (
         "msgspec conversion does not accept nullable alias shapes generated for this schema"
@@ -407,11 +446,13 @@ MSGSPEC_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
     "jsonschema/reduce_duplicate_field_types.json": (
         "msgspec conversion requires tagged Struct unions for combined object schemas"
     ),
-    "jsonschema/ref_merge_additional_properties.json": (
-        "msgspec conversion rejects length metadata attached to generated Literal types"
-    ),
-    "jsonschema/ref_merge_field_metadata.json": (
-        "msgspec conversion rejects length metadata attached to generated Literal types"
+    **dict.fromkeys(
+        (
+            "jsonschema/ref_merge_additional_properties.json",
+            "jsonschema/ref_merge_field_metadata.json",
+        ),
+        "msgspec generation warns that it leaves Literal lengths out of Meta; "
+        "test_main_msgspec_meta_unsupported_types decodes such models",
     ),
     "jsonschema/reuse_model_collapse_root_models_constraints.json": (
         "msgspec conversion requires tagged Struct unions for combined object schemas"
@@ -457,6 +498,9 @@ MSGSPEC_LEGACY_ALIAS_VALIDATION_EXCLUDED_CASES: Final[dict[str, str]] = {
     "jsonschema/compound_property_names/ref_then_any.json": (
         "msgspec conversion cannot resolve forward references in assignment-based property-name aliases"
     ),
+    "openapi/read_only_write_only_variant_graph.yaml::components.schemas.ForwardDictKeyMap": (
+        "msgspec conversion cannot resolve the forward reference of a dict value in an assignment-based alias"
+    ),
 }
 BACKEND_FULL_MATRIX_EXCLUDED_CASES: Final[dict[PayloadBackend, dict[str, str]]] = {
     PayloadBackend.PYDANTIC_V2_DATACLASS: {
@@ -469,20 +513,30 @@ BACKEND_FULL_MATRIX_EXCLUDED_CASES: Final[dict[PayloadBackend, dict[str, str]]] 
     },
 }
 BACKEND_ACCEPTANCE_EXCLUDED_CASES: Final[dict[PayloadBackend, dict[str, str]]] = BACKEND_FULL_MATRIX_EXCLUDED_CASES
-BACKEND_REJECTION_EXCLUDED_CASES: Final[dict[PayloadBackend, dict[str, str]]] = BACKEND_FULL_MATRIX_EXCLUDED_CASES
+BACKEND_REJECTION_EXCLUDED_CASES: Final[dict[PayloadBackend, dict[str, str]]] = {
+    **BACKEND_FULL_MATRIX_EXCLUDED_CASES,
+    PayloadBackend.MSGSPEC: {
+        **BACKEND_FULL_MATRIX_EXCLUDED_CASES[PayloadBackend.MSGSPEC],
+        "openapi/discriminator_reuse_variant_base_fields.yaml::components.schemas.Holder": (
+            "msgspec checks the tag of a tagged Struct only where it decodes a union, so the lone variant of a "
+            "discriminated oneOf takes a payload without its tag"
+        ),
+        "jsonschema/nested_unique_item_sets.json": (
+            "the payloads of arrays of unique arrays of objects are large enough that Hypothesis stops the run with "
+            "its data_too_large health check (9 of 29 inputs fit), which the msgspec rejection test does not suppress"
+        ),
+    },
+    PayloadBackend.PYDANTIC_V2_DATACLASS: {
+        **BACKEND_FULL_MATRIX_EXCLUDED_CASES[PayloadBackend.PYDANTIC_V2_DATACLASS],
+        "openapi/inherited_dataclass_config/schema.yaml::components.schemas.a.Two": (
+            "a class with two bases takes the extra of its first base, so the allOf of an open and a closed object "
+            "takes an unknown key (#7589)"
+        ),
+    },
+}
 DATACLASSES_FULL_MATRIX_EXCLUSION_REASON: Final[str] = (
     "plain dataclasses remain representative because native construction has no JSON Schema runtime validation"
 )
-OPENAPI_FULL_MATRIX_EXCLUSION_REASONS: Final[dict[PayloadBackend, str]] = {
-    PayloadBackend.PYDANTIC_V2_DATACLASS: (
-        "OpenAPI pydantic dataclass full-matrix coverage remains representative until backend-specific "
-        "alias, default, and composition limits are reduced"
-    ),
-    PayloadBackend.MSGSPEC: (
-        "OpenAPI msgspec full-matrix coverage remains representative until backend-specific enum, null, "
-        "and composition limits are reduced"
-    ),
-}
 PAYLOAD_VALIDATION_BACKENDS: Final[tuple[PayloadBackend, ...]] = (
     PayloadBackend.PYDANTIC_V2,
     PayloadBackend.PYDANTIC_V2_DATACLASS,
@@ -496,6 +550,9 @@ MSGSPEC_FRACTIONAL_MULTIPLE_OF_EXCLUSION_REASON: Final[str] = (
 )
 MSGSPEC_OPTIONAL_NULL_ONLY_EXCLUSION_REASON: Final[str] = (
     "msgspec conversion treats optional null-only properties as omitted-only Unset fields"
+)
+MSGSPEC_REFUSED_PROPERTY_NAME_EXCLUSION_REASON: Final[str] = (
+    "msgspec generation refuses a renamed field name that holds a backslash, a double quote or a control character"
 )
 SCHEMA_KEYWORD_KINDS: Final[dict[str, str]] = {
     **dict.fromkeys(
@@ -530,7 +587,13 @@ SCHEMA_KEYWORD_KINDS: Final[dict[str, str]] = {
         "schema_map",
     ),
     "dependencies": "dependencies",
+    "components": "components",
 }
+"""How each keyword that holds schemas holds them.
+
+``components`` holds, under ``schemas``, the OpenAPI components that an OpenAPI case references, which its schema
+reads like ``$defs``.
+"""
 
 
 def _schema_keyword_kind(keyword: object) -> str | None:
@@ -558,6 +621,8 @@ def _iter_keyword_schema_nodes(keyword: object, value: object) -> Iterable[dict[
                 if isinstance(dependency, dict):
                     yield from _iter_schema_nodes(dependency)
             return
+        case "components":
+            yield from _iter_keyword_schema_nodes("$defs", value.get("schemas") if isinstance(value, dict) else None)
         case _:
             return
 
@@ -589,7 +654,6 @@ def _schema_types(schema: dict[str, object]) -> frozenset[str]:
 
 
 def _is_null_only_schema(schema: object) -> bool:
-    """Return whether a schema accepts only JSON null."""
     if not isinstance(schema, dict):
         return False
 
@@ -616,8 +680,19 @@ def _has_optional_null_only_property(schema: dict[str, object]) -> bool:
 
 
 def _has_binary_format(schema: dict[str, object]) -> bool:
-    """Return whether a string schema uses the binary format annotation."""
-    return "string" in _schema_types(schema) and schema.get("format") == "binary"
+    """Return whether a string schema, or one without a type (beside a ``$ref``), uses the binary format annotation."""
+    return schema.get("format") == "binary" and (not (types := _schema_types(schema)) or "string" in types)
+
+
+def _has_msgspec_refused_property_name(schema: dict[str, object]) -> bool:
+    """Return whether an object schema has a property msgspec generation refuses to rename (an error, not a model).
+
+    msgspec cannot rename a field to a name that holds a backslash, a double quote or a control character.
+    """
+    return isinstance(properties := schema.get("properties"), dict) and any(
+        isinstance(name, str) and any(character in '\\"' or ord(character) < 0x20 for character in name)
+        for name in properties
+    )
 
 
 def _has_fractional_number_multiple_of(schema: dict[str, object]) -> bool:
@@ -635,10 +710,7 @@ def _has_fractional_number_multiple_of(schema: dict[str, object]) -> bool:
 
 
 def _msgspec_schema_exclusion_reason(case: SchemaCase) -> str | None:
-    """Return a schema-derived msgspec compatibility exclusion reason."""
-    if case.input_file_type != "jsonschema":
-        return None
-
+    """Return a schema-derived msgspec compatibility exclusion reason; an OpenAPI case is read with its components."""
     for schema in _iter_schema_nodes(case.source_schema):
         match schema:
             case _ if _has_optional_null_only_property(schema):
@@ -647,6 +719,8 @@ def _msgspec_schema_exclusion_reason(case: SchemaCase) -> str | None:
                 return MSGSPEC_BINARY_FORMAT_EXCLUSION_REASON
             case _ if _has_fractional_number_multiple_of(schema):
                 return MSGSPEC_FRACTIONAL_MULTIPLE_OF_EXCLUSION_REASON
+            case _ if _has_msgspec_refused_property_name(schema):
+                return MSGSPEC_REFUSED_PROPERTY_NAME_EXCLUSION_REASON
             case _:
                 continue
     return None
@@ -691,17 +765,19 @@ def backend_acceptance_exclusion_reason(case: SchemaCase, backend: PayloadBacken
         return reason
     if reason := _backend_schema_exclusion_reason(case, backend):
         return reason
-    if case.input_file_type == "openapi":
-        return OPENAPI_FULL_MATRIX_EXCLUSION_REASONS.get(backend)
     return None
 
 
 def backend_rejection_exclusion_reason(case: SchemaCase, backend: PayloadBackend) -> str | None:
-    """Return why a backend rejection case is outside the full scheduled matrix."""
+    """Return why a backend rejection case is outside the full scheduled matrix.
+
+    A case the Pydantic v2 rejection check leaves out is left out here too: its reasons are the case's (an oracle with
+    no mutation to draw, a model that keeps an optional tag or property), whichever backend writes the model.
+    """
     if reason := BACKEND_REJECTION_EXCLUDED_CASES.get(backend, {}).get(case.id):
+        return reason
+    if reason := REJECTION_EXCLUDED_CASES.get(case.id):
         return reason
     if reason := _backend_schema_exclusion_reason(case, backend):
         return reason
-    if case.input_file_type == "openapi":
-        return OPENAPI_FULL_MATRIX_EXCLUSION_REASONS.get(backend)
     return None

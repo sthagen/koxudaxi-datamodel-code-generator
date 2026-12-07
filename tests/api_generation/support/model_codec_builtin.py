@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Any, get_type_hints
 from pydantic import BaseModel, RootModel, TypeAdapter, ValidationError
 
 from datamodel_code_generator import Error, SchemaParseError, generate
-from tests.api_generation.support.client_generation import generate_client, model_config
+from tests.api_generation.support.client_generation import generate_client, generator_warnings, model_config
 from tests.api_generation.support.fastapi_generation import server_options
 from tests.api_generation.support.generated_packages import generated_root, import_generated, import_generated_codecs
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from pathlib import Path
 
 CLIENT = {"default_base_url": "https://codecs.invalid"}
@@ -129,7 +129,6 @@ class GeneratedCodecs:
         self.name = name
         import_generated_codecs(name, root)
         self.bindings = importlib.import_module(f"{name}._generated.model_bindings")
-        self.public = importlib.import_module(f"{name}.model_codecs")
         self.media = importlib.import_module(f"{name}._runtime.model_codecs.media")
         self.uses = _uses(root, name)
 
@@ -157,7 +156,7 @@ class GeneratedCodecs:
 
 
 @contextmanager
-def imported(root: Path, name: str) -> Iterator[GeneratedCodecs]:
+def imported(root: Path, name: str) -> Generator[GeneratedCodecs, None, None]:
     """Import a package generated under a root, removing it and its models from the module cache afterwards."""
     with generated_root(root, name):
         yield GeneratedCodecs(name, root)
@@ -512,7 +511,11 @@ def builtin_codec_report(source: Path, cases: Path, root: Path, *, server: bool 
         refused = generate_package(source, fixture, root / "refused", backend, refusal_config, server=server)
         lines.extend(f"refused {line}" for line in refused or ["nothing"])
     accepted = root / "accepted"
-    if diagnostics := generate_package(source, fixture, accepted, backend, fixture.get("config", {}), server=server):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        diagnostics = generate_package(source, fixture, accepted, backend, fixture.get("config", {}), server=server)
+    lines.extend(generator_warnings(caught))
+    if diagnostics:
         return _text([*lines, *diagnostics], package)
     if server:
         return _text([*lines, *_native_server_report(accepted, package, fixture)], package)
@@ -527,14 +530,22 @@ def builtin_codec_report(source: Path, cases: Path, root: Path, *, server: bool 
 
 
 def backend_comparison_report(source: Path, cases: Path, root: Path) -> str:
-    """Run one set of wire cases through the codecs generated for every backend, grouping backends that agree."""
+    """Run one set of wire cases through the codecs generated for every backend, grouping backends that agree.
+
+    The generator's warnings of each backend come first.
+    """
     source = copied_input(source, root)
     fixture = json.loads(cases.read_text(encoding="utf-8"))
     outcomes: dict[str, dict[str, str]] = {case["name"]: {} for case in _native_cases(fixture)}
+    lines: list[str] = []
     for backend in fixture["backends"]:
         package = f"{fixture['package']}_{backend.replace('.', '_').lower()}"
         directory = root / package
-        if diagnostics := generate_package(source, {**fixture, "package": package}, directory, backend, {}):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            diagnostics = generate_package(source, {**fixture, "package": package}, directory, backend, {})
+        lines.extend(f"{backend} {line}" for line in generator_warnings(caught))
+        if diagnostics:
             for results in outcomes.values():
                 results[backend] = " ".join(diagnostics)
             continue
@@ -547,7 +558,6 @@ def backend_comparison_report(source: Path, cases: Path, root: Path) -> str:
                 continue
             for case in _native_cases(generated.load(cases)):
                 outcomes[case["name"]][backend] = runner.run(case).replace(f"{package}_models", "models")
-    lines = []
     for name, results in outcomes.items():
         groups: dict[str, list[str]] = {}
         for backend, outcome in results.items():
@@ -610,26 +620,37 @@ def builtin_codec_startup_report(source: Path, cases: Path, root: Path, *, serve
     """Edit generated copies and start their native app or client codec.
 
     Each case edits the generated files as a stale or hand-edited package would: it rebinds model names in the
-    models module, or changes the binding, models, bundle, or directional view of one generated codec.
+    models module, or changes the binding, models, bundle, or directional view of one generated codec. The
+    generator's warnings come first.
     """
     source = copied_input(source, root)
     fixture = json.loads(cases.read_text(encoding="utf-8"))
     package, backend = fixture["package"], fixture["backend"]
     generated = root / "generated"
-    if diagnostics := generate_package(source, fixture, generated, backend, fixture.get("config", {}), server=server):
-        return _text(diagnostics, package)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        diagnostics = generate_package(source, fixture, generated, backend, fixture.get("config", {}), server=server)
+    warned = generator_warnings(caught)
+    if diagnostics:
+        return _text([*warned, *diagnostics], package)
     if server:
         return _text(
             [
-                f"{case['name']}: {_native_startup(generated, root / 'cases', package, case)}"
-                for case in fixture["startup"]
-                if case["name"] not in {"converter", "backend", "missing-model"}
+                *warned,
+                *(
+                    f"{case['name']}: {_native_startup(generated, root / 'cases', package, case)}"
+                    for case in fixture["startup"]
+                    if case["name"] not in {"converter", "backend", "missing-model"}
+                ),
             ],
             package,
         )
     lines = [
-        f"{case['name']}: {_startup(generated, root / 'cases', package, case, case)}"
-        for case in fixture["startup"]
-        if "models" in case and case.keys().isdisjoint({"binding", "bundle", "patch"})
+        *warned,
+        *(
+            f"{case['name']}: {_startup(generated, root / 'cases', package, case, case)}"
+            for case in fixture["startup"]
+            if "models" in case and case.keys().isdisjoint({"binding", "bundle", "patch"})
+        ),
     ]
     return _text(lines, package)

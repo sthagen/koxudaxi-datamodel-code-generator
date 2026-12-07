@@ -11,7 +11,7 @@ from typing import Literal, overload
 
 import models
 
-from ... import _operations
+from ..._operations import OPERATION_13, OPERATION_14
 from ..._runtime.client.client import AsyncClientCore
 from ...bodies import AsyncBinaryBody
 from ...options import UNSET, RequestOptions
@@ -24,6 +24,7 @@ class AsyncFilesResource:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @cached_property
@@ -117,7 +118,7 @@ class AsyncFilesResource:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: None = None,
         options: RequestOptions | None = None,
@@ -126,7 +127,7 @@ class AsyncFilesResource:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['application/json'],
         options: RequestOptions | None = None,
@@ -135,7 +136,7 @@ class AsyncFilesResource:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['image/png'],
         options: RequestOptions | None = None,
@@ -144,7 +145,7 @@ class AsyncFilesResource:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str,
         options: RequestOptions | None = None,
@@ -152,7 +153,7 @@ class AsyncFilesResource:
     async def store_file(
         self,
         *,
-        body: models.Address | AsyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | AsyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -160,14 +161,16 @@ class AsyncFilesResource:
         """
         Call POST /files.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_13,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-            response_media_type=response_media_type,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_13,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+                response_media_type=response_media_type,
+            )
+        ).data
 
     @overload
     async def replace_file(
@@ -195,13 +198,15 @@ class AsyncFilesResource:
         """
         Call PUT /files.
         """
-        return (await self._core.execute(
-            _operations.OPERATION_14,
-            (),
-            body=body,
-            media_type=media_type,
-            options=options,
-        )).data
+        return (
+            await self._core.execute(
+                OPERATION_14,
+                (),
+                body=body,
+                media_type=media_type,
+                options=options,
+            )
+        ).data
 
 
 class AsyncFilesWithResponse:
@@ -209,6 +214,7 @@ class AsyncFilesWithResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -287,7 +293,7 @@ class AsyncFilesWithResponse:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: None = None,
         options: RequestOptions | None = None,
@@ -296,7 +302,7 @@ class AsyncFilesWithResponse:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['application/json'],
         options: RequestOptions | None = None,
@@ -305,7 +311,7 @@ class AsyncFilesWithResponse:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: Literal['image/png'],
         options: RequestOptions | None = None,
@@ -314,7 +320,7 @@ class AsyncFilesWithResponse:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str,
         options: RequestOptions | None = None,
@@ -322,7 +328,7 @@ class AsyncFilesWithResponse:
     async def store_file(
         self,
         *,
-        body: models.Address | AsyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | AsyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -331,7 +337,7 @@ class AsyncFilesWithResponse:
         Call POST /files.
         """
         return await self._core.execute(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -366,7 +372,7 @@ class AsyncFilesWithResponse:
         Call PUT /files.
         """
         return await self._core.execute(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,
@@ -379,6 +385,7 @@ class AsyncFilesWithRawResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -403,7 +410,7 @@ class AsyncFilesWithRawResponse:
     async def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -411,7 +418,7 @@ class AsyncFilesWithRawResponse:
     async def store_file(
         self,
         *,
-        body: models.Address | AsyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | AsyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -420,7 +427,7 @@ class AsyncFilesWithRawResponse:
         Call POST /files.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -455,7 +462,7 @@ class AsyncFilesWithRawResponse:
         Call PUT /files.
         """
         return await self._core.execute_raw(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,
@@ -468,6 +475,7 @@ class AsyncFilesWithStreamingResponse:
 
     def __init__(self, core: AsyncClientCore) -> None:
         """Keep the client core the operations send through."""
+        super().__init__()
         self._core = core
 
     @overload
@@ -492,7 +500,7 @@ class AsyncFilesWithStreamingResponse:
     def store_file(
         self,
         *,
-        body: models.FieldFilesPostRequest2,
+        body: models.FilesPostRequest2,
         media_type: str,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -500,7 +508,7 @@ class AsyncFilesWithStreamingResponse:
     def store_file(
         self,
         *,
-        body: models.Address | AsyncBinaryBody | models.FieldFilesPostRequest2,
+        body: models.Address | AsyncBinaryBody | models.FilesPostRequest2,
         media_type: str | None = None,
         response_media_type: str | None = None,
         options: RequestOptions | None = None,
@@ -509,7 +517,7 @@ class AsyncFilesWithStreamingResponse:
         Call POST /files.
         """
         return self._core.stream(
-            _operations.OPERATION_13,
+            OPERATION_13,
             (),
             body=body,
             media_type=media_type,
@@ -544,7 +552,7 @@ class AsyncFilesWithStreamingResponse:
         Call PUT /files.
         """
         return self._core.stream(
-            _operations.OPERATION_14,
+            OPERATION_14,
             (),
             body=body,
             media_type=media_type,

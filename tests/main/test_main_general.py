@@ -3,34 +3,41 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
+import importlib.util
 import inspect
 import json
-import platform
+import os
+import re
 import shutil
 import sys
 import tokenize
 import warnings
-from argparse import ArgumentTypeError, BooleanOptionalAction, Namespace
+from argparse import BooleanOptionalAction, Namespace
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
-from threading import Event
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from threading import Event, Thread
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast
 
 import black
 import pytest
 from inline_snapshot import snapshot
 from packaging import version
+from pydantic import ValidationError
 
 import datamodel_code_generator
 from datamodel_code_generator import (
     _COMMENT_ONLY_HEADER_FAST_PATH_LIMIT,
     AllExportsScope,
+    CollapseRootModelsNameStrategy,
     CustomFileHeaderMode,
     DanglingRefWarning,
     DataModelType,
     Error,
+    FieldTypeCollisionStrategy,
     GeneratedModules,
     HTTPBackend,
     InputFileType,
@@ -41,6 +48,7 @@ from datamodel_code_generator import (
     _generate_config_values,
     chdir,
     generate,
+    load_pyproject_config,
     snooper_to_methods,
 )
 from datamodel_code_generator.__main__ import (
@@ -50,15 +58,25 @@ from datamodel_code_generator.__main__ import (
     _generation_config,
     run_generate_from_config,
 )
-from datamodel_code_generator.arguments import _dataclass_arguments, arg_parser
+from datamodel_code_generator.arguments import arg_parser
 from datamodel_code_generator.config import GenerateConfig
 from datamodel_code_generator.deprecations import DEPRECATIONS, Deprecation
 from datamodel_code_generator.format import CodeFormatter, Formatter, PythonVersion
+from datamodel_code_generator.json_config import JsonConfigError, load_json_config_field
 from datamodel_code_generator.model.pydantic_v2 import UnionMode
 from datamodel_code_generator.parser import LiteralType
 from datamodel_code_generator.parser.mcp import convert_mcp_tools_to_jsonschema
 from datamodel_code_generator.parser.openapi import OpenAPIParser
+from tests.capabilities import needs
+from tests.checks.areas import CheckFailure
 from tests.conftest import (
+    CHECK_FACT_FINALITY_ENV,
+    CHECK_MODEL_GRAPH_ENV,
+    CHECK_MODULE_IMPORTS_ENV,
+    CHECK_RENDER_MEMOS_ENV,
+    CHECK_RENDER_PLANS_ENV,
+    CHECK_SCHEMA_LOCATIONS_ENV,
+    CHECK_TEMPLATE_ASSIGNMENTS_ENV,
     HttpxGetMockFactory,
     MockHttpxResponse,
     assert_directory_content,
@@ -73,18 +91,20 @@ from tests.conftest import (
     assert_runtime_import_package,
     assert_warnings_contain,
     assert_warnings_do_not_contain,
-    create_assert_file_content,
     freeze_time,
     validate_generated_code,
 )
 from tests.main.conftest import (
+    AVRO_DATA_PATH,
     DATA_PATH,
     DEFAULT_VALUES_DATA_PATH,
-    EXPECTED_MAIN_PATH,
+    GRAPHQL_DATA_PATH,
     JSON_SCHEMA_DATA_PATH,
     OPEN_API_DATA_PATH,
+    PROTOBUF_DATA_PATH,
     PYTHON_DATA_PATH,
     TIMESTAMP,
+    _generated_package_module,
     _optional_test_parsed_source_cache,
     assert_generated_model_json_validation,
     run_generate_and_assert,
@@ -97,11 +117,11 @@ from tests.main.conftest import (
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
-assert_file_content = create_assert_file_content(EXPECTED_MAIN_PATH)
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from tests.main.conftest import InputFileTypeLiteral
+
 BLACK_VERSION = version.parse(black.__version__)
 BLACK_LT_233 = version.parse("23.3.0") > BLACK_VERSION
-BLACK_LT_24 = version.parse("24.0.0") > BLACK_VERSION
-CLI_OPTION_SUGGESTIONS_PATH = EXPECTED_MAIN_PATH / "cli_option_suggestions"
 
 
 class _GenerateParseAbort(BaseException):
@@ -120,9 +140,8 @@ def test_collapse_root_models_retry_reraises_second_recursion_error(mocker: Mock
         except RecursionError as exc:
             raise datamodel_code_generator._CollapseRootModelsRecursionError from exc
 
-    parse_with_disposal = mocker.patch.object(
-        datamodel_code_generator,
-        "_parse_with_disposal",
+    parse_with_disposal = mocker.patch(
+        "datamodel_code_generator._generation._parse_with_disposal",
         side_effect=raise_collapse_recursion,
     )
 
@@ -142,9 +161,8 @@ def test_collapse_root_models_retry_normalizes_sentinel_without_cause(mocker: Mo
     """Never expose the private retry sentinel when an abnormal retry loses its cause."""
     initial_error = datamodel_code_generator._CollapseRootModelsRecursionError()
     initial_error.__cause__ = RecursionError("initial parse recursion")
-    parse_with_disposal = mocker.patch.object(
-        datamodel_code_generator,
-        "_parse_with_disposal",
+    parse_with_disposal = mocker.patch(
+        "datamodel_code_generator._generation._parse_with_disposal",
         side_effect=[initial_error, datamodel_code_generator._CollapseRootModelsRecursionError("retry recursion")],
     )
 
@@ -157,6 +175,50 @@ def test_collapse_root_models_retry_normalizes_sentinel_without_cause(mocker: Mo
 
     assert type(exc_info.value) is RecursionError
     assert parse_with_disposal.call_count == 2
+
+
+@pytest.mark.abnormal_path("injects a failure no input can cause into the untyped parse of nullable map values")
+@pytest.mark.allow_direct_assert("counts the parser disposals that no generated output shows")
+def test_failed_untyped_nullable_map_parse_disposes_the_typed_parser(mocker: MockerFixture) -> None:
+    """Release the typed parser when parsing the nullable map values again untyped fails."""
+    mocker.patch("datamodel_code_generator._generation._parse_again", side_effect=_GenerateParseAbort)
+    dispose = mocker.spy(OpenAPIParser, "dispose")
+
+    with pytest.raises(_GenerateParseAbort):
+        generate(
+            OPEN_API_DATA_PATH / "nullable_map_value_cycle.yaml",
+            input_file_type=InputFileType.OpenAPI,
+            output_model_type=DataModelType.PydanticV2Dataclass,
+            use_typed_nullable_map_values=True,
+        )
+
+    assert dispose.call_count == 1
+
+
+class _InterpreterVersion(NamedTuple):
+    major: int
+    minor: int
+    micro: int
+    releaselevel: str
+    serial: int
+
+
+@pytest.mark.abnormal_path("no interpreter newer than every supported target exists to import the package on")
+def test_default_target_python_version_follows_the_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default to the interpreter's version, or to the newest target on an interpreter newer than every target."""
+    model_path = Path(datamodel_code_generator.__file__).parent / "model" / "__init__.py"
+    defaults = []
+    for interpreter in (_InterpreterVersion(3, 12, 0, "final", 0), _InterpreterVersion(3, 99, 0, "final", 0)):
+        spec = importlib.util.spec_from_file_location(
+            "datamodel_code_generator.model", model_path, submodule_search_locations=[str(model_path.parent)]
+        )
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setattr(sys, "version_info", interpreter)
+        spec.loader.exec_module(module)
+        defaults.append(f"{interpreter.major}.{interpreter.minor} -> {module.DEFAULT_TARGET_PYTHON_VERSION.value}")
+    monkeypatch.undo()
+
+    assert_output("\n".join(defaults) + "\n")
 
 
 @freeze_time("2019-07-26")
@@ -183,10 +245,58 @@ def test_collapse_root_models_retry_preserves_circular_schema_output(mocker: Moc
         collapse_root_models=True,
     )
 
-    assert_output(
-        f"{cast('str', result)}\n",
-        EXPECTED_MAIN_PATH / "jsonschema" / "jsonschema_collapse_root_models_self_reference.py",
-    )
+    assert_output(f"{cast('str', result)}\n", suffix=".py")
+
+
+@pytest.mark.abnormal_path(
+    "only inputs whose inlined types nest deeper than the recursion limit reach it (a ring of ~500 root models): "
+    "too slow and stack-dependent for a stored-output test"
+)
+@pytest.mark.parametrize("flag", ["check", "report", "off", "off_every_parse"])
+def test_collapse_root_models_recursion_limit_is_a_model_graph_violation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """Retry a collapse that reaches the recursion limit, which the model graph check reports.
+
+    The check (`1`, as the test suite sets it) raises; `report:<path>` appends the violation to the file as a JSON line
+    and retries, as the check off (`0`) does. When the retry reaches the limit too, its RecursionError is the error.
+    """
+    from datamodel_code_generator.parser.base import modules
+
+    collapse = modules.collapse_root_models
+    reached_limit = False
+
+    def collapse_past_the_recursion_limit(parser: JsonSchemaParser, *args: Any, **kwargs: Any) -> None:
+        nonlocal reached_limit
+        if not reached_limit or flag == "off_every_parse":
+            reached_limit = True
+            message = "collapse recursed too deep"
+            raise RecursionError(message)
+        collapse(parser, *args, **kwargs)
+
+    monkeypatch.setattr(modules, "collapse_root_models", collapse_past_the_recursion_limit)
+    report_path = tmp_path / "checks.jsonl"
+    check_values = {"check": "1", "report": f"report:{report_path}", "off": "0", "off_every_parse": "0"}
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, check_values[flag])
+    source = JSON_SCHEMA_DATA_PATH / "collapse_root_models_self_reference.json"
+    options: dict[str, Any] = {
+        "collapse_root_models": True,
+        "disable_timestamp": True,
+        "formatters": [Formatter.BUILTIN],
+    }
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=rf"^{CHECK_MODEL_GRAPH_ENV}: collapsing root models reached the recursion limit"
+        ):
+            generate(source, input_file_type=InputFileType.JsonSchema, **options)
+        return
+    if flag == "off_every_parse":
+        with pytest.raises(RecursionError, match=r"^collapse recursed too deep$"):
+            generate(source, input_file_type=InputFileType.JsonSchema, **options)
+        return
+    assert_output(cast("str", generate(source, input_file_type=InputFileType.JsonSchema, **options)))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
 
 
 def test_parser_collects_empty_model_metadata() -> None:
@@ -202,11 +312,11 @@ def test_parser_collects_empty_model_metadata() -> None:
     try:
         assert_output(
             f"{parser.parse(collect_model_metadata=True, format_=False)!r}\n",
-            EXPECTED_MAIN_PATH / "empty_model_metadata_modules.txt",
+            name="empty_model_metadata_modules",
         )
         assert_output(
             f"{dump_model_metadata(parser.model_metadata)}\n",
-            EXPECTED_MAIN_PATH / "empty_model_metadata_map.txt",
+            name="empty_model_metadata_map",
         )
     finally:
         parser._dispose()
@@ -272,25 +382,14 @@ def test_parser_run_context_preserves_subclass_lifecycle_hooks(tmp_path: Path) -
     parser.dispose()
     parser.configure_run_context()
     parser.events.append(f"default:{parser.run_context == ParserRunContext()}")
-    parser._diagnostic_source_path = Path("legacy.json")
-    parser._formatter_cwd = formatter_cwd
-    parser._preserve_circular_root_models = True
-    legacy_diagnostic_source_path = parser._diagnostic_source_path
-    legacy_formatter_cwd = parser._formatter_cwd
-    parser.events.append(
-        "legacy:"
-        f"{legacy_diagnostic_source_path.name if legacy_diagnostic_source_path is not None else None},"
-        f"{legacy_formatter_cwd.name if legacy_formatter_cwd is not None else None},"
-        f"{parser._preserve_circular_root_models}"
-    )
 
     assert_output(
         "# generated by datamodel-codegen:\n#   filename:  person.json\n\n" + generated,
-        EXPECTED_MAIN_PATH / "person.py",
+        name="person",
     )
     assert_output(
         "\n".join(parser.events) + "\n",
-        EXPECTED_MAIN_PATH / "parser_run_context_lifecycle.txt",
+        name="parser_run_context_lifecycle",
     )
     assert_warnings_do_not_contain(
         warning_records,
@@ -299,37 +398,22 @@ def test_parser_run_context_preserves_subclass_lifecycle_hooks(tmp_path: Path) -
     )
 
 
-def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> None:
-    """Retain built-in caches while keeping the legacy custom-model invalidation contract."""
+def test_parser_never_calls_the_deprecated_imports_cache_hook() -> None:
+    """Models keep no imports cache: the parser never calls ``clear_imports_cache``, which subclasses may override."""
     from datamodel_code_generator.model import DataModel, get_data_model_types
     from datamodel_code_generator.model.pydantic_v2 import BaseModel
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
 
     class CacheProbeJsonSchemaParser(JsonSchemaParser):
-        cache_reuse_manifest: tuple[str, ...] = ()
         module_processing_calls: int = 0
 
         def _process_single_module(self, module_: Any, models: list[Any], *args: Any, **kwargs: Any) -> Any:
             self.module_processing_calls += 1
-            for model in models:
-                _ = model.imports
-            cached_imports = tuple(model.__dict__[model._IMPORTS_CACHE_KEY] for model in models)
-            context = super()._process_single_module(module_, models, *args, **kwargs)
-            self.cache_reuse_manifest += tuple(
-                f"{model.class_name}:"
-                f"{'retained' if cached is model.__dict__.get(model._IMPORTS_CACHE_KEY) else 'invalidated'}"
-                for cached, model in zip(cached_imports, context.models, strict=True)
-            )
-            return context
+            return super()._process_single_module(module_, models, *args, **kwargs)
 
     class CacheAwareBaseModel(BaseModel):
         def clear_imports_cache(self) -> None:
-            cache_state = "cached" if self._IMPORTS_CACHE_KEY in self.__dict__ else "empty"
-            history = self.__dict__.setdefault("cache_clear_history", [])
-            history.append(cache_state)
-            if getattr(self, "_internal_template_data", None) is not None:
-                self._set_internal_template_data("class_body_lines", [f"cache_clear_history = {history!r}"])
-            super().clear_imports_cache()
+            """Override the deprecated hook; the parser never calls it."""
 
     class InjectingJsonSchemaParser(JsonSchemaParser):
         def _create_data_model(
@@ -358,15 +442,8 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         "target_python_version": PythonVersion.PY_311,
     }
     parser = CacheProbeJsonSchemaParser(input_path, **parser_options)
-    assert_output(parser.parse(), EXPECTED_MAIN_PATH / "builtin_import_cache_retention.py")
-    assert_output(
-        f"{parser.module_processing_calls}\n",
-        EXPECTED_MAIN_PATH / "process_single_module_single_call.txt",
-    )
-    assert_output(
-        "\n".join(parser.cache_reuse_manifest) + "\n",
-        EXPECTED_MAIN_PATH / "builtin_import_cache_retention.txt",
-    )
+    assert_output(parser.parse(), name="retention", suffix=".py")
+    assert_output(f"{parser.module_processing_calls}\n", name="single_calls")
 
     input_path = JSON_SCHEMA_DATA_PATH / "unique_items_unhashable_default.json"
     unhashable_default_parser = CacheProbeJsonSchemaParser(
@@ -378,18 +455,8 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
             "use_unique_items_as_set": True,
         },
     )
-    assert_output(
-        unhashable_default_parser.parse(),
-        EXPECTED_MAIN_PATH / "builtin_import_cache_unique_items_unhashable.py",
-    )
-    assert_output(
-        f"{unhashable_default_parser.module_processing_calls}\n",
-        EXPECTED_MAIN_PATH / "process_single_module_single_call.txt",
-    )
-    assert_output(
-        "\n".join(unhashable_default_parser.cache_reuse_manifest) + "\n",
-        EXPECTED_MAIN_PATH / "builtin_import_cache_unique_items_unhashable.txt",
-    )
+    assert_output(unhashable_default_parser.parse(), name="unhashable", suffix=".py")
+    assert_output(f"{unhashable_default_parser.module_processing_calls}\n", name="single_calls")
 
     input_path = DATA_PATH / "performance" / "large_models.json"
     parser = CacheProbeJsonSchemaParser(
@@ -401,18 +468,9 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         parser.parse(module_split_mode=datamodel_code_generator.ModuleSplitMode.Single),
     )
 
-    assert_output(
-        large_models["model499.py",].body,
-        EXPECTED_MAIN_PATH / "module_split_large_models_model499.py",
-    )
-    assert_output(
-        f"{type(large_models).__name__}\n{len(large_models)}\nmodel499.py\n",
-        EXPECTED_MAIN_PATH / "module_split_large_models_manifest.txt",
-    )
-    assert_output(
-        f"{parser.module_processing_calls}\n",
-        EXPECTED_MAIN_PATH / "process_single_module_large_models_calls.txt",
-    )
+    assert_output(large_models["model499.py",].body, name="model499", suffix=".py")
+    assert_output(f"{type(large_models).__name__}\n{len(large_models)}\nmodel499.py\n", name="manifest")
+    assert_output(f"{parser.module_processing_calls}\n", name="large_calls")
 
     input_path = JSON_SCHEMA_DATA_PATH / "person.json"
     custom_parser = JsonSchemaParser(
@@ -420,16 +478,10 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         data_model_type=CacheAwareBaseModel,
         **parser_options,
     )
-    assert_output(
-        custom_parser.parse(),
-        EXPECTED_MAIN_PATH / "custom_import_cache_invalidation.py",
-    )
+    assert_output(custom_parser.parse(), name="invalidation", suffix=".py")
 
     injected_parser = InjectingJsonSchemaParser(input_path, **parser_options)
-    assert_output(
-        injected_parser.parse(),
-        EXPECTED_MAIN_PATH / "custom_import_cache_invalidation.py",
-    )
+    assert_output(injected_parser.parse(), name="invalidation", suffix=".py")
 
     input_path = JSON_SCHEMA_DATA_PATH / "unique_items_enum_set.json"
     unique_items_parser = JsonSchemaParser(
@@ -437,10 +489,7 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         data_model_type=CacheAwareBaseModel,
         **{**parser_options, "use_unique_items_as_set": True},
     )
-    assert_output(
-        unique_items_parser.parse(),
-        EXPECTED_MAIN_PATH / "custom_import_cache_unique_items.py",
-    )
+    assert_output(unique_items_parser.parse(), name="unique_items", suffix=".py")
 
     alias_input_path = JSON_SCHEMA_DATA_PATH / "alias_import_alias" / "date.schema.json"
     alias_parser = JsonSchemaParser(
@@ -448,10 +497,7 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         data_model_type=CacheAwareBaseModel,
         **{**parser_options, "base_path": alias_input_path.parent},
     )
-    assert_output(
-        alias_parser.parse(),
-        EXPECTED_MAIN_PATH / "custom_import_cache_alias_invalidation.py",
-    )
+    assert_output(alias_parser.parse(), name="alias", suffix=".py")
 
     generic_input_path = JSON_SCHEMA_DATA_PATH / "extra_fields.json"
     generic_parser = JsonSchemaParser(
@@ -461,14 +507,11 @@ def test_parser_retains_builtin_import_cache_and_invalidates_custom_cache() -> N
         use_generic_base_class=True,
         **{**parser_options, "base_path": generic_input_path.parent},
     )
-    assert_output(
-        generic_parser.parse(),
-        EXPECTED_MAIN_PATH / "custom_import_cache_generic_base.py",
-    )
+    assert_output(generic_parser.parse(), name="generic_base", suffix=".py")
 
 
 def test_parser_preserves_cross_module_external_import_cache_hook() -> None:
-    """Do not invoke an external model's cache hook from another built-in module."""
+    """Generate with an external model that overrides the deprecated imports cache hook, which is never called."""
     from datamodel_code_generator.model import DataModel, get_data_model_types
     from datamodel_code_generator.model.msgspec import Struct
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -477,10 +520,7 @@ def test_parser_preserves_cross_module_external_import_cache_hook() -> None:
         clear_history: ClassVar[list[str]] = []
 
         def clear_imports_cache(self) -> None:
-            state = "cached" if self._IMPORTS_CACHE_KEY in self.__dict__ else "empty"
-            name = getattr(self, "class_name", "") or "?"
-            self.clear_history.append(f"{name}:{state}")
-            super().clear_imports_cache()
+            """Override the deprecated hook; the parser never calls it."""
 
     class SelectiveExternalStructParser(JsonSchemaParser):
         def _create_data_model(
@@ -515,19 +555,19 @@ def test_parser_preserves_cross_module_external_import_cache_hook() -> None:
     )
     modules = cast("dict[tuple[str, ...], Any]", parser.parse())
 
-    assert_generated_modules_output(modules, EXPECTED_MAIN_PATH / "custom_import_cache_cross_module")
+    assert_generated_modules_output(modules)
     assert_output(
         "\n".join(ProbeStruct.clear_history) + "\n",
-        EXPECTED_MAIN_PATH / "custom_import_cache_cross_module_history.txt",
+        name="custom_import_cache_cross_module_history",
     )
     assert_output(
         "\n".join("/".join(module) for module in modules) + "\n",
-        EXPECTED_MAIN_PATH / "custom_import_cache_cross_module_order.txt",
+        name="custom_import_cache_cross_module_order",
     )
 
 
 def test_parser_rechecks_external_enum_after_module_materialization() -> None:
-    """Keep the external hook fallback when an inherited enum replaces a built-in wrapper."""
+    """Generate with an external enum that overrides the deprecated imports cache hook, which is never called."""
     from datamodel_code_generator import ModuleSplitMode
     from datamodel_code_generator.model import get_data_model_types
     from datamodel_code_generator.model.enum import Enum
@@ -537,10 +577,7 @@ def test_parser_rechecks_external_enum_after_module_materialization() -> None:
         clear_history: ClassVar[list[str]] = []
 
         def clear_imports_cache(self) -> None:
-            state = "cached" if self._IMPORTS_CACHE_KEY in self.__dict__ else "empty"
-            name = getattr(self, "class_name", "") or "?"
-            self.clear_history.append(f"{name}:{state}")
-            super().clear_imports_cache()
+            """Override the deprecated hook; the parser never calls it."""
 
     class SelectiveExternalEnumParser(OpenAPIParser):
         def _get_enum_model_class(self, type_: Any, enum_values: list[Any]) -> tuple[type[Enum], Any]:
@@ -569,14 +606,14 @@ def test_parser_rechecks_external_enum_after_module_materialization() -> None:
         parser.parse(module_split_mode=ModuleSplitMode.Single),
     )
 
-    assert_generated_modules_output(modules, EXPECTED_MAIN_PATH / "custom_import_cache_inherited_enum")
+    assert_generated_modules_output(modules)
     assert_output(
         "\n".join(ProbeEnum.clear_history) + "\n",
-        EXPECTED_MAIN_PATH / "custom_import_cache_inherited_enum_history.txt",
+        name="custom_import_cache_inherited_enum_history",
     )
     assert_output(
         "\n".join("/".join(module) for module in modules) + "\n",
-        EXPECTED_MAIN_PATH / "custom_import_cache_inherited_enum_order.txt",
+        name="custom_import_cache_inherited_enum_order",
     )
 
 
@@ -588,11 +625,6 @@ CLI_E2E_COVERED_GENERATE_KWARGS = {
 
 
 def _generate_call_keyword_source(value: ast.expr) -> str:
-    match value:
-        case ast.Attribute(value=ast.Name(id="config")):
-            return f"config.{value.attr}"
-        case ast.Name():
-            return value.id
     return ast.unparse(value)
 
 
@@ -644,11 +676,457 @@ def _run_generate_from_config_model_copy_updates() -> list[tuple[str, str]]:
 
     updates: list[tuple[str, str]] = []
     for key, value in zip(update_keyword.value.keys, update_keyword.value.values, strict=True):
-        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):  # pragma: no cover
-            msg = f"Unexpected model_copy update key: {ast.unparse(key) if key is not None else None}"
+        if key is None:
+            updates.append(("**", _generate_call_keyword_source(value)))
+        elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+            updates.append((key.value, _generate_call_keyword_source(value)))
+        else:  # pragma: no cover
+            msg = f"Unexpected model_copy update key: {ast.unparse(key)}"
             raise TypeError(msg)
-        updates.append((key.value, _generate_call_keyword_source(value)))
     return updates
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_model_graph_check_reports_a_copied_reference(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A custom parser that types a field with a deep copy of its type puts a copy of a Reference beside the original.
+
+    The copy keeps the model key of its original, so the generation store would take both for one model. The check
+    (`1`, as the test suite sets it) raises when the store meets the copy; `report:<path>` appends it to the file as one
+    JSON line; with the check off (`0`) the copy is generated like its original.
+    """
+    from copy import deepcopy
+
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class CopyingParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            field = next(field for model in self.results for field in model.fields if field.data_type.reference)
+            self.generation_store.replace_field_type(field, deepcopy(field.data_type))
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = CopyingParser(
+        JSON_SCHEMA_DATA_PATH / "annotated_forward_reference_required_order.json", formatters=[Formatter.BUILTIN]
+    )
+    if flag == "check":
+        with pytest.raises(CheckFailure, match=rf"^{CHECK_MODEL_GRAPH_ENV}: a copy of the Reference of Child "):
+            parser.parse()
+        return
+    assert_output(cast("str", parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.parametrize(
+    ("input_path", "options"),
+    [
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "ref_type_has_null.json", {"omit_redundant_reference_null": True}, id="null"
+        ),
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "numeric_constraint_precision/non_finite_multiple_of.json",
+            {},
+            id="dropped-multiple-of",
+        ),
+        pytest.param(OPEN_API_DATA_PATH / "redundant_reference_null.yaml", {}, id="no-default"),
+    ],
+)
+def test_a_deep_copied_type_keeps_what_its_site_recorded(
+    monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder, input_path: Path, options: dict[str, bool]
+) -> None:
+    """A custom parser that types a field with a deep copy of its type keeps what the site recorded on the type.
+
+    ``--omit-redundant-reference-null`` marks the None of ``nullOnlyRef`` as the one the schema it references admits,
+    and a ``multipleOf`` of 1e400 that Pydantic refuses is recorded on its type for the warning of the field; the copy
+    carries those records, so the output and the warnings are the ones without the copy. A copied root model that
+    declares no default keeps declaring none: up to 0.88.0 the copy of its default marker was written as the default of
+    ``Use.name_d`` (``Field(<object object at 0x...>)``).
+    """
+    from copy import deepcopy
+
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class CopyingParser(OpenAPIParser if input_path.is_relative_to(OPEN_API_DATA_PATH) else JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            for model in self.results:
+                for field in model.fields:
+                    self.generation_store.replace_field_type(field, deepcopy(field.data_type))
+
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, "0")
+    parser = CopyingParser(input_path, formatters=[Formatter.BUILTIN], **options)
+    assert_output(cast("str", parser.parse()))
+    assert_output(
+        "".join(
+            f"{message}\n"
+            for message in dict.fromkeys(str(warning.message) for warning in recwarn if warning.category is UserWarning)
+        ),
+        name="warnings",
+    )
+
+
+def test_a_deep_copied_union_leaves_out_what_its_members_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom parser that types a field with a deep copy of its union leaves out the keywords its members hold.
+
+    The copy names the root models of the branches by their model keys, so ``--field-constraints`` leaves the
+    keywords beside the union out of the field as it does without the copy (#5824).
+    """
+    from copy import deepcopy
+
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class CopyingParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            for model in self.results:
+                for field in model.fields:
+                    if field.required:
+                        self.generation_store.replace_field_type(field, deepcopy(field.data_type))
+
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, "0")
+    parser = CopyingParser(
+        JSON_SCHEMA_DATA_PATH / "field_constraint_sites" / "union_root_keywords.json",
+        formatters=[Formatter.BUILTIN],
+        field_constraints=True,
+    )
+    assert_output(cast("str", parser.parse()))
+
+
+def test_a_deep_copied_type_keeps_the_msgspec_union_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom parser that types a field with a deep copy of its type keeps the hint of the msgspec union warning.
+
+    The copy names the enums its original names by their model keys, so the warnings about the unions msgspec refuses
+    still recommend ``--enum-field-as-literal all``, which writes those enums as Literal values (#5824).
+    """
+    from copy import deepcopy
+
+    from datamodel_code_generator.model import get_data_model_types
+
+    class CopyingParser(OpenAPIParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            for model in self.results:
+                for field in model.fields:
+                    self.generation_store.replace_field_type(field, deepcopy(field.data_type))
+
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, "0")
+    model_types = get_data_model_types(DataModelType.MsgspecStruct, PythonVersion.PY_310)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        CopyingParser(
+            OPEN_API_DATA_PATH / "msgspec_enum_unions.yaml",
+            formatters=[Formatter.BUILTIN],
+            data_model_type=model_types.data_model,
+            data_model_root_type=model_types.root_model,
+            data_model_field_type=model_types.field_model,
+            data_type_manager_type=model_types.data_type_manager,
+            dump_resolve_reference_action=model_types.dump_resolve_reference_action,
+            reuse_model=True,
+        ).parse()
+    assert_output("".join(f"{message}\n" for message in dict.fromkeys(str(warning.message) for warning in recorded)))
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_model_graph_check_reports_a_written_model_that_the_store_retired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A custom parser that retires a model it still writes leaves the written models and the emitted ones apart.
+
+    The check (`1`, as the test suite sets it) raises once the modules are final; `report:<path>` appends it to the
+    file as one JSON line; with the check off (`0`) the model is generated as usual.
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class RetiringParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            self.generation_store.retire_model(next(model for model in self.results if model.class_name == "Model"))
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_MODEL_GRAPH_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = RetiringParser(
+        JSON_SCHEMA_DATA_PATH / "collapse_root_models_shared_reference.json",
+        collapse_root_models=True,
+        formatters=[Formatter.BUILTIN],
+    )
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=rf"^{CHECK_MODEL_GRAPH_ENV}: the model Model \(.*\) is written but is not an"
+        ):
+            parser.parse()
+        return
+    assert_output(cast("str", parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.value_checks
+def test_model_graph_check_reports_an_emitted_model_that_is_not_written() -> None:
+    """A custom parser that drops a model from its module without retiring it leaves it among the emitted models."""
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class DroppingParser(JsonSchemaParser):
+        def _finalize_modules(self, contexts: Any, *args: Any, **kwargs: object) -> None:
+            contexts[0].models.pop()
+            super()._finalize_modules(contexts, *args, **kwargs)
+
+    parser = DroppingParser(
+        JSON_SCHEMA_DATA_PATH / "reuse_model_inline_definitions.json", formatters=[Formatter.BUILTIN]
+    )
+    with pytest.raises(
+        CheckFailure, match=rf"^{CHECK_MODEL_GRAPH_ENV}: the model Model \(.*\) is an emitted model but is not"
+    ):
+        parser.parse()
+
+
+def test_process_single_module_override_lists_a_model_for_the_reference_update_action() -> None:
+    """A custom parser whose ``_process_single_module`` lists one more model path gives that model the update action.
+
+    The model takes the call as the models on reference cycles do, though it references no model.
+    """
+    from typing_extensions import override
+
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class ListingParser(JsonSchemaParser):
+        @override
+        def _process_single_module(self, *args: Any) -> Any:
+            *_, require_update_action_models, _ = args
+            require_update_action_models.append(args[1][0].path)
+            return super()._process_single_module(*args)
+
+    model_types = get_data_model_types(DataModelType.PydanticV2BaseModel)
+    parser = ListingParser(
+        JSON_SCHEMA_DATA_PATH / "person.json",
+        data_model_type=model_types.data_model,
+        data_model_root_type=model_types.root_model,
+        data_model_field_type=model_types.field_model,
+        data_type_manager_type=model_types.data_type_manager,
+        dump_resolve_reference_action=model_types.dump_resolve_reference_action,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(cast("str", parser.parse(disable_future_imports=True)))
+
+
+def test_process_single_module_override_gives_module_names_by_path() -> None:
+    """A custom parser whose ``_process_single_module`` gives the module's models another module name by path.
+
+    A module name written by path after the parser gave it wins over the one by model key, so a later module imports
+    the models from the module it names, which its import plan, made from the modules that write the models, does
+    not hold; the import check reports it.
+    """
+    from typing_extensions import override
+
+    from datamodel_code_generator.parser.openapi import OpenAPIParser
+
+    class RelabelingParser(OpenAPIParser):
+        @override
+        def _process_single_module(self, *args: Any) -> Any:
+            context = super()._process_single_module(*args)
+            model_path_to_module_name = args[5]
+            for model in args[1]:
+                model_path_to_module_name[model.path] = "elsewhere"
+            return context
+
+    parser = RelabelingParser(OPEN_API_DATA_PATH / "modular.yaml", formatters=[Formatter.BUILTIN])
+    with pytest.raises(CheckFailure, match=f"^{CHECK_MODULE_IMPORTS_ENV}: ") as exc_info:
+        parser.parse()
+    assert_output(str(exc_info.value))
+
+
+def test_reference_built_outside_the_resolver_names_the_model_at_its_path() -> None:
+    """A custom parser that types a field with a Reference it builds itself, which carries no model key.
+
+    The reference names the model at its path, as references did when models were told apart by path.
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from datamodel_code_generator.reference import Reference
+    from datamodel_code_generator.types import DataType
+
+    class KeylessParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            top, child = self.results
+            keyless = Reference(path=top.path, name=top.reference.name)
+            self.generation_store.replace_field_type(child.fields[0], DataType(reference=keyless))
+
+    parser = KeylessParser(
+        JSON_SCHEMA_DATA_PATH / "annotated_forward_reference_required_order.json", formatters=[Formatter.BUILTIN]
+    )
+    assert_output(cast("str", parser.parse()))
+
+
+@pytest.mark.parametrize(
+    "output_model_type",
+    [DataModelType.PydanticV2BaseModel, DataModelType.PydanticV2Dataclass],
+    ids=["model", "dataclass"],
+)
+@pytest.mark.parametrize("keyless_fields", [None, {"bars"}], ids=["all", "some"])
+def test_reference_built_outside_the_resolver_renames_the_model_at_its_path(
+    output_model_type: DataModelType, keyless_fields: set[str] | None
+) -> None:
+    """A custom parser that types fields with a Reference it builds itself, under ``rename-type``.
+
+    A field named like its type hides it. The model at the path of the references is renamed once, and the fields
+    that name it by a reference of their own use the new name, as they do for the references the resolver builds.
+    The parser types every field this way, or only the fields it names, so that a class holds the model by both
+    kinds of reference.
+    """
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from datamodel_code_generator.reference import Reference
+
+    class KeylessParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            for model in self.results:
+                for field in model.fields:
+                    if keyless_fields is not None and field.name not in keyless_fields:
+                        continue
+                    for data_type in field.data_type.all_data_types:
+                        if (reference := data_type.reference) is not None and reference.source is not None:
+                            keyless = Reference(path=reference.path, name=reference.name)
+                            self.generation_store.replace_data_type_ref(data_type, keyless)
+
+    model_types = get_data_model_types(output_model_type)
+    parser = KeylessParser(
+        JSON_SCHEMA_DATA_PATH / "same_name_reference_fields" / "shared.json",
+        data_model_type=model_types.data_model,
+        data_model_root_type=model_types.root_model,
+        data_model_field_type=model_types.field_model,
+        data_type_manager_type=model_types.data_type_manager,
+        dump_resolve_reference_action=model_types.dump_resolve_reference_action,
+        field_type_collision_strategy=FieldTypeCollisionStrategy("rename-type"),
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(cast("str", parser.parse()))
+
+
+def test_reference_built_outside_the_resolver_renames_the_model_that_replaced_a_root_model() -> None:
+    """A custom parser that types one field with a Reference it builds itself, under ``rename-type`` and collapse.
+
+    The ``parent`` strategy gives the inner model the path and the name of the root model it replaces, which stays
+    among the parsed models, after the inner model, at that path. The reference names the model that is emitted
+    there: it and the field that names the model by a reference of the resolver use one new name, and the class is
+    written, where the root model that collapse left is no class.
+    """
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from datamodel_code_generator.reference import Reference
+
+    class KeylessParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            for model in self.results:
+                for field in model.fields:
+                    if field.name != "bars":
+                        continue
+                    for data_type in field.data_type.all_data_types:
+                        if (reference := data_type.reference) is not None and reference.source is not None:
+                            keyless = Reference(path=reference.path, name=reference.name)
+                            self.generation_store.replace_data_type_ref(data_type, keyless)
+
+    model_types = get_data_model_types(DataModelType.PydanticV2BaseModel)
+    parser = KeylessParser(
+        JSON_SCHEMA_DATA_PATH / "same_name_reference_fields" / "collapsed_root.json",
+        data_model_type=model_types.data_model,
+        data_model_root_type=model_types.root_model,
+        data_model_field_type=model_types.field_model,
+        data_type_manager_type=model_types.data_type_manager,
+        dump_resolve_reference_action=model_types.dump_resolve_reference_action,
+        field_type_collision_strategy=FieldTypeCollisionStrategy("rename-type"),
+        collapse_root_models=True,
+        collapse_root_models_name_strategy=CollapseRootModelsNameStrategy.Parent,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(cast("str", parser.parse()))
+
+
+def test_reference_built_outside_the_resolver_names_no_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom parser that types a field named like its type with a Reference to a path where no model is.
+
+    ``rename-type`` has no model to rename, so the field keeps the type it names. The parser retypes the field in
+    its ``_process_single_module``, outside the passes, so the finality check (`0` here) does not report the write.
+    """
+    from typing_extensions import override
+
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from datamodel_code_generator.reference import Reference
+    from datamodel_code_generator.types import DataType
+
+    class NowhereParser(JsonSchemaParser):
+        @override
+        def _process_single_module(self, *args: Any) -> Any:
+            leaf = next(model for model in args[1] if model.class_name == "Leaf")
+            self.generation_store.replace_field_type(
+                leaf.fields[0], DataType(reference=Reference(path="#/Nowhere", name="Bar"))
+            )
+            return super()._process_single_module(*args)
+
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    parser = NowhereParser(
+        JSON_SCHEMA_DATA_PATH / "same_name_reference_fields" / "speed.json",
+        field_type_collision_strategy=FieldTypeCollisionStrategy("rename-type"),
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(cast("str", parser.parse()))
+
+
+def test_process_single_module_override_passes_a_module_name_map_of_its_own() -> None:
+    """A custom parser whose ``_process_single_module`` hands the base implementation a copy of the module names.
+
+    The module names that the module's processing and root-model collapse write go to that copy, by path only.
+    """
+    from typing_extensions import override
+
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class CopyingParser(JsonSchemaParser):
+        @override
+        def _process_single_module(self, *args: Any) -> Any:
+            *leading, model_path_to_module_name, require_update_action_models, unused_models = args
+            return super()._process_single_module(
+                *leading, dict(model_path_to_module_name), require_update_action_models, unused_models
+            )
+
+    parser = CopyingParser(
+        JSON_SCHEMA_DATA_PATH / "collapse_root_models_name_strategy_reuse",
+        collapse_root_models=True,
+        collapse_root_models_name_strategy=CollapseRootModelsNameStrategy.Parent,
+        reuse_model=True,
+        formatters=[Formatter.BUILTIN],
+    )
+    modules = cast("dict[tuple[str, ...], Any]", parser.parse())
+    assert_output("".join(f"# {'/'.join(module)}\n{modules[module].body}\n" for module in sorted(modules)))
+
+
+@pytest.mark.value_checks
+def test_model_graph_check_reports_a_model_without_an_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom parser that registers a model no model builder built leaves it without an owner and not a root.
+
+    The model graph check (`1`, as the test suite sets it) raises for it at the end of parsing. The location check,
+    which reports the same model, is off here.
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class AddingParser(JsonSchemaParser):
+        def parse_raw(self) -> None:
+            super().parse_raw()
+            reference = self.model_resolver.add(["#/added"], "Added", class_name=True, loaded=True)
+            self.generation_store.register_model(self.data_model_type(reference=reference, fields=[]))
+
+    monkeypatch.setenv(CHECK_SCHEMA_LOCATIONS_ENV, "0")
+    parser = AddingParser(
+        JSON_SCHEMA_DATA_PATH / "annotated_forward_reference_required_order.json", formatters=[Formatter.BUILTIN]
+    )
+    with pytest.raises(
+        CheckFailure, match=rf"^{CHECK_MODEL_GRAPH_ENV}: models without an owner that are not roots: Added "
+    ):
+        parser.parse()
 
 
 def test_debug(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -664,38 +1142,57 @@ def test_debug(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.allow_direct_assert
 def test_snooper_to_methods_without_pysnooper(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Test snooper_to_methods function without pysnooper installed."""
     # Simulate pysnooper not being installed by making import fail
     monkeypatch.setitem(sys.modules, "pysnooper", None)
     mock = mocker.Mock()
     assert snooper_to_methods()(mock) == mock
 
 
-@pytest.mark.parametrize(argnames="no_color", argvalues=[False, True])
-def test_show_help(no_color: bool, capsys: pytest.CaptureFixture[str]) -> None:
-    """Test help output with and without color."""
-    args = ["--no-color"] if no_color else []
-    args += ["--help"]
+def test_debug_without_pysnooper_names_a_command_a_shell_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write the pip command that installs the debug extra as a shell runs it, with no prompt glued to it.
 
-    run_main_with_system_exit(
-        args,
-        expected_code=Exit.OK,
+    Up to 0.88.0 the hint wrote ``$pip install ...``, which a shell runs as the command ``$pip``, expanded to nothing.
+    """
+    monkeypatch.setitem(sys.modules, "pysnooper", None)
+    with pytest.raises(Exception, match=re.escape("Please run `pip install 'datamodel-code-generator[debug]'` to use")):
+        run_main_with_args(["--debug", "--input", str(JSON_SCHEMA_DATA_PATH / "person.json")])
+
+
+def test_protobuf_without_grpc_tools_names_the_command_that_installs_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Tell the pip command that installs the protobuf extra, where up to 0.88.0 the hint named only its requirement."""
+    monkeypatch.setitem(sys.modules, "grpc_tools", None)
+    run_main_with_args(
+        ["--input", str(PROTOBUF_DATA_PATH / "proto3_optional.proto"), "--input-file-type", "protobuf"],
+        expected_exit=Exit.ERROR,
         capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "help" / ("no_color.txt" if no_color else "color.txt"),
+        expected_stderr_contains=(
+            "protobuf input requires grpcio-tools. Please run `pip install 'datamodel-code-generator[protobuf]'`."
+        ),
     )
 
 
+@pytest.mark.parametrize(argnames="no_color", argvalues=[False, True])
+def test_show_help(no_color: bool, capsys: pytest.CaptureFixture[str]) -> None:
+    args = ["--no-color"] if no_color else []
+    args += ["--help"]
+
+    run_main_with_system_exit(args, expected_code=Exit.OK)
+    assert_output(capsys.readouterr().out)
+
+
 @pytest.mark.parametrize(
-    ("args", "expected_stderr_name"),
+    ("args"),
     [
-        (["--output-model-tipe"], "output_model_type.txt"),
-        (["--output-model-tipe=pydantic_v2.BaseModel"], "output_model_type_with_value.txt"),
-        (["--output-model-tipe", "--input-file-tipe"], "multiple_options.txt"),
-        (["--output-model-tipe", "--output-model-tipe"], "deduplicated_option.txt"),
-        (["--not-a-valid-option"], "unknown_option.txt"),
-        (["not-an-option"], "positional_argument.txt"),
-        (["--", "--output-model-tipe"], "option_terminator.txt"),
-        (["--output-model-type"], "missing_option_value.txt"),
+        (["--output-model-tipe"]),
+        (["--output-model-tipe=pydantic_v2.BaseModel"]),
+        (["--output-model-tipe", "--input-file-tipe"]),
+        (["--output-model-tipe", "--output-model-tipe"]),
+        (["--not-a-valid-option"]),
+        (["not-an-option"]),
+        (["--", "--output-model-tipe"]),
+        (["--output-model-type"]),
     ],
     ids=[
         "close-match",
@@ -708,9 +1205,7 @@ def test_show_help(no_color: bool, capsys: pytest.CaptureFixture[str]) -> None:
         "missing-value",
     ],
 )
-def test_invalid_cli_option_suggestions(
-    args: list[str], expected_stderr_name: str, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_invalid_cli_option_suggestions(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
     """Suggest close option names without changing unrelated parser errors."""
     run_main_with_system_exit(args, expected_code=Exit.ERROR)
     assert_output(
@@ -718,12 +1213,10 @@ def test_invalid_cli_option_suggestions(
         .readouterr()
         .err.replace("usage: \n", "usage:\n")
         .replace(f"{arg_parser.prog}: error:", "pytest: error:"),
-        CLI_OPTION_SUGGESTIONS_PATH / expected_stderr_name,
     )
 
 
 def test_show_help_when_no_input(mocker: MockerFixture) -> None:
-    """Test help display when no input is provided."""
     print_help_mock = mocker.patch("datamodel_code_generator.__main__.arg_parser.print_help")
     isatty_mock = mocker.patch("sys.stdin.isatty", return_value=True)
     run_main_with_args([], expected_exit=Exit.ERROR)
@@ -752,8 +1245,6 @@ def test_standard_preset_pydantic_v2(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--preset", "standard-py312-20260619"],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_pydantic_v2.py",
     )
 
 
@@ -766,8 +1257,6 @@ def test_generate_standard_preset_public_api_kwargs(output_file: Path) -> None:
         output_path=output_file,
         input_file_type=InputFileType.JsonSchema,
         preset="standard-py312-20260619",
-        assert_func=assert_file_content,
-        expected_file="standard_preset_pydantic_v2.py",
     )
 
 
@@ -784,7 +1273,7 @@ def test_generate_standard_preset_public_api_config(output_file: Path) -> None:
         builtin_format_line_length=88,
     )
     generate(input_=JSON_SCHEMA_DATA_PATH / "person.json", config=config)
-    assert_file_content(output_file, "standard_preset_pydantic_v2.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_run_generate_from_config_json_mapping_file_like(output_file: Path) -> None:
@@ -806,7 +1295,7 @@ def test_run_generate_from_config_json_mapping_file_like(output_file: Path) -> N
         command_line=None,
         custom_formatters_kwargs=None,
     )
-    assert_file_content(output_file, "jsonschema/base_class_map.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @freeze_time(TIMESTAMP)
@@ -830,8 +1319,6 @@ def test_generate_standard_preset_public_api_explicit_options(output_file: Path)
         snake_case_field=True,
         allow_population_by_field_name=True,
         use_frozen_field=True,
-        assert_func=assert_file_content,
-        expected_file="standard_preset_no_use_annotated.py",
     )
 
 
@@ -853,8 +1340,6 @@ def test_standard_preset_uses_literal_for_single_value_enum(output_file: Path) -
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--preset", "standard-py310-20260619"],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_enum_literal_one.py",
     )
 
 
@@ -862,6 +1347,7 @@ def test_standard_preset_uses_literal_for_single_value_enum(output_file: Path) -
 def test_standard_preset_no_snake_case_cli_override(output_file: Path) -> None:
     """CLI --no-* flags override preset-supplied options."""
     run_main_and_assert(
+        varies_with=("black-before-24",),
         input_path=JSON_SCHEMA_DATA_PATH / "person.json",
         output_path=output_file,
         input_file_type="jsonschema",
@@ -870,10 +1356,6 @@ def test_standard_preset_no_snake_case_cli_override(output_file: Path) -> None:
             "standard-py310-20260619",
             "--no-snake-case-field",
         ],
-        assert_func=assert_file_content,
-        expected_file=(
-            "standard_preset_no_snake_case_black_lt_24.py" if BLACK_LT_24 else "standard_preset_no_snake_case.py"
-        ),
     )
 
 
@@ -889,8 +1371,6 @@ def test_standard_preset_no_use_annotated_cli_override(output_file: Path) -> Non
             "standard-py310-20260619",
             "--no-use-annotated",
         ],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_no_use_annotated.py",
     )
 
 
@@ -907,8 +1387,6 @@ def test_standard_preset_allows_original_field_name_delimiter_after_merge(output
             "--original-field-name-delimiter",
             "-",
         ],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_pydantic_v2.py",
     )
 
 
@@ -921,8 +1399,6 @@ def test_standard_preset_cli_overrides_pyproject_option(output_file: Path, tmp_p
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--preset", "standard-py310-20260619"],
-            assert_func=assert_file_content,
-            expected_file="standard_preset_pydantic_v2.py",
             copy_files=[
                 (DATA_PATH / "config" / "pyproject_standard_preset_cli_override.toml", tmp_path / "pyproject.toml")
             ],
@@ -938,8 +1414,6 @@ def test_standard_preset_pyproject_uses_final_output_model_type(output_file: Pat
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--output-model-type", "dataclasses.dataclass"],
-            assert_func=assert_file_content,
-            expected_file="standard_preset_dataclass.py",
             copy_files=[(DATA_PATH / "config" / "pyproject_standard_preset.toml", tmp_path / "pyproject.toml")],
         )
 
@@ -958,10 +1432,6 @@ def test_standard_preset_msgspec_struct(output_file: Path) -> None:
             "--output-model-type",
             "msgspec.Struct",
         ],
-        assert_func=assert_file_content,
-        expected_file=(
-            "standard_preset_msgspec_struct_black_lt_24.py" if BLACK_LT_24 else "standard_preset_msgspec_struct.py"
-        ),
     )
 
 
@@ -979,8 +1449,60 @@ def test_standard_preset_typed_dict(output_file: Path) -> None:
             "--output-model-type",
             "typing.TypedDict",
         ],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_typed_dict.py",
+    )
+
+
+@pytest.mark.parametrize(
+    ("output_model_type", "date"),
+    [
+        ("typing.TypedDict", "20261015"),
+        ("typing.TypedDict", "20261017"),
+        ("dataclasses.dataclass", "20261015"),
+        ("dataclasses.dataclass", "20261017"),
+        ("pydantic_v2.BaseModel", "20261015"),
+        ("pydantic_v2.BaseModel", "20261017"),
+        ("pydantic_v2.dataclass", "20261015"),
+        ("pydantic_v2.dataclass", "20261017"),
+    ],
+)
+def test_standard_preset_enum_shapes(output_model_type: str, date: str, output_file: Path) -> None:
+    """The 20261017 presets render raw-value enums as Literal only for stdlib dataclass and TypedDict output."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "preset_enum_shapes.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=["--preset", f"standard-py314-{date}", "--output-model-type", output_model_type],
+    )
+
+
+@needs("type-statements")
+@pytest.mark.parametrize("date", ["20261017", "20261027"])
+@pytest.mark.parametrize("output_model_type", ["pydantic_v2.BaseModel", "msgspec.Struct"])
+def test_standard_preset_enums_read_as_their_const(output_model_type: str, date: str, output_file: Path) -> None:
+    """The 20261027 presets read an enum of one value, and an enum that admits its const, as that const.
+
+    The 20261017 presets keep each enum class, as in 0.86.0.
+    """
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always", UserWarning)
+        run_main_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "enum_const_positions.json",
+            output_path=output_file,
+            input_file_type="jsonschema",
+            extra_args=[
+                "--preset",
+                f"standard-py314-{date}",
+                "--output-model-type",
+                output_model_type,
+            ],
+            force_exec_validation=True,
+        )
+    assert_output(
+        "".join(
+            f"{message}\n"
+            for message in dict.fromkeys(str(record.message) for record in recorded if record.category is UserWarning)
+        ),
+        name="warnings",
     )
 
 
@@ -992,8 +1514,6 @@ def test_standard_preset_target_py310_does_not_force_specialized_enum(output_fil
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--preset", "standard-py310-20260619"],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_string_enum_py310.py",
     )
 
 
@@ -1005,8 +1525,6 @@ def test_standard_preset_accepts_matching_target_python_version(output_file: Pat
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--preset", "standard-py310-20260619", "--target-python-version", "3.10"],
-        assert_func=assert_file_content,
-        expected_file="standard_preset_pydantic_v2.py",
     )
 
 
@@ -1018,8 +1536,6 @@ def test_practical_preset_pydantic_v2(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--preset", "practical-py310-20260619"],
-        assert_func=assert_file_content,
-        expected_file="practical_preset_pydantic_v2.py",
     )
 
 
@@ -1031,8 +1547,6 @@ def test_practical_preset_keeps_homogeneous_fixed_length_arrays_as_lists(output_
         output_path=output_file,
         input_file_type="openapi",
         extra_args=["--preset", "practical-py310-20260619"],
-        assert_func=assert_file_content,
-        expected_file="openapi/fixed_length_array_tuples_practical_preset.py",
         force_exec_validation=True,
     )
 
@@ -1103,35 +1617,16 @@ def test_generated_pydantic_v2_model_accepts_runtime_value(output_file: Path) ->
 
 def test_list_deprecations(capsys: pytest.CaptureFixture[str]) -> None:
     """List registered deprecations without requiring an input schema."""
-    run_main_with_args(
-        ["--list-deprecations"],
-        capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "list_deprecations.txt",
-        assert_no_stderr=True,
-    )
+    run_main_with_args(["--list-deprecations"], capsys=capsys, derived_stdout=True, assert_no_stderr=True)
 
 
 def test_list_deprecations_json(capsys: pytest.CaptureFixture[str]) -> None:
-    """List registered deprecations as JSON."""
-    run_main_with_args(
-        ["--list-deprecations", "json"],
-        capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "list_deprecations_json.txt",
-        assert_no_stderr=True,
-    )
+    run_main_with_args(["--list-deprecations", "json"], capsys=capsys, derived_stdout=True, assert_no_stderr=True)
 
 
-@pytest.mark.parametrize(
-    ("format_", "expected_file"),
-    [
-        ("table", "list_scheduled_deprecations.txt"),
-        ("json", "list_scheduled_deprecations_json.txt"),
-        ("markdown", "list_scheduled_deprecations_markdown.txt"),
-    ],
-)
+@pytest.mark.parametrize("format_", ["table", "json", "markdown"])
 def test_list_scheduled_deprecations(
     format_: str,
-    expected_file: str,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1148,32 +1643,17 @@ def test_list_scheduled_deprecations(
     )
     monkeypatch.setitem(DEPRECATIONS, scheduled.id, scheduled)
 
-    run_main_with_args(
-        ["--list-deprecations", format_],
-        capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / expected_file,
-        assert_no_stderr=True,
-    )
+    run_main_with_args(["--list-deprecations", format_], capsys=capsys, derived_stdout=True, assert_no_stderr=True)
 
 
 def test_list_experimental(capsys: pytest.CaptureFixture[str]) -> None:
     """List registered experimental features without requiring an input schema."""
-    run_main_with_args(
-        ["--list-experimental"],
-        capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "list_experimental.txt",
-        assert_no_stderr=True,
-    )
+    run_main_with_args(["--list-experimental"], capsys=capsys, derived_stdout=True, assert_no_stderr=True)
 
 
 def test_list_experimental_json(capsys: pytest.CaptureFixture[str]) -> None:
     """List registered experimental features as JSON."""
-    run_main_with_args(
-        ["--list-experimental", "json"],
-        capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "list_experimental_json.txt",
-        assert_no_stderr=True,
-    )
+    run_main_with_args(["--list-experimental", "json"], capsys=capsys, derived_stdout=True, assert_no_stderr=True)
 
 
 @pytest.mark.allow_direct_assert
@@ -1195,8 +1675,6 @@ def test_cli_pyproject_ignores_generate_only_options(output_file: Path, tmp_path
         run_main_and_assert(
             input_path=JSON_SCHEMA_DATA_PATH / "force_optional_required.json",
             output_path=output_file,
-            assert_func=assert_file_content,
-            expected_file="jsonschema/cli_pyproject_ignores_generate_only_options.py",
             copy_files=[(DATA_PATH / "config" / "pyproject_generate_only_options.toml", tmp_path / "pyproject.toml")],
         )
 
@@ -1263,7 +1741,7 @@ def test_pyproject_msgspec_derives_constraints_from_final_config(
     with chdir(nested_path):
         run_main_with_args(args)
 
-    assert_file_content(project_path / "model.py", "jsonschema/msgspec_array_length_constraints_use_annotated.py")
+    assert_output((project_path / "model.py").read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_cli_output_model_override_does_not_keep_pyproject_msgspec_defaults(tmp_path: Path) -> None:
@@ -1280,7 +1758,7 @@ def test_cli_output_model_override_does_not_keep_pyproject_msgspec_defaults(tmp_
     with chdir(nested_path):
         run_main_with_args(["--output-model-type", "pydantic_v2.BaseModel"])
 
-    assert_file_content(project_path / "model.py", "pyproject_msgspec_cli_pydantic.py")
+    assert_output((project_path / "model.py").read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.parametrize(
@@ -1304,7 +1782,7 @@ def test_cli_no_use_annotated_clears_only_implicit_field_constraints(config_name
     with chdir(nested_path):
         run_main_with_args(["--no-use-annotated"])
 
-    assert_file_content(project_path / "model.py", "pyproject_msgspec_no_annotated.py")
+    assert_output((project_path / "model.py").read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_cli_relative_output_remains_relative_to_the_invocation_directory(tmp_path: Path) -> None:
@@ -1321,7 +1799,7 @@ def test_cli_relative_output_remains_relative_to_the_invocation_directory(tmp_pa
     with chdir(nested_path):
         run_main_with_args(["--output", "cli-model.py"])
 
-    assert_file_content(nested_path / "cli-model.py", "jsonschema/msgspec_array_length_constraints_use_annotated.py")
+    assert_output((nested_path / "cli-model.py").read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_cli_without_pyproject_keeps_absolute_input_and_output_paths(
@@ -1335,8 +1813,6 @@ def test_cli_without_pyproject_keeps_absolute_input_and_output_paths(
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file="person.py",
     )
 
 
@@ -1415,21 +1891,142 @@ def test_boolean_optional_option_sets_are_pinned() -> None:
 
     assert boolean_optional_dests == snapshot([
         "allow_remote_refs",
+        "untrusted_input",
         "allow_private_network",
+        "read_input_model_dataclass_fields_by_alias",
+        "reuse_every_reached_input_model_type",
+        "keep_typed_input_model_root_python_types",
         "allow_population_by_field_name",
         "collapse_root_models",
+        "collapse_shared_parent_wrappers",
+        "keep_constrained_root_models_in_every_container",
+        "keep_enum_literal_aliases",
+        "keep_reference_null_on_collapsed_root_models",
+        "keep_shared_members_on_collapsed_root_models",
+        "collapse_constrained_root_models_as_annotated",
+        "remove_unused_models_beside_type_overrides",
+        "keep_self_referencing_array_items",
+        "collapse_reuse_models",
+        "use_root_model_any_for_custom_type_path",
+        "singularize_last_word_of_item_names",
+        "disable_timestamp",
+        "keep_false_dataclass_arguments",
+        "tag_msgspec_by_payload_name",
+        "use_msgspec_meta_for_map_keys",
+        "use_msgspec_forbid_unknown_fields",
+        "merge_msgspec_str_like_union_members",
+        "order_bool_before_float_union_members",
+        "reuse_model",
+        "pin_aliases_with_alias_generator",
         "treat_dot_as_module",
         "strict_dotted_module_names",
+        "rename_submodules_hidden_by_classes",
+        "keep_bases_beside_generic_base_class",
+        "keep_bases_of_typed_dicts_listed_before_their_parents",
+        "keep_inherited_dataclass_config",
+        "merge_config_of_generated_bases",
+        "use_schema_description",
+        "use_title_as_name",
+        "infer_union_discriminators",
+        "name_allof_union_members_after_branches",
         "use_standard_primitive_types",
+        "use_str_for_formats_msgspec_cannot_decode",
+        "use_duplicate_name_suffix_for_every_collision",
+        "name_converted_payloads_by_message",
+        "merge_message_trait_headers",
+        "use_single_value_enum_as_const",
+        "read_const_beside_enum",
+        "filter_literal_values",
+        "intersect_allof_keywords",
+        "intersect_combined_schema_keywords",
+        "distribute_allof_over_unions",
+        "distribute_allof_over_object_branches",
+        "intersect_merged_allof_members",
+        "read_allof_parents_as_their_models",
+        "read_allof_parents_in_mro_order",
+        "read_inherited_property_schemas_in_mro_order",
+        "omit_redundant_constraints",
+        "read_length_keywords_by_type",
+        "keep_string_keywords_beside_formats",
+        "read_object_keywords_by_type",
+        "read_msgspec_union_bounds_exactly",
+        "use_site_models_for_constrained_refs",
+        "use_bounds_for_float_const",
+        "use_one_model_per_ref_site",
         "use_annotated",
+        "use_serialize_as_any_for_every_subclass",
+        "use_decimal_in_field_forms",
+        "use_encoded_str_for_constrained_base64",
+        "use_strict_str_for_base64",
+        "merge_shared_variant_tags",
+        "use_unmapped_variant_tag_values",
+        "read_mapping_keys_by_schema_tag_type",
+        "use_root_types_for_mixed_union_map_keys",
         "use_standard_collections",
+        "use_object_type",
+        "use_typed_nullable_map_values",
+        "use_typed_map_values_beside_other_types",
+        "read_unevaluated_properties",
+        "read_kubernetes_extensions",
+        "use_single_dict_for_object_maps",
+        "use_subclass_enum",
         "use_specialized_enum",
+        "keep_enum_member_values",
         "use_union_operator",
+        "use_unique_items_as_set",
+        "use_unique_items_as_set_by_value",
+        "read_set_item_fields_in_class_order",
+        "use_tuple_for_fixed_items",
+        "use_tuple_for_closed_arrays",
         "use_closed_typed_dict",
+        "use_validate_default_for_root_model_type_aliases",
+        "keep_constrained_map_roots_as_classes",
+        "use_plain_alias_for_recursive_models",
+        "read_format_as_annotation",
+        "read_uuid6_uuid7_uuid8_formats",
+        "type_overrides_replace_whole_type",
+        "use_x_python_type_as_written",
+        "use_x_python_import_for_every_ref",
+        "use_bytes_for_content_media_type",
+        "capitalise_numbered_enum_members",
         "snake_case_field",
+        "strict_nullable",
+        "omit_redundant_reference_null",
+        "keep_reference_null_on_merged_models",
+        "keep_defaults_of_inherited_required_fields",
+        "omit_incomplete_model_defaults",
+        "use_default_kwarg",
+        "apply_field_options_to_every_field",
+        "apply_default_values_to_true_properties",
+        "read_nullable_beside_type_list",
+        "keep_null_of_nullable_items",
+        "keep_field_defaults_off_branch_roots",
+        "use_field_description",
+        "use_field_description_example",
+        "use_single_line_docstring",
         "use_frozen_field",
+        "rename_redeclared_fields_hiding_types",
+        "rename_fields_hiding_types_from_type_checkers",
+        "check_pattern_maps_strictly",
         "use_type_checking_imports",
+        "dedupe_request_response_variants",
+        "dedupe_numbered_request_response_variants",
+        "keep_first_character_of_path_keys",
+        "keep_content_parameter_refs",
+        "skip_path_extension_keys",
+        "use_enum_field_as_literal_in_operations",
+        "read_schema_version_per_document",
+        "read_escaped_ref_pointers",
+        "read_dynamic_anchors_in_document_order",
+        "read_ids_with_empty_fragment",
+        "read_refs_in_their_resources",
+        "read_single_allof_refs_in_their_documents",
+        "read_ref_siblings_in_closed_allof_members",
+        "ignore_ref_siblings_by_schema_version",
+        "read_yaml_1_1_numbers_as_text",
+        "read_implied_options_from_merged_values",
         "server_include_request",
+        "client_deep_object_brackets",
     ])
 
 
@@ -1441,6 +2038,10 @@ def test_run_generate_from_config_generate_kwargs_are_pinned() -> None:
         ("config", "cast('Any', generation_config)"),
     ])
     assert _run_generate_from_config_model_copy_updates() == snapshot([
+        (
+            "**",
+            "{GENERATE_FIELD_NAMES[option]: getattr(config, option) for option in GENERATE_FIELD_NAMES}",
+        ),
         ("input_filename", "input_filename"),
         ("output", "output"),
         ("preset", "None"),
@@ -1448,8 +2049,6 @@ def test_run_generate_from_config_generate_kwargs_are_pinned() -> None:
         ("aliases", "aliases"),
         ("serialization_aliases", "serialization_aliases"),
         ("command_line", "command_line"),
-        ("apply_default_values_for_required_fields", "config.use_default"),
-        ("force_optional_for_required_fields", "config.force_optional"),
         ("custom_formatters_kwargs", "custom_formatters_kwargs"),
         ("settings_path", "settings_path"),
         ("validators", "validators"),
@@ -1471,7 +2070,7 @@ def test_generate_call_keyword_source_uses_unparse_fallback() -> None:
 
 
 @pytest.mark.allow_direct_assert
-@pytest.mark.skipif(platform.system() == "Windows", reason="text-mode writes use CRLF on Windows")
+@needs("posix")
 def test_generated_file_line_endings_are_lf_with_single_trailing_newline(output_file: Path) -> None:
     """Generated files use LF line endings and exactly one trailing newline."""
     result = generate(
@@ -1490,12 +2089,10 @@ def test_generated_file_line_endings_are_lf_with_single_trailing_newline(output_
 
 
 def test_space_and_special_characters_dict(output_file: Path) -> None:
-    """Test dict input with space and special characters."""
     run_main_and_assert(
         input_path=PYTHON_DATA_PATH / "space_and_special_characters_dict.py",
         output_path=output_file,
         input_file_type="dict",
-        assert_func=assert_file_content,
     )
 
 
@@ -1506,8 +2103,103 @@ def test_space_and_special_characters_dict_stdin(monkeypatch: pytest.MonkeyPatch
         output_path=output_file,
         monkeypatch=monkeypatch,
         input_file_type="dict",
-        assert_func=assert_file_content,
     )
+
+
+@needs("posix")
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("source", "input_file_type"),
+    [
+        pytest.param(JSON_SCHEMA_DATA_PATH / "simple_string.json", None, id="auto-jsonschema"),
+        pytest.param(JSON_SCHEMA_DATA_PATH / "simple_string.json", "jsonschema", id="jsonschema"),
+        pytest.param(DATA_PATH / "json" / "pet.json", None, id="auto-json"),
+        pytest.param(DATA_PATH / "csv" / "simple.csv", "csv", id="csv"),
+        pytest.param(DATA_PATH / "mcp_tools" / "tools_list.json", "mcp-tools", id="mcp-tools"),
+        pytest.param(DATA_PATH / "xmlschema" / "allof_root_type.xsd", "xmlschema", id="xmlschema"),
+        pytest.param(DATA_PATH / "protobuf" / "common.proto", "protobuf", id="protobuf"),
+    ],
+)
+def test_main_named_pipe_input_is_read_once(
+    source: Path,
+    input_file_type: InputFileTypeLiteral | None,
+    tmp_path: Path,
+    output_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named pipe input is read once, by type detection, conversion and parsing alike, and generates as its file.
+
+    The pipe yields its bytes once, so the second generation of the formatter parity check is left out.
+    """
+    monkeypatch.delenv("DATAMODEL_CODE_GENERATOR_CHECK_BUILTIN_FORMATTER_PARITY", raising=False)
+    pipe = tmp_path / source.name
+    os.mkfifo(pipe)
+    writer = Thread(target=pipe.write_bytes, args=(source.read_bytes(),), daemon=True)
+    writer.start()
+    run_main_and_assert(
+        input_path=pipe,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=["--disable-timestamp"],
+    )
+    writer.join()
+
+
+@needs("posix")
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("input_file_type", [None, "jsonschema"], ids=["auto", "jsonschema"])
+def test_main_named_pipe_input_resolves_references_beside_it(
+    input_file_type: InputFileTypeLiteral | None,
+    tmp_path: Path,
+    output_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A named pipe input resolves its relative references beside the pipe, whether its type is detected or given."""
+    monkeypatch.delenv("DATAMODEL_CODE_GENERATOR_CHECK_BUILTIN_FORMATTER_PARITY", raising=False)
+    schemas = tmp_path / "schemas"
+    schemas.mkdir()
+    shutil.copy(JSON_SCHEMA_DATA_PATH / "external_definitions.json", schemas)
+    pipe = schemas / "external_definitions_root.json"
+    os.mkfifo(pipe)
+    writer = Thread(target=pipe.write_bytes, args=((JSON_SCHEMA_DATA_PATH / pipe.name).read_bytes(),), daemon=True)
+    writer.start()
+    monkeypatch.chdir(tmp_path)
+    run_main_and_assert(
+        input_path=pipe,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=["--disable-timestamp"],
+    )
+    writer.join()
+
+
+@needs("posix")
+@pytest.mark.timeout(30)
+def test_main_named_pipe_csv_input_is_read_up_to_its_first_row(
+    tmp_path: Path, output_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CSV named pipe is read up to its first row, so generation ends while its writer still holds the pipe open."""
+    monkeypatch.delenv("DATAMODEL_CODE_GENERATOR_CHECK_BUILTIN_FORMATTER_PARITY", raising=False)
+    pipe = tmp_path / "simple.csv"
+    os.mkfifo(pipe)
+    generated = Event()
+
+    def write_and_hold() -> None:
+        with pipe.open("wb") as stream:
+            stream.write((DATA_PATH / "csv" / "simple.csv").read_bytes())
+            stream.flush()
+            generated.wait(30)
+
+    writer = Thread(target=write_and_hold, daemon=True)
+    writer.start()
+    run_main_and_assert(
+        input_path=pipe,
+        output_path=output_file,
+        input_file_type="csv",
+        extra_args=["--disable-timestamp"],
+    )
+    generated.set()
+    writer.join()
 
 
 @freeze_time("2024-12-14")
@@ -1521,31 +2213,29 @@ def test_direct_input_dict(tmp_path: Path) -> None:
         output_model_type=DataModelType.PydanticV2BaseModel,
         snake_case_field=True,
     )
-    assert_file_content(output_file)
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.parametrize(
-    ("input_file", "expected_file"),
+    ("input_file"),
     [
-        ("direct_tool.json", "mcp_tools/direct_tool.py"),
-        ("tools_list.json", "mcp_tools/tools_list.py"),
-        ("server_definition.json", "mcp_tools/server_definition.py"),
-        ("schema_tool_definitions.json", "mcp_tools/schema_tool_definitions.py"),
-        ("top_level_list.json", "mcp_tools/top_level_list.py"),
-        ("mcp_servers.json", "mcp_tools/mcp_servers.py"),
-        ("servers_list.json", "mcp_tools/servers_list.py"),
-        ("top_level_tool_definitions.json", "mcp_tools/top_level_tool_definitions.py"),
-        ("definitions_ref.json", "mcp_tools/definitions_ref.py"),
+        ("direct_tool.json"),
+        ("tools_list.json"),
+        ("server_definition.json"),
+        ("schema_tool_definitions.json"),
+        ("top_level_list.json"),
+        ("mcp_servers.json"),
+        ("servers_list.json"),
+        ("top_level_tool_definitions.json"),
+        ("definitions_ref.json"),
     ],
 )
-def test_mcp_tools(input_file: str, expected_file: str, output_file: Path) -> None:
+def test_mcp_tools(input_file: str, output_file: Path) -> None:
     """Generate models from MCP tool schema profiles."""
     run_main_and_assert(
         input_path=DATA_PATH / "mcp_tools" / input_file,
         output_path=output_file,
         input_file_type="mcp-tools",
-        assert_func=assert_file_content,
-        expected_file=expected_file,
     )
 
 
@@ -1556,8 +2246,6 @@ def test_mcp_tools_dangling_local_ref(output_file: Path) -> None:
             input_path=DATA_PATH / "mcp_tools" / "external_ref.json",
             output_path=output_file,
             input_file_type="mcp-tools",
-            assert_func=assert_file_content,
-            expected_file="mcp_tools/external_ref.py",
         )
 
 
@@ -1576,7 +2264,6 @@ def test_mcp_tools_hoisted_definition_references_conversion(input_name: str) -> 
     converted = convert_mcp_tools_to_jsonschema(source)
     assert_output(
         f"{json.dumps(converted, indent=2)}\n",
-        EXPECTED_MAIN_PATH / "mcp_tools" / f"{input_name}.txt",
     )
 
 
@@ -1586,8 +2273,6 @@ def test_mcp_tools_hoisted_definition_references_cli(output_file: Path) -> None:
         input_path=DATA_PATH / "mcp_tools" / "nested_definition_references.json",
         output_path=output_file,
         input_file_type="mcp-tools",
-        assert_func=assert_file_content,
-        expected_file="mcp_tools/nested_definition_references.py",
         extra_args=["--strict-refs", "--disable-timestamp"],
     )
     assert_generated_model_json_validation(
@@ -1606,8 +2291,6 @@ def test_mcp_tools_hoisted_definition_references_api(output_file: Path) -> None:
         input_path=DATA_PATH / "mcp_tools" / "nested_definition_references.json",
         output_path=output_file,
         input_file_type=InputFileType.MCPTools,
-        assert_func=assert_file_content,
-        expected_file="mcp_tools/nested_definition_references.py",
         strict_refs=True,
         disable_timestamp=True,
     )
@@ -1625,14 +2308,11 @@ def test_mcp_tools_hoisted_definition_references_api(output_file: Path) -> None:
 def test_mcp_tools_hoisted_keyword_references(entrypoint: str, output_file: Path) -> None:
     """Keep schemas below keyword-shaped property names when hoisting definitions."""
     input_path = DATA_PATH / "mcp_tools" / "nested_keyword_references.json"
-    expected_file = "mcp_tools/nested_keyword_references.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=input_path,
             output_path=output_file,
             input_file_type="mcp-tools",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             extra_args=["--strict-refs", "--disable-timestamp"],
         )
     else:
@@ -1640,8 +2320,6 @@ def test_mcp_tools_hoisted_keyword_references(entrypoint: str, output_file: Path
             input_path=input_path,
             output_path=output_file,
             input_file_type=InputFileType.MCPTools,
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             strict_refs=True,
             disable_timestamp=True,
         )
@@ -1659,14 +2337,11 @@ def test_mcp_tools_hoisted_keyword_references(entrypoint: str, output_file: Path
 def test_mcp_tools_dynamic_definition_references(entrypoint: str, output_file: Path) -> None:
     """Resolve dynamic pointers to hoisted definitions without dropping their types."""
     input_path = DATA_PATH / "mcp_tools" / "dynamic_definition_references.json"
-    expected_file = "mcp_tools/dynamic_definition_references.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=input_path,
             output_path=output_file,
             input_file_type="mcp-tools",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             extra_args=["--strict-refs", "--disable-timestamp"],
         )
     else:
@@ -1674,8 +2349,6 @@ def test_mcp_tools_dynamic_definition_references(entrypoint: str, output_file: P
             input_path=input_path,
             output_path=output_file,
             input_file_type=InputFileType.MCPTools,
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             strict_refs=True,
             disable_timestamp=True,
         )
@@ -1703,14 +2376,11 @@ def test_mcp_tools_dynamic_definition_references(entrypoint: str, output_file: P
 def test_mcp_tools_referenced_false_definitions(input_name: str, entrypoint: str, output_file: Path) -> None:
     """Keep valid tool inputs usable when an optional or negated definition is false."""
     input_path = DATA_PATH / "mcp_tools" / f"{input_name}.json"
-    expected_file = f"mcp_tools/{input_name}.py"
     if entrypoint == "cli":
         run_main_and_assert(
             input_path=input_path,
             output_path=output_file,
             input_file_type="mcp-tools",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             extra_args=["--disable-timestamp", "--formatters", "builtin"],
             force_exec_validation=True,
         )
@@ -1719,8 +2389,6 @@ def test_mcp_tools_referenced_false_definitions(input_name: str, entrypoint: str
             input_path=input_path,
             output_path=output_file,
             input_file_type=InputFileType.MCPTools,
-            assert_func=assert_file_content,
-            expected_file=expected_file,
             disable_timestamp=True,
             formatters=[Formatter.BUILTIN],
         )
@@ -1743,7 +2411,6 @@ def test_mcp_tools_schema_value_references_conversion(input_name: str) -> None:
         converted = convert_mcp_tools_to_jsonschema(source)
     assert_output(
         f"{json.dumps(converted, indent=2)}\n",
-        EXPECTED_MAIN_PATH / "mcp_tools" / f"{input_name}.txt",
     )
 
 
@@ -1766,8 +2433,6 @@ def test_mcp_tools_schema_value_references_cli(output_file: Path, input_name: st
         input_path=DATA_PATH / "mcp_tools" / f"{input_name}.json",
         output_path=output_file,
         input_file_type="mcp-tools",
-        assert_func=assert_file_content,
-        expected_file=f"mcp_tools/{input_name}.py",
         extra_args=[
             "--strict-refs",
             "--disable-timestamp",
@@ -1802,8 +2467,6 @@ def test_mcp_tools_schema_value_references_api(output_file: Path, input_name: st
         input_path=DATA_PATH / "mcp_tools" / f"{input_name}.json",
         output_path=output_file,
         input_file_type=InputFileType.MCPTools,
-        assert_func=assert_file_content,
-        expected_file=f"mcp_tools/{input_name}.py",
         strict_refs=True,
         disable_timestamp=True,
         **({"formatters": [Formatter.BUILTIN]} if input_name == "schema_value_references" else {}),
@@ -1831,13 +2494,9 @@ def test_mcp_tools_schema_value_references_api(output_file: Path, input_name: st
 
 @pytest.mark.parametrize(argnames="input_kind", argvalues=["mapping", "list", "string"])
 def test_mcp_tools_generate_direct_input(input_kind: str, output_file: Path) -> None:
-    """Generate MCP tool models from direct generate() input values."""
     input_file = "direct_tool.json"
-    expected_file = "mcp_tools/direct_tool.py"
-    match input_kind:
-        case "list":
-            input_file = "top_level_list.json"
-            expected_file = "mcp_tools/top_level_list.py"
+    if input_kind == "list":
+        input_file = "top_level_list.json"
     input_text = (DATA_PATH / "mcp_tools" / input_file).read_text(encoding="utf-8")
     input_: object = json.loads(input_text) if input_kind in {"mapping", "list"} else input_text
 
@@ -1847,7 +2506,7 @@ def test_mcp_tools_generate_direct_input(input_kind: str, output_file: Path) -> 
         input_filename=input_file,
         output=output_file,
     )
-    assert_file_content(output_file, expected_file)
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_mcp_tools_url_preserves_relative_ref_context(
@@ -1868,7 +2527,7 @@ def test_mcp_tools_url_preserves_relative_ref_context(
         "--output",
         str(output_file),
     ])
-    assert_file_content(output_file, "mcp_tools/remote_relative_ref.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     assert_httpx_get_kwargs(
         httpx_get_mock,
         expected_urls=[f"{base_url}tools.json", f"{base_url}common.json"],
@@ -1897,9 +2556,12 @@ def test_mcp_tools_invalid(
     output_file: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Reject invalid MCP tool schema profile input through the CLI path."""
+    """Reject invalid MCP tool schema profile input through the CLI path; an empty document needs no fixture."""
+    input_path = DATA_PATH / "mcp_tools" / input_file
+    if input_file == "no_tools.json":
+        (input_path := output_file.parent / input_file).write_text("{}\n", encoding="utf-8")
     run_main_and_assert(
-        input_path=DATA_PATH / "mcp_tools" / input_file,
+        input_path=input_path,
         output_path=output_file,
         input_file_type="mcp-tools",
         expected_exit=Exit.ERROR,
@@ -1911,25 +2573,22 @@ def test_mcp_tools_invalid(
 
 @freeze_time(TIMESTAMP)
 @pytest.mark.parametrize(
-    ("keyword_only", "target_python_version", "expected_file"),
+    ("keyword_only", "target_python_version"),
     [
-        (False, PythonVersion.PY_310, "frozen_dataclasses.py"),
-        (True, PythonVersion.PY_310, "frozen_dataclasses_keyword_only.py"),
+        (False, PythonVersion.PY_310),
+        (True, PythonVersion.PY_310),
     ],
 )
 def test_frozen_dataclasses(
     output_file: Path,
     keyword_only: bool,
     target_python_version: PythonVersion,
-    expected_file: str,
 ) -> None:
     """Test --frozen-dataclasses flag functionality."""
     run_generate_file_and_assert(
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type=InputFileType.JsonSchema,
-        assert_func=assert_file_content,
-        expected_file=expected_file,
         output_model_type=DataModelType.DataclassesDataclass,
         frozen_dataclasses=True,
         keyword_only=keyword_only,
@@ -1951,23 +2610,20 @@ keyword-only arguments.""",
 )
 @freeze_time(TIMESTAMP)
 @pytest.mark.parametrize(
-    ("extra_args", "expected_file"),
+    ("extra_args"),
     [
-        (["--output-model-type", "dataclasses.dataclass", "--frozen-dataclasses"], "frozen_dataclasses.py"),
-        (
-            [
-                "--output-model-type",
-                "dataclasses.dataclass",
-                "--frozen-dataclasses",
-                "--keyword-only",
-                "--target-python-version",
-                "3.10",
-            ],
-            "frozen_dataclasses_keyword_only.py",
-        ),
+        (["--output-model-type", "dataclasses.dataclass", "--frozen-dataclasses"]),
+        [
+            "--output-model-type",
+            "dataclasses.dataclass",
+            "--frozen-dataclasses",
+            "--keyword-only",
+            "--target-python-version",
+            "3.10",
+        ],
     ],
 )
-def test_frozen_dataclasses_command_line(output_file: Path, extra_args: list[str], expected_file: str) -> None:
+def test_frozen_dataclasses_command_line(output_file: Path, extra_args: list[str]) -> None:
     """Generate frozen dataclasses with optional keyword-only fields.
 
     The `--frozen-dataclasses` flag generates dataclass instances that are immutable
@@ -1978,8 +2634,6 @@ def test_frozen_dataclasses_command_line(output_file: Path, extra_args: list[str
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file=expected_file,
         extra_args=extra_args,
     )
 
@@ -1991,8 +2645,6 @@ def test_class_decorators(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type=InputFileType.JsonSchema,
-        assert_func=assert_file_content,
-        expected_file="class_decorators_dataclass.py",
         output_model_type=DataModelType.DataclassesDataclass,
         class_decorators=["@dataclass_json"],
         additional_imports=["dataclasses_json.dataclass_json"],
@@ -2017,7 +2669,7 @@ The `@` prefix is optional and will be added automatically if missing.""",
         "--additional-imports",
         "dataclasses_json.dataclass_json",
     ],
-    golden_output="class_decorators_dataclass.py",
+    golden_output="main_general/class_decorators.py",
     related_options=["--additional-imports", "--output-model-type"],
 )
 @freeze_time(TIMESTAMP)
@@ -2034,8 +2686,6 @@ def test_class_decorators_command_line(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="class_decorators_dataclass.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -2054,8 +2704,6 @@ def test_class_decorators_without_at_prefix(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="class_decorators_dataclass.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -2074,8 +2722,6 @@ def test_class_decorators_with_empty_entries(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="class_decorators_dataclass.py",
         extra_args=[
             "--output-model-type",
             "dataclasses.dataclass",
@@ -2089,12 +2735,70 @@ def test_class_decorators_with_empty_entries(output_file: Path) -> None:
 
 @freeze_time(TIMESTAMP)
 @pytest.mark.parametrize(
-    ("output_model_type", "expected_file"),
+    "class_decorators",
     [
-        ("pydantic_v2.BaseModel", "class_decorators_pydantic_v2_BaseModel.py"),
-        ("pydantic_v2.dataclass", "class_decorators_pydantic_v2_dataclass.py"),
-        ("dataclasses.dataclass", "class_decorators_dataclasses_dataclass.py"),
-        ("msgspec.Struct", "class_decorators_msgspec_Struct.py"),
+        pytest.param("@deprecated('old, use New'),final", id="quoted-comma"),
+        pytest.param(
+            "@dataclass_json(letter_case=LetterCase.CAMEL, undefined=Undefined.EXCLUDE)", id="bracketed-comma"
+        ),
+        pytest.param("@final  # it's final,@deprecated('old')", id="comment"),
+        pytest.param("@deprecated(\n    'old',  # not, a split\n),final", id="comment-in-brackets"),
+        pytest.param("@deprecated(\n    'old',  # see (New\n),final", id="bracket-in-comment-in-brackets"),
+        pytest.param("@deprecated(\n    'old',  # don't\n),deprecated('a, b')", id="quote-in-comment-in-brackets"),
+        pytest.param('@deprecated("""old, "use" (New)"""),final', id="triple-quoted"),
+    ],
+)
+def test_class_decorators_comma_inside_arguments(output_file: Path, class_decorators: str) -> None:
+    """Test --class-decorators keeps a comma inside the arguments of a decorator in that decorator."""
+    run_main_and_assert(
+        input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            "dataclasses.dataclass",
+            "--class-decorators",
+            class_decorators,
+            "--additional-imports",
+            (
+                "typing.final, typing_extensions.deprecated,dataclasses_json.dataclass_json,"
+                "dataclasses_json.LetterCase,dataclasses_json.Undefined"
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "class_decorators",
+    [
+        pytest.param("@deprecated('old" + "\\" * 48 + ",final", id="unterminated-quote"),
+        pytest.param("@deprecated('old', (New,final", id="unclosed-bracket"),
+        pytest.param("@final),@deprecated('old')", id="unmatched-bracket"),
+    ],
+)
+def test_class_decorators_rejects_open_text(
+    output_file: Path, capsys: pytest.CaptureFixture[str], class_decorators: str
+) -> None:
+    """Reject --class-decorators text that leaves a bracket or string of a decorator open, without writing output."""
+    run_main_and_assert(
+        input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=["--output-model-type", "dataclasses.dataclass", "--class-decorators", class_decorators],
+        expected_exit=Exit.ERROR,
+        output_should_not_exist=True,
+    )
+    assert_output(capsys.readouterr().err)
+
+
+@freeze_time(TIMESTAMP)
+@pytest.mark.parametrize(
+    ("output_model_type"),
+    [
+        ("pydantic_v2.BaseModel"),
+        ("pydantic_v2.dataclass"),
+        ("dataclasses.dataclass"),
+        ("msgspec.Struct"),
         # Note: TypedDict is excluded because its template doesn't support decorators
     ],
     ids=[
@@ -2104,14 +2808,12 @@ def test_class_decorators_with_empty_entries(output_file: Path) -> None:
         "msgspec",
     ],
 )
-def test_class_decorators_all_output_types(output_file: Path, output_model_type: str, expected_file: str) -> None:
+def test_class_decorators_all_output_types(output_file: Path, output_model_type: str) -> None:
     """Test --class-decorators works with all output model types that support decorators."""
     run_main_and_assert(
         input_path=DATA_PATH / "jsonschema" / "simple_frozen_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file=expected_file,
         extra_args=[
             "--output-model-type",
             output_model_type,
@@ -2135,7 +2837,7 @@ def test_use_attribute_docstrings(tmp_path: Path) -> None:
         use_field_description=True,
         use_attribute_docstrings=True,
     )
-    assert_file_content(output_file)
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @freeze_time(TIMESTAMP)
@@ -2169,8 +2871,6 @@ def test_use_attribute_docstrings_command_line(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "use_attribute_docstrings_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="use_attribute_docstrings.py",
         extra_args=[
             "--output-model-type",
             "pydantic_v2.BaseModel",
@@ -2253,6 +2953,24 @@ def test_filename_with_various_control_characters(tmp_path: Path) -> None:
         compile(generated_content, str(output_path), "exec")
 
 
+@pytest.mark.parametrize("enable_command_header", [False, True], ids=["filename", "command"])
+def test_header_replaces_lone_surrogate_of_file_name(tmp_path: Path, *, enable_command_header: bool) -> None:
+    r"""Write a file name that is no valid UTF-8 in the header with U+FFFD for the bad byte (#6307).
+
+    The name of such a file holds a surrogate escape (``\udcff`` for the byte ``0xff``), which a UTF-8 file cannot
+    hold, so writing the output failed; the command header holds the name too.
+    """
+    run_generate_and_assert(
+        input_='{"type": "object", "properties": {"a": {"type": "string"}}}',
+        input_filename="bad\udcff.json",
+        input_file_type=InputFileType.JsonSchema,
+        output=tmp_path / "output.py",
+        disable_timestamp=True,
+        enable_command_header=enable_command_header,
+        command_line="datamodel-codegen --input 'bad\udcff.json'",
+    )
+
+
 def test_generate_with_nonexistent_file(tmp_path: Path) -> None:
     """Test that generating from a nonexistent file raises an error."""
     nonexistent_file = tmp_path / "nonexistent.json"
@@ -2279,7 +2997,6 @@ def test_generate_with_invalid_file_format(tmp_path: Path) -> None:
 
 
 def test_schema_parse_error_includes_path(tmp_path: Path) -> None:
-    """Test that schema parse errors include the schema path context."""
     invalid_schema = tmp_path / "invalid_schema.json"
     invalid_schema.write_text("""{
         "type": "object",
@@ -2300,7 +3017,6 @@ def test_schema_parse_error_includes_path(tmp_path: Path) -> None:
 
 
 def test_schema_parse_error_includes_nested_path(tmp_path: Path) -> None:
-    """Test that schema parse errors include nested schema path context."""
     invalid_schema = tmp_path / "invalid_nested_schema.json"
     invalid_schema.write_text("""{
         "$defs": {
@@ -2330,7 +3046,6 @@ def test_schema_parse_error_includes_nested_path(tmp_path: Path) -> None:
 
 @pytest.mark.allow_direct_assert
 def test_schema_parse_error_original_error(tmp_path: Path) -> None:
-    """Test that SchemaParseError preserves the original error."""
     invalid_schema = tmp_path / "invalid_schema.json"
     invalid_schema.write_text("""{
         "type": "integer",
@@ -2350,7 +3065,6 @@ def test_schema_parse_error_original_error(tmp_path: Path) -> None:
 
 @pytest.mark.allow_direct_assert
 def test_schema_parse_error_without_path() -> None:
-    """Test SchemaParseError message formatting without path."""
     error = SchemaParseError("Test error message")
     assert error.message == "Test error message"
     assert error.path == []
@@ -2358,7 +3072,6 @@ def test_schema_parse_error_without_path() -> None:
 
 
 def test_generate_cli_command_with_no_use_specialized_enum(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Test --generate-cli-command with use-specialized-enum = false."""
     pyproject_toml = """
 [tool.datamodel-codegen]
 input = "schema.yaml"
@@ -2367,11 +3080,7 @@ use-specialized-enum = false
     (tmp_path / "pyproject.toml").write_text(pyproject_toml)
 
     with chdir(tmp_path):
-        run_main_with_args(
-            ["--generate-cli-command"],
-            capsys=capsys,
-            expected_stdout_path=EXPECTED_MAIN_PATH / "generate_cli_command" / "no_use_specialized_enum.txt",
-        )
+        run_main_with_args(["--generate-cli-command"], capsys=capsys, derived_stdout=True)
 
 
 def test_generate_cli_command_with_false_boolean(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2379,20 +3088,15 @@ def test_generate_cli_command_with_false_boolean(tmp_path: Path, capsys: pytest.
     pyproject_toml = """
 [tool.datamodel-codegen]
 input = "schema.yaml"
-reuse-model = false
+use-exact-imports = false
 """
     (tmp_path / "pyproject.toml").write_text(pyproject_toml)
 
     with chdir(tmp_path):
-        run_main_with_args(
-            ["--generate-cli-command"],
-            capsys=capsys,
-            expected_stdout_path=EXPECTED_MAIN_PATH / "generate_cli_command" / "regular_false_boolean.txt",
-        )
+        run_main_with_args(["--generate-cli-command"], capsys=capsys, derived_stdout=True)
 
 
 def test_generate_cli_command_with_true_boolean(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Test --generate-cli-command with boolean set to true."""
     pyproject_toml = """
 [tool.datamodel-codegen]
 input = "schema.yaml"
@@ -2401,15 +3105,10 @@ snake-case-field = true
     (tmp_path / "pyproject.toml").write_text(pyproject_toml)
 
     with chdir(tmp_path):
-        run_main_with_args(
-            ["--generate-cli-command"],
-            capsys=capsys,
-            expected_stdout_path=EXPECTED_MAIN_PATH / "generate_cli_command" / "true_boolean.txt",
-        )
+        run_main_with_args(["--generate-cli-command"], capsys=capsys, derived_stdout=True)
 
 
 def test_generate_cli_command_with_list_option(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Test --generate-cli-command with list option."""
     pyproject_toml = """
 [tool.datamodel-codegen]
 input = "schema.yaml"
@@ -2418,11 +3117,7 @@ strict-types = ["str", "int"]
     (tmp_path / "pyproject.toml").write_text(pyproject_toml)
 
     with chdir(tmp_path):
-        run_main_with_args(
-            ["--generate-cli-command"],
-            capsys=capsys,
-            expected_stdout_path=EXPECTED_MAIN_PATH / "generate_cli_command" / "list_option.txt",
-        )
+        run_main_with_args(["--generate-cli-command"], capsys=capsys, derived_stdout=True)
 
 
 def test_generate_pyproject_config_json_mapping_option_preserves_value(capsys: pytest.CaptureFixture[str]) -> None:
@@ -2434,7 +3129,7 @@ def test_generate_pyproject_config_json_mapping_option_preserves_value(capsys: p
             (DATA_PATH / "config" / "base_class_map.json").read_text(encoding="utf-8"),
         ],
         capsys=capsys,
-        expected_stdout_path=EXPECTED_MAIN_PATH / "generate_pyproject_config" / "json_mapping_option.txt",
+        derived_stdout=True,
         assert_no_stderr=True,
     )
 
@@ -2448,8 +3143,7 @@ def test_generate_pyproject_config_json_mapping_option_preserves_value(capsys: p
     ],
 )
 def test_dataclass_arguments_valid(json_str: str, expected: dict) -> None:
-    """Test that valid JSON is parsed correctly."""
-    assert _dataclass_arguments(json_str) == expected
+    assert arg_parser.parse_args(["--dataclass-arguments", json_str]).dataclass_arguments == expected
 
 
 @pytest.mark.parametrize(
@@ -2463,10 +3157,14 @@ def test_dataclass_arguments_valid(json_str: str, expected: dict) -> None:
         ('{"frozen": "not_bool"}', "Expected bool for 'frozen', got str"),
     ],
 )
-def test_dataclass_arguments_invalid(json_str: str, match: str) -> None:
-    """Test that invalid input raises ArgumentTypeError."""
-    with pytest.raises(ArgumentTypeError, match=match):
-        _dataclass_arguments(json_str)
+def test_dataclass_arguments_invalid(json_str: str, match: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """Test that invalid input is refused as an invalid value of the option."""
+    run_main_with_system_exit(
+        ["--dataclass-arguments", json_str],
+        expected_code=2,
+        capsys=capsys,
+        expected_stderr_contains=f"argument --dataclass-arguments: {match}",
+    )
 
 
 @pytest.mark.cli_doc(
@@ -2496,7 +3194,6 @@ def test_import_overrides(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "datetime.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--output-model-type",
             "typing.TypedDict",
@@ -2517,8 +3214,6 @@ def test_generate_import_overrides(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "datetime.json",
         output_path=output_file,
         input_file_type=InputFileType.JsonSchema,
-        assert_func=assert_file_content,
-        expected_file="import_overrides.py",
         output_model_type=DataModelType.TypingTypedDict,
         target_python_version=PythonVersion.PY_310,
         import_overrides={
@@ -2535,7 +3230,6 @@ def test_import_overrides_preserve_alias(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "person.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--use-generic-base-class",
             "--allow-population-by-field-name",
@@ -2546,14 +3240,704 @@ def test_import_overrides_preserve_alias(output_file: Path) -> None:
 
 
 @freeze_time(TIMESTAMP)
+def test_import_overrides_on_a_target_without_shared_imports(output_file: Path) -> None:
+    """Route generated typing imports through a compatibility module when no module shares a future import."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "datetime.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            "typing.TypedDict",
+            "--target-python-version",
+            "3.14",
+            "--import-overrides",
+            '{"TypedDict": "my_project.typing_compat", "NotRequired": "my_project.typing_compat"}',
+            "--formatters",
+            "builtin",
+        ],
+        skip_code_validation=True,
+    )
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_module_imports_written_outside_the_import_ledger(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A custom ``_process_single_module`` that appends to the module's imports itself bypasses the import ledger.
+
+    The check (`1`, as the test suite sets it) raises when the module's import text is written; `report:<path>`
+    appends a JSON line and goes on; with the check off (`0`) the import is counted once more and the output reads the
+    same.
+    """
+    from datamodel_code_generator.imports import Import
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class DirectImportWriter(JsonSchemaParser):
+        def _process_single_module(self, *args: Any, **kwargs: Any) -> Any:
+            context = super()._process_single_module(*args, **kwargs)
+            context.imports.append(Import.from_full_path("pydantic.BaseModel"))
+            return context
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_MODULE_IMPORTS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = DirectImportWriter(JSON_SCHEMA_DATA_PATH / "person.json", formatters=[Formatter.BUILTIN])
+    if flag == "check":
+        with pytest.raises(CheckFailure, match=f"^{CHECK_MODULE_IMPORTS_ENV}: imports of .+ differ from the replay of"):
+            parser.parse()
+        return
+    assert_output(str(parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+def test_models_named_outside_the_import_plan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A custom ``_process_single_module`` that changes a module after its imports were made departs from its plan.
+
+    In ``required.py``, whose ``Model`` imports the other module's ``Model`` as its base class, one field is typed by
+    that model (no import binds the module the field form names), one by a reference to a model no module writes
+    (written by its own name, as the plan writes it), and the base class is written under another name, so the
+    import of its binding is dropped as unused. An import of the model that the second field names is added to the
+    module, which the plan does not hold. With `report:<path>`, the check appends the differences and how many model
+    names of each module it compared.
+    """
+    from datamodel_code_generator.imports import Import
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+    from datamodel_code_generator.reference import Reference
+    from datamodel_code_generator.types import DataType
+
+    class LateRetypingParser(JsonSchemaParser):
+        def _process_single_module(self, *args: Any, **kwargs: Any) -> Any:
+            context = super()._process_single_module(*args, **kwargs)
+            if context.module == ("required.py",):
+                model = context.models[0]
+                imported = next(other for other in self.results if other is not model and other.class_name == "Model")
+                typed_by_import, typed_by_nothing = model.fields
+                self.generation_store.replace_field_type(typed_by_import, DataType(reference=imported.reference))
+                self.generation_store.replace_field_type(
+                    typed_by_nothing, DataType(reference=Reference(path="#/Nowhere", name="Nowhere"))
+                )
+                model.base_classes[0].alias = "Renamed"
+                ledger = self._import_ledger
+                ledger.append(
+                    context.imports,
+                    Import(from_=".referenced", import_="Nowhere", reference_path="#/Nowhere"),
+                    ledger.entries(context.imports)[0].producer,
+                )
+            return context
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_MODULE_IMPORTS_ENV, f"report:{report_path}")
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    LateRetypingParser(JSON_SCHEMA_DATA_PATH / "require_referenced_field", formatters=[Formatter.BUILTIN]).parse()
+    assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.parametrize("flag", ["check", "report"])
+def test_render_plan_that_drops_a_declared_item(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str) -> None:
+    """A field whose ``Field()`` arguments lose a declared item without a reason fails its render plan's accounting.
+
+    The check (`1`, as the test suite sets it) raises when render preparation freezes the plan; `report:<path>`
+    appends a JSON line and goes on, and the output reads as the field writes it.
+    """
+    from datamodel_code_generator.model.pydantic_v2 import DataModelField
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class SilentlyDroppedDescription(DataModelField):
+        def _process_field_arguments(self, args: Any) -> None:
+            super()._process_field_arguments(args)
+            args.take("description")
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_RENDER_PLANS_ENV, {"check": "1", "report": f"report:{report_path}"}[flag])
+    parser = JsonSchemaParser(
+        JSON_SCHEMA_DATA_PATH / "person.json",
+        data_model_field_type=SilentlyDroppedDescription,
+        formatters=[Formatter.BUILTIN],
+    )
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=f"^{CHECK_RENDER_PLANS_ENV}: the render plan of Person.firstName leaves"
+        ):
+            parser.parse()
+        return
+    assert_output(str(parser.parse()))
+    assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+_NESTED_OPTIONAL_MODEL = (
+    '{"title": "Holder", "type": "object", "properties": {"pet": {"$ref": "#/definitions/Pet"}},'
+    ' "definitions": {"Pet": {"type": "object", "properties": {"name": {"type": "string"}}}}}'
+)
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_template_assignment_check_reports_a_line_the_facts_do_not_bind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A field class that strips every ``None`` default makes the dataclass template write a default Python drops.
+
+    The template reads ``--strip-default-none`` itself and writes ``= None``; the row reads the field's
+    ``should_strip_default_none`` and decides that the class body binds nothing. The check (`1`, as the test suite
+    sets it) raises when the model renders; `report:<path>` appends a JSON line per field and goes on; `0` writes the
+    lines as the template does.
+    """
+    from datamodel_code_generator.model.dataclass import DataClass, DataModelField
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class StripsEveryNone(DataModelField):
+        def should_strip_default_none(self, *, keep_optional: bool = False) -> bool:
+            return self.default is None or super().should_strip_default_none(keep_optional=keep_optional)
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(
+        CHECK_TEMPLATE_ASSIGNMENTS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag]
+    )
+    parser = JsonSchemaParser(
+        JSON_SCHEMA_DATA_PATH / "person.json",
+        data_model_type=DataClass,
+        data_model_field_type=StripsEveryNone,
+        formatters=[Formatter.BUILTIN],
+    )
+    if flag == "check":
+        with pytest.raises(CheckFailure) as raised:
+            parser.parse()
+        assert_output(f"{raised.value}\n")
+        return
+    output = str(parser.parse())
+    assert_output(output + (report_path.read_text(encoding="utf-8") if flag == "report" else ""))
+
+
+def test_template_assignment_check_records_the_legacy_annotated_factory_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Under ``--use-annotated``, a nested model's default factory goes into ``Annotated`` and its line has no value.
+
+    The model row still counts the default as an assignment, the shape row ``legacy-annotated-factory-binds`` of
+    ``tests/checks/template_assignments.py`` names: a report file records it, the check never raises for it, and this
+    output changes when the row decides the line the template writes.
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_TEMPLATE_ASSIGNMENTS_ENV, f"report:{report_path}")
+    output = JsonSchemaParser(
+        _NESTED_OPTIONAL_MODEL,
+        use_annotated=True,
+        field_constraints=True,
+        use_default_factory_for_optional_nested_models=True,
+        formatters=[Formatter.BUILTIN],
+    ).parse()
+    assert_output(f"{output}{report_path.read_text(encoding='utf-8')}")
+
+
+_EVERY_FIELD_LINE_SCHEMA = (
+    '{"title": "Holder", "type": "object", "properties": {"kind": {"$ref": "#/definitions/Kind"},'
+    ' "tags": {"$ref": "#/definitions/Tags"}, "count": {"type": "integer", "default": 3}, "name": {"type": "string"}},'
+    ' "required": ["name"], "definitions": {"Kind": {"type": "string", "enum": ["a", "b"]},'
+    ' "Tags": {"type": "array", "items": {"type": "string"}}}}'
+)
+
+
+@pytest.mark.allow_direct_assert("a scope gate fails on its own, never through a stored output a fix run accepts")
+@pytest.mark.value_checks
+@pytest.mark.parametrize("output_model_type", list(DataModelType), ids=lambda model_type: model_type.value)
+def test_template_assignment_check_compares_every_field_line(
+    monkeypatch: pytest.MonkeyPatch, output_model_type: DataModelType
+) -> None:
+    """Every class-scope field line of every built-in output model type, enums and root models too, is compared.
+
+    A built-in model class whose template writes field lines that the check does not compare, by its scope or by the
+    form of its lines, leaves lines of the output uncompared and fails this test.
+    """
+    from tests.checks import template_assignments
+
+    facts = template_assignments.assignment_facts
+    compared: set[tuple[str, str]] = set()
+
+    def recorded(
+        model: template_assignments.DataModel, field: template_assignments.DataModelFieldBase
+    ) -> template_assignments.AssignmentFacts:
+        compared.add((model.class_name, template_assignments.line_name(model, field)))
+        return facts(model, field)
+
+    monkeypatch.setattr(template_assignments, "assignment_facts", recorded)
+    output = str(
+        generate(
+            _EVERY_FIELD_LINE_SCHEMA,
+            input_file_type=InputFileType.JsonSchema,
+            output_model_type=output_model_type,
+            formatters=[Formatter.BUILTIN],
+        )
+    )
+    written = {(line.scope.qualname, line.name) for line in template_assignments.field_lines(output) or ()}
+    assert written, output
+    assert written <= compared, f"lines the check does not compare: {sorted(written - compared)}"
+    assert_output(f"{output}\n" + "".join(f"compared {model}.{name}\n" for model, name in sorted(compared)))
+
+
+@pytest.mark.parametrize(
+    "output_model_type",
+    [DataModelType.TypingTypedDict, DataModelType.PydanticV2BaseModel],
+    ids=lambda model_type: model_type.value,
+)
+def test_template_assignment_check_records_the_legacy_typed_dict_and_enum_rows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, output_model_type: DataModelType
+) -> None:
+    """A TypedDict field with a default is written without a value and an enum member with one, unlike their rows.
+
+    The model row counts the defaults of the TypedDict ``Holder`` as assignments and decides that the members of the
+    enum ``Kind`` bind nothing, the shape rows ``legacy-typed-dict-binds`` and ``legacy-enum-member-unbound`` of
+    ``tests/checks/template_assignments.py`` name: a report file records them, the check never raises for them, and
+    this output changes when the row decides the line the template writes.
+    """
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_TEMPLATE_ASSIGNMENTS_ENV, f"report:{report_path}")
+    output = generate(
+        _EVERY_FIELD_LINE_SCHEMA,
+        input_file_type=InputFileType.JsonSchema,
+        output_model_type=output_model_type,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(f"{output}\n{report_path.read_text(encoding='utf-8')}")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_render_plan_of_a_declared_default_factory_of_none(monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
+    """A declared ``default_factory`` of ``None`` is not written and passes the render plan's accounting."""
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.graphql import GraphQLParser
+
+    types = get_data_model_types(DataModelType.PydanticV2BaseModel, PythonVersion.PY_310)
+    monkeypatch.setenv(CHECK_RENDER_PLANS_ENV, "1")
+    schema = "type Inner { x: Int }\ntype Outer { inner: Inner, name: String }\n"
+    parser = GraphQLParser(
+        schema,
+        data_model_type=types.data_model,
+        data_model_root_type=types.root_model,
+        data_model_field_type=types.field_model,
+        data_type_manager_type=types.data_type_manager,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        default_field_extras={"default_factory": None},
+        use_default_factory_for_optional_nested_models=nested,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(str(parser.parse()))
+
+
+def test_msgspec_constraints_on_a_graphql_scalar() -> None:
+    """A field typed by a GraphQL scalar, an alias without a field, keeps its constraints in msgspec ``Meta``."""
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.graphql import GraphQLParser
+
+    types = get_data_model_types(DataModelType.MsgspecStruct, PythonVersion.PY_310)
+    parser = GraphQLParser(
+        "scalar Long\ntype Thing { long: Long, longs: [Long!]! }\n",
+        data_model_type=types.data_model,
+        data_model_root_type=types.root_model,
+        data_model_field_type=types.field_model,
+        data_type_manager_type=types.data_type_manager,
+        data_model_scalar_type=types.scalar_model,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        default_field_extras={"min_length": 1},
+        field_constraints=True,
+        use_annotated=True,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(str(parser.parse()))
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_render_plan_whose_field_changes_after_render_preparation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A field that a pass after render preparation changes writes the change, as 0.86.0 does.
+
+    The check (`1`) raises when the modules are written; `report:<path>` appends a JSON line, and the field's plan is
+    rebuilt when its model renders, with the check off (`0`) too.
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class LateDescription(JsonSchemaParser):
+        def _check_model_inheritance(self, contexts: Any) -> None:
+            super()._check_model_inheritance(contexts)
+            contexts[0].models[0].fields[0].extras["description"] = "Changed after render preparation."
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    monkeypatch.setenv(CHECK_RENDER_PLANS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = LateDescription(JSON_SCHEMA_DATA_PATH / "person.json", formatters=[Formatter.BUILTIN])
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=f"^{CHECK_RENDER_PLANS_ENV}: the render plan frozen for field firstName"
+        ):
+            parser.parse()
+        return
+    assert_output(str(parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_type_expression_whose_field_changes_after_render_preparation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A field type that a pass after render preparation puts in a list writes the list, as 0.86.0 does.
+
+    The check (`1`) raises when the modules are written, as the type expression frozen with the field's plan writes no
+    list; `report:<path>` appends a JSON line, and the output is the same with the check off (`0`).
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class LateList(JsonSchemaParser):
+        def _check_model_inheritance(self, contexts: Any) -> None:
+            super()._check_model_inheritance(contexts)
+            vars(contexts[0].models[0].fields[0].data_type)["is_list"] = True
+
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    monkeypatch.setenv(CHECK_RENDER_PLANS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = LateList(JSON_SCHEMA_DATA_PATH / "person.json", formatters=[Formatter.BUILTIN])
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=f"^{CHECK_RENDER_PLANS_ENV}: the type expression frozen for field firstName"
+        ):
+            parser.parse()
+        return
+    assert_output(str(parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_render_memo_that_an_extension_makes_stale(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str) -> None:
+    """A union that an extension gives a name behind the store still spreads the members it joined before, as 0.86.0.
+
+    The check (`1`) raises where the enclosing union reads them; `report:<path>` appends a JSON line at each read, and
+    the union reads as with the check off (`0`).
+    """
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    class LateUnionAlias(JsonSchemaParser):
+        def _check_model_inheritance(self, contexts: Any) -> None:
+            super()._check_model_inheritance(contexts)
+            inner = contexts[0].models[0].fields[0].data_type.data_types[1]
+            vars(inner)["alias"] = inner.type_hint
+
+    schema = (
+        '{"title": "M", "type": "object", "properties": {"v": {"anyOf": [{"type": "integer"},'
+        ' {"anyOf": [{"type": "string"}, {"type": "boolean"}]}]}}}'
+    )
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    monkeypatch.setenv(CHECK_RENDER_MEMOS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = LateUnionAlias(schema, formatters=[Formatter.BUILTIN])
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=f"^{CHECK_RENDER_MEMOS_ENV}: the union members joined to Union.str, bool. that"
+        ):
+            parser.parse()
+        return
+    assert_output(str(parser.parse()))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.parametrize("flag", ["check", "report", "off"])
+def test_enum_member_index_that_an_extension_makes_stale(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str
+) -> None:
+    """A module processed after an extension changes an enum member's value finds the member by the old one, as 0.86.0.
+
+    The extension writes behind the store. The check (`1`) raises at the lookup; `report:<path>` appends a JSON line,
+    and the output keeps the member, as with the check off (`0`).
+    """
+    from datamodel_code_generator.model.enum import Enum
+
+    class LateMemberValue(OpenAPIParser):
+        def _process_single_module(self, module_: Any, models: Any, *args: Any) -> Any:
+            context = super()._process_single_module(module_, models, *args)
+            if module_ == ("two",):
+                kind = next(model for model in self.results if isinstance(model, Enum))
+                vars(kind.fields[0])["default"] = "'c'"
+            return context
+
+    schema = """
+openapi: 3.0.3
+info: {title: t, version: "1"}
+paths: {}
+components:
+  schemas:
+    shared.Kind: {type: string, enum: [a, b]}
+    one.A: {type: object, properties: {k: {$ref: "#/components/schemas/shared.Kind", default: a}}}
+    two.B: {type: object, properties: {k: {$ref: "#/components/schemas/shared.Kind", default: a}}}
+"""
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    monkeypatch.setenv(CHECK_RENDER_MEMOS_ENV, {"check": "1", "report": f"report:{report_path}", "off": "0"}[flag])
+    parser = LateMemberValue(schema, formatters=[Formatter.BUILTIN], set_default_enum_member=True)
+    if flag == "check":
+        with pytest.raises(
+            CheckFailure, match=f"^{CHECK_RENDER_MEMOS_ENV}: the enum member index of Kind that the memo"
+        ):
+            parser.parse()
+        return
+    output = parser.parse()
+    assert_output("".join(f"# {'/'.join(path)}\n{result.body}" for path, result in sorted(output.items())))
+    if flag == "report":
+        assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+@pytest.mark.value_checks
+@pytest.mark.parametrize(
+    ("input_name", "options"),
+    [
+        pytest.param(
+            "collapse_root_models_name_strategy/two_holders.yaml",
+            {
+                "collapse_root_models": True,
+                "collapse_root_models_name_strategy": CollapseRootModelsNameStrategy.Parent,
+            },
+            id="self-reference",
+        ),
+        pytest.param(
+            "dot_notation_collapse_reuse_models.yaml",
+            {"reuse_model": True, "collapse_reuse_models": True},
+            id="dedup-keys",
+        ),
+    ],
+)
+def test_render_memos_record_the_stale_values_legacy_rows_keep(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, input_name: str, options: dict[str, Any]
+) -> None:
+    """A report file records the stale self references and dedup keys that today's output keeps; they never raise."""
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_RENDER_MEMOS_ENV, f"report:{report_path}")
+    OpenAPIParser(OPEN_API_DATA_PATH / input_name, formatters=[Formatter.BUILTIN], **options).parse()
+    assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+def test_render_memo_report_of_issue_6490_records_the_stale_plan_of_a_cyclic_type(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Issue 6490: a memoized msgspec field plan of a cyclic model differs in ``is_optional`` when computed again.
+
+    The report records the finding and never raises; it changes when 6490 is fixed.
+    """
+    report_path = tmp_path / "checks.jsonl"
+    monkeypatch.setenv(CHECK_RENDER_MEMOS_ENV, f"report:{report_path}")
+    generate(
+        JSON_SCHEMA_DATA_PATH / "type_union_constraints" / "modeled_root.json",
+        output=tmp_path / "model.py",
+        output_model_type=DataModelType.MsgspecStruct,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(report_path.read_text(encoding="utf-8"), name="report")
+
+
+_FIELD_TYPE_SCHEMA = (
+    '{"title": "M", "type": "object", "required": ["a"], "properties": {"a": {"type": "integer"},'
+    ' "b": {"type": "string", "default": "x"}, "c": {"type": "integer"}}}'
+)
+
+
+@pytest.mark.parametrize("override", ["field", "str", "none"])
+def test_dataclass_field_type_imports_follow_its_field(override: str) -> None:
+    """A dataclass field type that overrides ``field`` or ``__str__`` gets ``field`` imported exactly when it writes it.
+
+    A field writing ``field(...)`` for each optional field imports it; one whose ``field`` is None writes its default
+    alone and imports nothing, though the built-in field would write ``field(default_factory=...)``.
+    """
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    types = get_data_model_types(DataModelType.DataclassesDataclass, PythonVersion.PY_311)
+
+    class ReprlessField(types.field_model):
+        @property
+        def field(self) -> str | None:
+            return super().field if self.required else f"field(default={self.represented_default}, repr=False)"
+
+    class ReprlessStr(types.field_model):
+        def __str__(self) -> str:
+            return super().__str__() if self.required else f"field(default={self.represented_default}, repr=False)"
+
+    class PlainDefaults(types.field_model):
+        @property
+        def field(self) -> str | None:
+            return None
+
+    schema = _FIELD_TYPE_SCHEMA
+    if override == "none":
+        schema = '{"title": "M", "type": "object", "properties": {"b": {"type": "array", "default": ["x"]}}}'
+    parser = JsonSchemaParser(
+        schema,
+        data_model_type=types.data_model,
+        data_model_root_type=types.root_model,
+        data_model_field_type={"field": ReprlessField, "str": ReprlessStr, "none": PlainDefaults}[override],
+        data_type_manager_type=types.data_type_manager,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        target_python_version=PythonVersion.PY_311,
+        formatters=[Formatter.BUILTIN],
+    )
+    output = str(parser.parse())
+    assert_output(output)
+    if override != "none":
+        validate_generated_code(output, "<generated>", do_exec=True)
+
+
+@pytest.mark.parametrize("override", ["no-symbol-imports", "field-statement"])
+def test_pydantic_field_type_imports_follow_its_field_statement(override: str) -> None:
+    """A Pydantic field type outside the package imports ``Annotated`` and ``Field`` by ``_has_field_statement()``.
+
+    One whose render plans list no symbol import still imports the ``Field`` it writes; one whose
+    ``_has_field_statement`` is true for every field imports both, though no field writes ``Field()``.
+    """
+    from dataclasses import replace
+
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    types = get_data_model_types(DataModelType.PydanticV2BaseModel, PythonVersion.PY_311)
+
+    class NoSymbolImports(types.field_model):
+        def _build_render_plan(self) -> Any:
+            return replace(super()._build_render_plan(), symbol_imports=())
+
+    class FieldStatement(types.field_model):
+        def _has_field_statement(self) -> bool:
+            return True
+
+    schema = _FIELD_TYPE_SCHEMA
+    if override == "no-symbol-imports":
+        schema = '{"title": "M", "type": "object", "properties": {"b": {"type": "string", "description": "bee"}}}'
+    parser = JsonSchemaParser(
+        schema,
+        data_model_type=types.data_model,
+        data_model_root_type=types.root_model,
+        data_model_field_type={"no-symbol-imports": NoSymbolImports, "field-statement": FieldStatement}[override],
+        data_type_manager_type=types.data_type_manager,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        target_python_version=PythonVersion.PY_311,
+        use_annotated=True,
+        field_constraints=True,
+        formatters=[Formatter.BUILTIN],
+    )
+    output = str(parser.parse())
+    assert_output(output)
+    validate_generated_code(output, "<generated>", do_exec=True)
+
+
+@pytest.mark.parametrize(
+    ("override", "call"),
+    [
+        pytest.param("field", "field(metadata={'x': 1})", id="field-metadata"),
+        pytest.param("field", "field(default=0, metadata={'x': 1})", id="field-default"),
+        pytest.param("str", "field(default=0, metadata={'x': 1})", id="str-default"),
+    ],
+)
+def test_dataclass_field_type_orders_fields_by_what_it_writes(override: str, call: str) -> None:
+    """A dataclass field type that overrides ``field`` or ``__str__`` orders fields by the call it writes, as 0.86.0.
+
+    The required ``a`` writes ``call`` and so follows the required ``b``; with a default before ``b`` the dataclass
+    would raise ``TypeError`` at import.
+    """
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    types = get_data_model_types(DataModelType.DataclassesDataclass, PythonVersion.PY_311)
+
+    class CallField(types.field_model):
+        @property
+        def field(self) -> str | None:
+            return call if self.name == "a" else super().field
+
+    class CallStr(types.field_model):
+        def __str__(self) -> str:
+            return call if self.name == "a" else super().__str__()
+
+    parser = JsonSchemaParser(
+        '{"title": "M", "type": "object", "required": ["a", "b"], "properties": {"a": {"type": "integer"},'
+        ' "b": {"type": "string"}, "c": {"type": "integer", "default": 3}}}',
+        data_model_type=types.data_model,
+        data_model_root_type=types.root_model,
+        data_model_field_type={"field": CallField, "str": CallStr}[override],
+        data_type_manager_type=types.data_type_manager,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        target_python_version=PythonVersion.PY_311,
+        formatters=[Formatter.BUILTIN],
+    )
+    output = str(parser.parse())
+    assert_output(output)
+    validate_generated_code(output, "<generated>", do_exec=True)
+
+
+@pytest.mark.parametrize(
+    ("output_model_type", "check"),
+    [
+        ("pydantic_v2.BaseModel", "1"),
+        ("pydantic_v2.dataclass", "1"),
+        ("dataclasses.dataclass", "1"),
+        ("msgspec.Struct", "1"),
+        ("typing.TypedDict", "1"),
+        ("dataclasses.dataclass", "0"),
+    ],
+)
+def test_model_that_changes_its_fields_in_render(
+    monkeypatch: pytest.MonkeyPatch, output_model_type: str, check: str
+) -> None:
+    """A model whose ``render`` changes its fields before it renders them writes the changed fields, as 0.86.0 does.
+
+    After their plans froze, ``b`` gets another default, ``c`` becomes required, and ``d``'s extras, ``e``'s type and
+    ``f``'s default list change in place. The field's plan is rebuilt when the model renders, and accounted with the
+    render plan check on (`1`) as with it off (`0`). The fact finality check, which reports the change as a write during
+    rendering, is off.
+    """
+    from datamodel_code_generator.model import get_data_model_types
+    from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
+
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    monkeypatch.setenv(CHECK_RENDER_PLANS_ENV, check)
+    types = get_data_model_types(DataModelType(output_model_type), PythonVersion.PY_311)
+
+    class ChangedInRender(types.data_model):
+        def render(self, *, class_name: str | None = None) -> str:
+            for field in self.fields:
+                if field.name == "b":
+                    field.default = "changed"
+                elif field.name == "c":
+                    field.required = True
+                elif field.name == "d":
+                    field.extras["description"] = "Changed in render."
+                elif field.name == "e":
+                    field.data_type.type = "float"
+                elif field.name == "f":
+                    field.default.append("z")
+            return super().render(class_name=class_name)
+
+    parser = JsonSchemaParser(
+        '{"title": "M", "type": "object", "required": ["a"], "properties": {"a": {"type": "integer"},'
+        ' "b": {"type": "array", "items": {"type": "string"}, "default": ["x"]}, "c": {"type": "integer"},'
+        ' "d": {"type": "string", "description": "Declared."}, "e": {"type": "integer"},'
+        ' "f": {"type": "array", "items": {"type": "string"}, "default": ["y"]}}}',
+        data_model_type=ChangedInRender,
+        data_model_root_type=types.root_model,
+        data_model_field_type=types.field_model,
+        data_type_manager_type=types.data_type_manager,
+        dump_resolve_reference_action=types.dump_resolve_reference_action,
+        target_python_version=PythonVersion.PY_311,
+        formatters=[Formatter.BUILTIN],
+    )
+    assert_output(str(parser.parse()))
+
+
+@freeze_time(TIMESTAMP)
 def test_import_overrides_apply_to_additional_imports(output_file: Path) -> None:
     """Override explicitly included imports without rewriting future imports."""
     run_main_and_assert(
         input_path=JSON_SCHEMA_DATA_PATH / "person.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="import_overrides_additional_import.py",
         extra_args=[
             "--additional-imports",
             "typing_extensions.TypeAlias",
@@ -2573,7 +3957,7 @@ def test_generate_config_accepts_additional_imports(output_file: Path) -> None:
         output=output_file,
     )
     generate(JSON_SCHEMA_DATA_PATH / "person.json", config=config)
-    assert_file_content(output_file, "additional_imports_generate_config.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.parametrize(
@@ -2616,6 +4000,147 @@ def test_generate_revalidates_mutated_additional_imports() -> None:
         generate(JSON_SCHEMA_DATA_PATH / "person.json", config=config)
 
 
+@pytest.mark.parametrize(
+    ("template_data", "backend"),
+    [
+        pytest.param(
+            {"Person": {"additional_imports": ["typing.final"]}}, DataModelType.PydanticV2BaseModel, id="entry-list"
+        ),
+        pytest.param(
+            {"Person": {"additional_imports": " typing.final "}}, DataModelType.PydanticV2BaseModel, id="entry-text"
+        ),
+        pytest.param(
+            {"#all#": {"additional_imports": ["typing.final"], "kept": "value"}},
+            DataModelType.PydanticV2BaseModel,
+            id="all-models",
+        ),
+        pytest.param(
+            {"Person": {"additional_imports": ["typing.final"]}}, DataModelType.PydanticV2Dataclass, id="pydantic-dc"
+        ),
+        pytest.param(
+            {"Person": {"additional_imports": ["typing.final"]}}, DataModelType.DataclassesDataclass, id="dataclasses"
+        ),
+        pytest.param({"Person": {"additional_imports": ["typing.final"]}}, DataModelType.MsgspecStruct, id="msgspec"),
+        pytest.param(
+            {"Person": {"additional_imports": ["typing.final"]}}, DataModelType.TypingTypedDict, id="typeddict"
+        ),
+    ],
+)
+def test_generate_reads_additional_imports_of_extra_template_data(
+    template_data: dict[str, dict[str, object]], backend: DataModelType, output_file: Path
+) -> None:
+    """Import what an extra template data entry declares through generate(), as the command line does.
+
+    The run equals one given the imports as ``additional_imports``, and the caller's data keeps its imports.
+    """
+    extra_template_data = defaultdict(dict, json.loads(json.dumps(template_data)))
+    run_generate_file_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+        output_path=output_file,
+        input_file_type=InputFileType.JsonSchema,
+        output_model_type=backend,
+        disable_timestamp=True,
+        extra_template_data=extra_template_data,
+        unchanged_inputs={"extra_template_data": extra_template_data},
+        name="model",
+    )
+    run_generate_file_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+        output_path=output_file,
+        input_file_type=InputFileType.JsonSchema,
+        output_model_type=backend,
+        disable_timestamp=True,
+        additional_imports=["typing.final"],
+        extra_template_data=defaultdict(dict, {key: {} for key in template_data}),
+        name="model",
+    )
+
+
+def test_generate_ignores_extra_template_data_imports_that_name_none(output_file: Path) -> None:
+    """Import nothing for template data entries whose ``additional_imports`` hold no text, as a run without them."""
+    for template_data in ({"Person": {"additional_imports": [" ", 1]}}, None):
+        run_generate_file_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+            output_path=output_file,
+            input_file_type=InputFileType.JsonSchema,
+            disable_timestamp=True,
+            extra_template_data=template_data,
+            name="model",
+        )
+
+
+def test_generate_config_reads_additional_imports_of_extra_template_data(output_file: Path) -> None:
+    """Import the template data's imports after the config's own ``additional_imports``, leaving the config as given."""
+    config = GenerateConfig(
+        input_file_type=InputFileType.JsonSchema,
+        additional_imports=["collections"],
+        extra_template_data={"Person": {"additional_imports": ["typing.final", "typing.final"]}},
+        disable_timestamp=True,
+        formatters=[Formatter.BUILTIN],
+        output=output_file,
+    )
+    with assert_inputs_not_mutated({
+        "additional_imports": config.additional_imports,
+        "extra_template_data": config.extra_template_data,
+    }):
+        generate(JSON_SCHEMA_DATA_PATH / "person.json", config=config)
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
+
+
+def test_generate_rejects_invalid_additional_imports_of_extra_template_data(output_file: Path) -> None:
+    """Reject an import the template data declares like one given as ``additional_imports``."""
+    invalid_import_path = (DATA_PATH / "config" / "additional_imports_invalid.txt").read_text(encoding="utf-8").strip()
+    with pytest.raises(Error, match="additional_imports must be a Python import path composed of identifiers"):
+        generate(
+            JSON_SCHEMA_DATA_PATH / "person.json",
+            input_file_type=InputFileType.JsonSchema,
+            extra_template_data={"Person": {"additional_imports": [invalid_import_path]}},
+            output=output_file,
+        )
+
+
+@pytest.mark.parametrize("with_pyproject_options", [True, False], ids=["pyproject-options", "overrides-only"])
+def test_load_pyproject_config_reads_additional_imports_of_extra_template_data(
+    with_pyproject_options: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generate with the imports of template data given to ``load_pyproject_config`` as overrides."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.datamodel-codegen]\nadditional-imports = ["collections"]\n' if with_pyproject_options else "",
+        encoding="utf-8",
+    )
+    config = load_pyproject_config(
+        tmp_path,
+        overrides={
+            "input_file_type": InputFileType.JsonSchema,
+            "disable_timestamp": True,
+            "formatters": [Formatter.BUILTIN],
+            "output": Path("output.py"),
+            "extra_template_data": {"Person": {"additional_imports": ["typing.final"]}},
+        },
+    )
+    generate(JSON_SCHEMA_DATA_PATH / "person.json", config=config)
+    assert_output((tmp_path / "output.py").read_text(encoding="utf-8"), suffix=".py")
+    assert_output(f"{config.additional_imports}\n{dict(config.extra_template_data or {})}\n", name="loaded")
+
+
+@pytest.mark.parametrize("in_pyproject", [True, False], ids=["pyproject-file", "overrides-only"])
+def test_load_pyproject_config_rejects_invalid_additional_imports_of_extra_template_data(
+    in_pyproject: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject an import the template data declares when the config is loaded, as ``additional_imports`` is."""
+    invalid_import_path = (DATA_PATH / "config" / "additional_imports_invalid.txt").read_text(encoding="utf-8").strip()
+    template_data = {"Person": {"additional_imports": [invalid_import_path]}}
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "template_data.json").write_text(json.dumps(template_data), encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.datamodel-codegen]\nextra-template-data = "template_data.json"\n' if in_pyproject else "",
+        encoding="utf-8",
+    )
+    with pytest.raises(Error, match="additional_imports must be a Python import path composed of identifiers"):
+        load_pyproject_config(tmp_path, overrides=None if in_pyproject else {"extra_template_data": template_data})
+
+
 def test_main_rejects_additional_import_injection(output_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Reject CLI import values that would otherwise escape the generated import block."""
     invalid_import_path = (DATA_PATH / "config" / "additional_imports_invalid.txt").read_text(encoding="utf-8").strip()
@@ -2627,7 +4152,7 @@ def test_main_rejects_additional_import_injection(output_file: Path, capsys: pyt
         expected_exit=Exit.ERROR,
         output_should_not_exist=True,
     )
-    assert_output(capsys.readouterr().err, EXPECTED_MAIN_PATH / "additional_imports_invalid.txt")
+    assert_output(capsys.readouterr().err)
 
 
 def test_main_rejects_additional_import_injection_in_extra_template_data(
@@ -2645,7 +4170,208 @@ def test_main_rejects_additional_import_injection_in_extra_template_data(
         expected_exit=Exit.ERROR,
         output_should_not_exist=True,
     )
-    assert_output(capsys.readouterr().err, EXPECTED_MAIN_PATH / "additional_imports_invalid.txt")
+    assert_output(capsys.readouterr().err)
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "message"),
+    [
+        pytest.param(
+            "--base-class",
+            "mypkg.1x",
+            "base_class must be a Python import path composed of identifiers: 'mypkg.1x'",
+            id="base-class",
+        ),
+        pytest.param(
+            "--base-class-map",
+            '{"Person": ["mypkg.Base", "mypkg.class"]}',
+            "base_class_map must be a Python import path composed of identifiers: 'mypkg.class'",
+            id="base-class-map",
+        ),
+        pytest.param(
+            "--type-overrides",
+            '{"Person.firstName": "mypkg.1x"}',
+            "type_overrides must be a Python import path composed of identifiers: 'mypkg.1x'",
+            id="type-overrides",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@mypkg.1x(letter_case=LetterCase.CAMEL)",
+            "class_decorators must be a Python import path composed of identifiers: 'mypkg.1x'",
+            id="class-decorators",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@mypkg . class  # comment",
+            "class_decorators must be a Python import path composed of identifiers: 'mypkg.class'",
+            id="class-decorators-spaced-dot-comment",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@mypkg.deco if flag else other",
+            "class_decorators must be a Python import path composed of identifiers: 'mypkg.deco if flag else other'",
+            id="class-decorators-expression",
+        ),
+        pytest.param(
+            "--class-decorators",
+            '@mypkg."""deco',
+            'Invalid --class-decorators: \'@mypkg."""deco\' has a bracket or quote without its pair',
+            id="class-decorators-unterminated-string",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@mypkg.deco\n  (flag)",
+            "class_decorators must be a Python import path composed of identifiers: '@mypkg.deco\\n  (flag)'",
+            id="class-decorators-indented-line",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@\nmypkg.deco",
+            "class_decorators must be a Python import path composed of identifiers: '@\\nmypkg.deco'",
+            id="class-decorators-line-break-before-path",
+        ),
+        pytest.param(
+            "--base-class",
+            ".Base",
+            "base_class must be a Python import path composed of identifiers: '.Base'",
+            id="base-class-relative-without-module",
+        ),
+        pytest.param(
+            "--base-class",
+            "...",
+            "base_class must be a Python import path composed of identifiers: '...'",
+            id="base-class-only-dots",
+        ),
+        pytest.param(
+            "--base-class-map",
+            '{"Person": ".mypkg..Base"}',
+            "base_class_map must be a Python import path composed of identifiers: '.mypkg..Base'",
+            id="base-class-map-relative-empty-part",
+        ),
+        pytest.param(
+            "--type-overrides",
+            '{"Person.firstName": "..mypkg.1x"}',
+            "type_overrides must be a Python import path composed of identifiers: '..mypkg.1x'",
+            id="type-overrides-relative-non-identifier",
+        ),
+        pytest.param(
+            "--class-decorators",
+            "@..mypkg.deco",
+            "class_decorators must be a Python import path composed of identifiers: '..mypkg.deco'",
+            id="class-decorators-relative",
+        ),
+        pytest.param(
+            "--additional-imports",
+            "..mypkg.thing",
+            "additional_imports must be a Python import path composed of identifiers: '..mypkg.thing'",
+            id="additional-imports-relative",
+        ),
+    ],
+)
+def test_main_refuses_named_path_with_non_identifier_part(
+    output_file: Path, capsys: pytest.CaptureFixture[str], option: str, value: str, message: str
+) -> None:
+    """Refuse an option that names a Python object by a dotted path with a part that is not an identifier (#6109).
+
+    ``mypkg.1x`` wrote ``from mypkg import 1x`` or ``@mypkg.1x``, which does not parse. A decorator's path is its tokens
+    before the arguments of its call, without comments and the whitespace around a dot; a decorator that does not
+    tokenize there, or that a line break outside its parentheses splits, is refused as a whole. A relative path names a
+    module after its dots (#6224): ``.Base`` wrote ``import Base``, and a decorator or an additional import cannot be
+    relative.
+    """
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[option, value],
+        expected_exit=Exit.ERROR,
+        capsys=capsys,
+        expected_stderr_contains=message,
+        output_should_not_exist=True,
+    )
+
+
+def test_main_refuses_unterminated_class_decorator_of_a_pyproject_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Refuse a pyproject list decorator that does not tokenize: list items are taken as given, not split."""
+    shutil.copy(JSON_SCHEMA_DATA_PATH / "person.json", tmp_path / "person.json")
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.datamodel-codegen]\ninput = "person.json"\nclass-decorators = [\'@mypkg."""deco\']\n', encoding="utf-8"
+    )
+    with chdir(tmp_path):
+        run_main_with_args(
+            [],
+            expected_exit=Exit.ERROR,
+            capsys=capsys,
+            expected_stderr_contains=(
+                'class_decorators must be a Python import path composed of identifiers: \'@mypkg."""deco\''
+            ),
+        )
+
+
+@pytest.mark.parametrize("output_model_type", ["msgspec.Struct", "pydantic_v2.BaseModel"])
+def test_main_relative_base_class_and_type_override_paths(output_dir: Path, output_model_type: str) -> None:
+    """Import a relative ``--base-class``, ``--base-class-map`` and ``--type-overrides`` path as given (#6224).
+
+    Each module writes the relative module after ``from`` as 0.88.0 did, so models generated into a subpackage can
+    inherit a base class of a package above it; spaces around a relative type override are no part of its path.
+    """
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / "dot_notation_inheritance.yaml",
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            "--output-model-type",
+            output_model_type,
+            "--base-class",
+            "...base.BaseClass",
+            "--base-class-map",
+            '{"v0.Properties": ["...base.BaseClass", "..mixins.Hooks"]}',
+            "--type-overrides",
+            '{"Animal.species": " ..types.Species "}',
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_generate_revalidates_mutated_named_paths() -> None:
+    """Refuse a base class path set on a public config after it was validated, as the parser reads it (#6109)."""
+    config = GenerateConfig(input_file_type=InputFileType.JsonSchema)
+    config.base_class = "mypkg.1x"
+    with pytest.raises(Error, match=r"base_class must be a Python import path composed of identifiers: 'mypkg\.1x'"):
+        generate(JSON_SCHEMA_DATA_PATH / "person.json", config=config)
+
+
+def test_main_named_paths_keep_what_follows_a_path(output_file: Path) -> None:
+    """Keep the decorators and type overrides whose text after a path, or around it, is no path (#6109).
+
+    A decorator's path ends at its first bracket after its opening parentheses, so a call, a subscript and parentheses
+    are written as given, and a comment or whitespace around a dot is no part of it; a type override that spells an
+    annotation names no class to import, and an empty base class names none.
+    """
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--class-decorators",
+            (
+                "@(mypkg.deco),mypkg.deco(letter_case=LetterCase.CAMEL),@registry[0].register,"
+                "@deprecated  # comment,@mypkg . decorator"
+            ),
+            "--additional-imports",
+            "mypkg,mypkg.LetterCase,mypkg.deprecated,mypkg.registry",
+            "--type-overrides",
+            '{"Person.firstName": "str | None"}',
+            "--base-class-map",
+            '{"Person": ""}',
+            "--formatters",
+            "builtin",
+        ],
+    )
 
 
 @pytest.mark.cli_doc(
@@ -2661,6 +4387,9 @@ instead of generating them.
 |--------|-------------|
 | `{"ModelName": "package.Type"}` | Model-level: Skip generation; replace field and inheritance refs |
 | `{"Model.field": "package.Type"}` | Scoped: Override only specific field in specific model |
+
+A key that matches no generated model or field is reported in a warning, with the key that would match where there
+is a close one, such as `ItemModel.price` for `Item.price` when the schema's `Item` is written as `ItemModel`.
 
 !!! note "Model-level overrides skip generation"
     When you specify a model-level override (without a dot in the key), the generator will
@@ -2688,11 +4417,251 @@ def test_type_overrides_model_level(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--type-overrides",
             '{"CustomType": "my_app.types.CustomType"}',
         ],
+    )
+
+
+@pytest.mark.parametrize(
+    "output_model_type",
+    ["pydantic_v2.BaseModel", "msgspec.Struct", "dataclasses.dataclass", "typing.TypedDict"],
+)
+def test_type_overrides_model_level_collapse_root_models(output_file: Path, output_model_type: str) -> None:
+    """Replace a root model a model-level override names wherever it is used, also when root models collapse."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_collapsed_root.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            output_model_type,
+            "--type-overrides",
+            '{"Code": "mypkg.Code"}',
+            "--collapse-root-models",
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_type_overrides_model_level_dotted_schema_name(output_dir: Path) -> None:
+    """Replace a schema with a dotted name by its class name, in its module and in the modules that use it."""
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / "type_overrides_dotted_schema_name.yaml",
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            "--type-overrides",
+            '{"Pet": "decimal.Decimal"}',
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+        force_exec_validation=True,
+        runtime_validation_module="b",
+        runtime_validation_model_name="Owner",
+        runtime_validation_data={"pet": "1.5"},
+    )
+
+
+def _class_keyed_options(*class_names: str) -> list[str]:
+    """Return the options read while models are built, each keyed by every class of ``class_names`` and its ``name``."""
+    return [
+        "--base-class-map",
+        json.dumps(dict.fromkeys(class_names, "base.Base")),
+        "--extra-template-data",
+        json.dumps({class_name: {"config": {"frozen": True}} for class_name in class_names}),
+        "--validators",
+        json.dumps({
+            class_name: {"validators": [{"field": "name", "function": "base.check"}]} for class_name in class_names
+        }),
+        "--aliases",
+        json.dumps({f"{class_name}.name": "label" for class_name in class_names}),
+        "--serialization-aliases",
+        json.dumps({f"{class_name}.name": "wire_name" for class_name in class_names}),
+        "--default-values",
+        json.dumps({f"{class_name}.name": "x" for class_name in class_names}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("input_path", "input_file_type", "extra_args"),
+    [
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "field_type_collision_class_keys_builders.json",
+            "jsonschema",
+            [
+                "--field-type-collision-strategy",
+                "rename-type",
+                *_class_keyed_options("Pet", "Dog", "Name", "Pets", "Kind"),
+            ],
+            id="builders-keyed-by-schema-names",
+        ),
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "field_type_collision_class_keys_builders.json",
+            "jsonschema",
+            [
+                "--field-type-collision-strategy",
+                "rename-type",
+                *_class_keyed_options("Pet_1", "Dog_1", "Name_1", "Pets_1", "Kind_1"),
+            ],
+            id="builders-keyed-by-output-names",
+        ),
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "field_type_collision_class_keys.json",
+            "jsonschema",
+            [
+                "--field-type-collision-strategy",
+                "rename-type",
+                *_class_keyed_options("Pet_1"),
+                "--base-class-map",
+                json.dumps({"Pet_1": "base.Output", "Pet": "base.Schema"}),
+                "--aliases",
+                json.dumps({"Pet_1.name": "output_label", "Pet.name": "schema_label"}),
+            ],
+            id="schema-name-key-before-output-name-key",
+        ),
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "field_type_collision_model_name_map.json",
+            "jsonschema",
+            [
+                "--field-type-collision-strategy",
+                "rename-type",
+                "--model-name-map",
+                json.dumps({"Pet": "Cat"}),
+                *_class_keyed_options("Cat_1"),
+            ],
+            id="model-name-map-value-renamed",
+        ),
+        pytest.param(
+            JSON_SCHEMA_DATA_PATH / "collapse_root_models_parent_class_keys.json",
+            "jsonschema",
+            [
+                "--collapse-root-models",
+                "--collapse-root-models-name-strategy",
+                "parent",
+                "--base-class-map",
+                json.dumps({"Wrap": "base.Base"}),
+                "--aliases",
+                json.dumps({"Wrap.name": "label"}),
+            ],
+            id="inner-model-named-after-collapsed-root",
+        ),
+        pytest.param(
+            OPEN_API_DATA_PATH / "field_type_collision_read_write_variant.yaml",
+            "openapi",
+            [
+                "--field-type-collision-strategy",
+                "rename-type",
+                "--read-only-write-only-model-type",
+                "request-response",
+                *_class_keyed_options("PetRequest_1"),
+            ],
+            id="read-write-variant",
+        ),
+        pytest.param(
+            OPEN_API_DATA_PATH / "model_name_map_same_name_documents" / "openapi.yaml",
+            "openapi",
+            _class_keyed_options("PetModel"),
+            id="same-name-documents",
+        ),
+        pytest.param(
+            GRAPHQL_DATA_PATH / "field_type_collision.graphql",
+            "graphql",
+            ["--field-type-collision-strategy", "rename-type", *_class_keyed_options("Pet_1")],
+            id="graphql-type",
+        ),
+        pytest.param(
+            AVRO_DATA_PATH / "field_type_collision.avsc",
+            "avro",
+            ["--field-type-collision-strategy", "rename-type", *_class_keyed_options("Pet_1")],
+            id="avro-record",
+        ),
+    ],
+)
+def test_class_keyed_options_name_renamed_classes(
+    output_file: Path, input_path: Path, input_file_type: str, extra_args: list[str]
+) -> None:
+    """Apply an option keyed by a class name to the class that has the name in the output after a late rename.
+
+    A key of the name a model was built under applies before a key of the name it ends with (#5418).
+    """
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type=input_file_type,
+        extra_args=[
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            *extra_args,
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_class_keyed_options_name_renamed_class_in_module(output_dir: Path) -> None:
+    """Apply a dotted class key to the class a field-type collision renames in its module (#5418)."""
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / "field_type_collision_dotted_module.yaml",
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            "--field-type-collision-strategy",
+            "rename-type",
+            *_class_keyed_options("a.Pet_1"),
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
+def test_class_keyed_options_name_renamed_class_payload(output_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate payloads with the class a field-type collision renames, configured by keys of its output name.
+
+    The type override names the field by the name the alias gives it (#5418).
+    """
+    monkeypatch.syspath_prepend(str(PYTHON_DATA_PATH))
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "field_type_collision_class_keys.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            "pydantic_v2.BaseModel",
+            "--field-type-collision-strategy",
+            "rename-type",
+            "--base-class-map",
+            json.dumps({"Pet_1": "explicit_alias_base.NamespaceBase"}),
+            "--extra-template-data",
+            json.dumps({"Pet_1": {"config": {"frozen": True}}}),
+            "--aliases",
+            json.dumps({"Pet_1.name": "nm"}),
+            "--type-overrides",
+            json.dumps({"Pet_1.nm": "decimal.Decimal"}),
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+        ],
+    )
+    assert_generated_model_json_validation(
+        output_file,
+        module_name="generated_class_keyed_options_renamed_class",
+        model_name="Model",
+        valid_json='{"Pet": {"name": "1.5"}}',
+        invalid_json='{"Pet": {"name": "x"}}',
+        expected_error_type="decimal_parsing",
+        expected_attribute_path=("Pet", "nm"),
+        expected_attribute_value=Decimal("1.5"),
     )
 
 
@@ -2705,8 +4674,6 @@ def test_type_overrides_model_level_from_file(output_file: Path, tmp_path: Path)
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="type_overrides_model_level.py",
         extra_args=[
             "--type-overrides",
             str(mapping_path),
@@ -2722,7 +4689,7 @@ def test_type_overrides_model_level_from_file(output_file: Path, tmp_path: Path)
         "--type-overrides",
         '{"Feature": "geojson_pydantic.Feature", "FeatureCollection": "geojson_pydantic.FeatureCollection"}',
     ],
-    golden_output="main/type_overrides_external_lib.py",
+    golden_output="main/main_general/type_overrides_external_lib.py",
 )
 @freeze_time(TIMESTAMP)
 def test_type_overrides_external_lib(output_file: Path) -> None:
@@ -2731,7 +4698,6 @@ def test_type_overrides_external_lib(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_external_lib.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--type-overrides",
             '{"Feature": "geojson_pydantic.Feature", "FeatureCollection": "geojson_pydantic.FeatureCollection"}',
@@ -2746,7 +4712,6 @@ def test_type_overrides_scoped(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_scoped.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--type-overrides",
             '{"User.address": "my_app.Address"}',
@@ -2755,15 +4720,14 @@ def test_type_overrides_scoped(output_file: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("collapse_args", "expected_file"),
+    ("collapse_args"),
     [
-        pytest.param([], "reuse_type_overrides.py", id="inherit"),
-        pytest.param(["--collapse-reuse-models"], "reuse_type_overrides_collapsed.py", id="collapse"),
+        pytest.param([], id="inherit"),
+        pytest.param(["--collapse-reuse-models"], id="collapse"),
     ],
 )
 def test_type_overrides_preserved_during_module_reuse(
     collapse_args: list[str],
-    expected_file: str,
     output_file: Path,
 ) -> None:
     """Keep scoped and model-level overrides outside module reuse optimizations."""
@@ -2771,8 +4735,6 @@ def test_type_overrides_preserved_during_module_reuse(
         input_path=JSON_SCHEMA_DATA_PATH / "reuse_type_overrides.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file=expected_file,
         extra_args=[
             "--output-model-type",
             "pydantic_v2.BaseModel",
@@ -2795,7 +4757,6 @@ def test_type_overrides_nested_types(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_nested.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
         extra_args=[
             "--type-overrides",
             '{"Tag": "my_app.Tag"}',
@@ -2829,8 +4790,6 @@ def test_type_overrides_model_level_base_class(
             input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_base_class.json",
             output_path=output_file,
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file="type_overrides_base_class.py",
             extra_args=[
                 "--output-model-type",
                 "pydantic_v2.BaseModel",
@@ -2847,6 +4806,75 @@ def test_type_overrides_model_level_base_class(
             sys.modules.pop(module_name, None)
 
 
+@pytest.mark.parametrize("value", ["typing.Literal[1.5]", "str | None", "list[int]", "None"])
+def test_type_overrides_model_level_base_class_refuses_annotation(
+    output_file: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """Refuse a model-level override that replaces a base class with an annotation that is no class.
+
+    Up to 0.88.0 the annotation was written as the base, such as ``class Child(Literal[1.5]):``, and the module failed
+    to import.
+    """
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_base_class.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        expected_exit=Exit.ERROR,
+        file_should_not_exist=output_file,
+        capsys=capsys,
+        expected_stderr_contains=f"--type-overrides 'Base': {value!r} is no class, so it cannot replace Base as a base",
+        extra_args=["--type-overrides", json.dumps({"Base": value}), "--formatters", "builtin"],
+    )
+
+
+def test_type_overrides_model_level_base_class_takes_bare_class_name(output_file: Path) -> None:
+    """Replace a base class with a bare class name, such as ``Decimal``, as with its class path ``decimal.Decimal``."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_base_class.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            "dataclasses.dataclass",
+            "--type-overrides",
+            json.dumps({"Base": "Decimal"}),
+            "--formatters",
+            "builtin",
+            "--disable-timestamp",
+        ],
+        force_exec_validation=True,
+    )
+
+
+@pytest.mark.parametrize("value", ["Any", "typing.Any"])
+def test_type_overrides_model_level_base_class_refuses_any_before_python_311(
+    output_file: Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """Refuse ``typing.Any`` as a base class for a target before Python 3.11, which cannot subclass it.
+
+    Up to 0.88.0 ``class Child(Any):`` was written, and the module failed to import before Python 3.11.
+    """
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_base_class.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        expected_exit=Exit.ERROR,
+        file_should_not_exist=output_file,
+        capsys=capsys,
+        expected_stderr_contains=(
+            f"--type-overrides 'Base': {value!r} is no class before Python 3.11, so it cannot replace Base as a base"
+        ),
+        extra_args=[
+            "--type-overrides",
+            json.dumps({"Base": value}),
+            "--target-python-version",
+            "3.10",
+            "--formatters",
+            "builtin",
+        ],
+    )
+
+
 @freeze_time(TIMESTAMP)
 def test_type_overrides_model_level_dict_key(output_file: Path) -> None:
     """Test model-level --type-overrides replaces dict key references."""
@@ -2854,13 +4882,140 @@ def test_type_overrides_model_level_dict_key(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_dict_key.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="type_overrides_dict_key.py",
         extra_args=[
             "--output-model-type",
             "pydantic_v2.BaseModel",
             "--type-overrides",
             '{"Key": "my_app.keys.Key"}',
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("target_python_version"),
+    [
+        pytest.param("3.10", id="python-3.10"),
+        pytest.param("3.12", id="python-3.12"),
+    ],
+)
+def test_type_overrides_for_target(output_file: Path, target_python_version: str) -> None:
+    """Import a typing name newer than the target from its backport, leaving overrides no model uses unchecked.
+
+    The overrides no model uses are reported as keys that matched nothing.
+    """
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        run_main_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "type_overrides_target.json",
+            output_path=output_file,
+            input_file_type="jsonschema",
+            extra_args=[
+                "--output-model-type",
+                "typing.TypedDict",
+                "--target-python-version",
+                target_python_version,
+                "--formatters",
+                "builtin",
+                "--disable-timestamp",
+                "--type-overrides",
+                json.dumps({
+                    "Model.c": "typing.LiteralString",
+                    "D": "collections.abc.Buffer",
+                    "Missing": "pathlib.types.PathInfo",
+                    "Model.missing": "enum.StrEnum",
+                }),
+            ],
+            force_exec_validation=tuple(map(int, target_python_version.split("."))) <= sys.version_info[:2],
+        )
+    assert_warnings_contain(
+        recorded, "--type-overrides: 2 keys matched no generated model or field: 'Missing', 'Model.missing'"
+    )
+
+
+def test_type_overrides_replace_custom_type_path_unavailable_for_target(output_file: Path) -> None:
+    """Leave a customTypePath the target lacks unchecked when overrides replace every type that would import it."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "custom_type_path_overridden.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--output-model-type",
+            "typing.TypedDict",
+            "--target-python-version",
+            "3.10",
+            "--formatters",
+            "builtin",
+            "--disable-timestamp",
+            "--type-overrides",
+            json.dumps({"Model.kind": "decimal.Decimal", "A": "uuid.UUID"}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("fixture_name", "target_python_version", "type_overrides", "expected_error"),
+    [
+        pytest.param(
+            "type_overrides_target.json",
+            "3.10",
+            {"Model.c": "enum.StrEnum"},
+            "enum.StrEnum is unavailable for target Python 3.10",
+            id="scoped",
+        ),
+        pytest.param(
+            "type_overrides_target.json",
+            "3.13",
+            {"D": "pathlib.types.PathInfo"},
+            "pathlib.types.PathInfo is unavailable for target Python 3.13",
+            id="model-level",
+        ),
+        pytest.param(
+            "type_overrides_target.json",
+            "3.14",
+            {"Model.c": "builtins.frozendict"},
+            "builtins.frozendict is unavailable for target Python 3.14",
+            id="builtin",
+        ),
+        pytest.param(
+            "type_overrides_target.json",
+            "3.15",
+            {"Model.c": "pathlib.DirEntryInfo"},
+            "pathlib.DirEntryInfo is unavailable for target Python 3.15",
+            id="removed",
+        ),
+        pytest.param(
+            "custom_type_path_overridden.json",
+            "3.10",
+            {"Model.kind": "mylib.Kind"},
+            "enum.StrEnum is unavailable for target Python 3.10",
+            id="custom-type-path-left",
+        ),
+    ],
+)
+def test_type_overrides_reject_types_unavailable_for_target(
+    output_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    fixture_name: str,
+    target_python_version: str,
+    type_overrides: dict[str, str],
+    expected_error: str,
+) -> None:
+    """Reject output that imports a standard-library type introduced after or removed by the target."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / fixture_name,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        expected_exit=Exit.ERROR,
+        output_should_not_exist=True,
+        capsys=capsys,
+        expected_stderr_contains=expected_error,
+        extra_args=[
+            "--target-python-version",
+            target_python_version,
+            "--formatters",
+            "builtin",
+            "--type-overrides",
+            json.dumps(type_overrides),
         ],
     )
 
@@ -2875,7 +5030,7 @@ def test_skip_root_model(tmp_path: Path) -> None:
         output_model_type=DataModelType.PydanticV2BaseModel,
         skip_root_model=True,
     )
-    assert_file_content(output_file, "skip_root_model.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.cli_doc(
@@ -2900,8 +5055,6 @@ def test_skip_root_model_command_line(output_file: Path) -> None:
         input_path=DATA_PATH / "jsonschema" / "skip_root_model_test.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="skip_root_model.py",
         extra_args=["--output-model-type", "pydantic_v2.BaseModel", "--skip-root-model"],
     )
 
@@ -2930,6 +5083,7 @@ def test_check_file_matches(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp"],
+        name="model",
     )
     run_main_and_assert(
         input_path=input_path,
@@ -2937,6 +5091,7 @@ def test_check_file_matches(output_file: Path) -> None:
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--check"],
         expected_exit=Exit.OK,
+        name="model",
     )
 
 
@@ -2972,8 +5127,7 @@ def test_check_suffixless_file_matches(tmp_path: Path) -> None:
         output_path=output_path,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file="person.py",
+        name="model",
     )
     run_main_and_assert(
         input_path=input_path,
@@ -2981,6 +5135,7 @@ def test_check_suffixless_file_matches(tmp_path: Path) -> None:
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--check"],
         expected_exit=Exit.OK,
+        name="model",
     )
 
 
@@ -2997,7 +5152,6 @@ def test_check_suffixless_file_differs(tmp_path: Path, capsys: pytest.CaptureFix
     )
     assert_output(
         capsys.readouterr().out.replace(output_path.as_posix(), "<OUTPUT_FILE>"),
-        EXPECTED_MAIN_PATH / "check" / "suffixless_file_differs.txt",
     )
 
 
@@ -3013,7 +5167,6 @@ def test_check_suffixless_file_does_not_exist(tmp_path: Path, capsys: pytest.Cap
     )
     assert_output(
         capsys.readouterr().out.replace(output_path.as_posix(), "<OUTPUT_FILE>"),
-        EXPECTED_MAIN_PATH / "check" / "suffixless_file_does_not_exist.txt",
     )
 
 
@@ -3030,12 +5183,10 @@ def test_output_format_json_writes_suffixless_file(
         output_path=output_path,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--formatters", "builtin", "--output-format", "json"],
-        assert_func=assert_file_content,
-        expected_file="person.py",
     )
     assert_output(
         capsys.readouterr().out.replace(output_path.as_posix(), "<OUTPUT_FILE>"),
-        EXPECTED_MAIN_PATH / "output_format_json" / "suffixless_file.txt",
+        name="output_format_json",
     )
 
 
@@ -3071,6 +5222,7 @@ def test_check_normalizes_line_endings(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp"],
+        name="model",
     )
     content = output_file.read_text(encoding="utf-8")
     output_file.write_bytes(content.replace("\n", "\r\n").encode("utf-8"))
@@ -3080,6 +5232,7 @@ def test_check_normalizes_line_endings(output_file: Path) -> None:
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--check"],
         expected_exit=Exit.OK,
+        name="model",
     )
 
 
@@ -3091,6 +5244,7 @@ def test_check_directory_matches(output_dir: Path) -> None:
         output_path=output_dir,
         input_file_type="openapi",
         extra_args=["--disable-timestamp"],
+        name="tree",
     )
     run_main_and_assert(
         input_path=input_path,
@@ -3098,6 +5252,7 @@ def test_check_directory_matches(output_dir: Path) -> None:
         input_file_type="openapi",
         extra_args=["--disable-timestamp", "--check"],
         expected_exit=Exit.OK,
+        name="tree",
     )
 
 
@@ -3179,6 +5334,7 @@ def test_check_directory_ignores_pycache(output_dir: Path) -> None:
         output_path=output_dir,
         input_file_type="openapi",
         extra_args=["--disable-timestamp"],
+        name="tree",
     )
     pycache_dir = output_dir / "__pycache__"
     pycache_dir.mkdir()
@@ -3190,6 +5346,7 @@ def test_check_directory_ignores_pycache(output_dir: Path) -> None:
         input_file_type="openapi",
         extra_args=["--disable-timestamp", "--check"],
         expected_exit=Exit.OK,
+        name="tree",
     )
 
 
@@ -3293,7 +5450,7 @@ exports from direct child modules. This improves IDE autocomplete and explicit e
 Use 'recursive' to include all descendant exports with collision handling.""",
     input_schema="openapi/modular.yaml",
     cli_args=["--all-exports-scope", "children"],
-    golden_output="openapi/modular_all_exports_children",
+    golden_output="main_general/all_exports_scope_children",
     related_options=["--all-exports-collision-strategy"],
 )
 def test_all_exports_scope_children(output_dir: Path) -> None:
@@ -3308,7 +5465,6 @@ def test_all_exports_scope_children(output_dir: Path) -> None:
         output_path=output_dir,
         input_file_type="openapi",
         extra_args=["--disable-timestamp", "--all-exports-scope", "children"],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "modular_all_exports_children",
     )
 
 
@@ -3322,7 +5478,7 @@ minimum module path prefix needed to disambiguate colliding names, while 'full-p
 uses the complete module path. Requires `--all-exports-scope=recursive`.""",
     input_schema="openapi/modular.yaml",
     cli_args=["--all-exports-scope", "recursive", "--all-exports-collision-strategy", "minimal-prefix"],
-    golden_output="openapi/modular_all_exports_recursive",
+    golden_output="main_general/all_exports_scope_recursive_with_collision",
     related_options=["--all-exports-scope"],
 )
 def test_all_exports_scope_recursive_with_collision(output_dir: Path) -> None:
@@ -3344,7 +5500,6 @@ def test_all_exports_scope_recursive_with_collision(output_dir: Path) -> None:
             "--all-exports-collision-strategy",
             "minimal-prefix",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "modular_all_exports_recursive",
     )
 
 
@@ -3360,7 +5515,6 @@ def test_all_exports_scope_children_with_docstring_header(output_dir: Path) -> N
             "--custom-file-header-path",
             str(DATA_PATH / "custom_file_header_docstring.txt"),
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "modular_all_exports_children_docstring",
     )
 
 
@@ -3375,7 +5529,6 @@ def test_all_exports_scope_recursive_collision_avoided_by_renaming(output_dir: P
         output_path=output_dir,
         input_file_type="openapi",
         extra_args=["--disable-timestamp", "--all-exports-scope", "recursive"],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "all_exports_scope_recursive_collision_avoided_by_renaming",
     )
 
 
@@ -3400,7 +5553,6 @@ def test_all_exports_collision_strategy_requires_recursive(
 
 
 def test_all_exports_scope_recursive_with_full_prefix(output_dir: Path) -> None:
-    """Test --all-exports-scope=recursive with --all-exports-collision-strategy=full-prefix."""
     run_main_and_assert(
         input_path=OPEN_API_DATA_PATH / "modular.yaml",
         output_path=output_dir,
@@ -3412,7 +5564,6 @@ def test_all_exports_scope_recursive_with_full_prefix(output_dir: Path) -> None:
             "--all-exports-collision-strategy",
             "full-prefix",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "modular_all_exports_recursive_full_prefix",
     )
 
 
@@ -3429,7 +5580,47 @@ def test_all_exports_collision_resolved_successfully(output_dir: Path) -> None:
             "--all-exports-collision-strategy",
             "minimal-prefix",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "all_exports_collision_success",
+    )
+
+
+@pytest.mark.parametrize(
+    ("schema", "strategy", "export", "payload"),
+    [
+        pytest.param(
+            "all_exports_equal_prefixed_names", "full-prefix", "FooBarModel", {"b": "x"}, id="equal-prefixes-kept"
+        ),
+        pytest.param(
+            "all_exports_equal_prefixed_names", "full-prefix", "FooBarModel1", {"a": "x"}, id="equal-prefixes-added"
+        ),
+        pytest.param("all_exports_prefixed_name_of_export", "minimal-prefix", "FooBar", {"a": "x"}, id="minimal-kept"),
+        pytest.param(
+            "all_exports_prefixed_name_of_export", "minimal-prefix", "FooBar1", {"c": True}, id="minimal-added"
+        ),
+        pytest.param("all_exports_prefixed_name_of_export", "full-prefix", "FooBar", {"a": "x"}, id="full-kept"),
+        pytest.param("all_exports_prefixed_name_of_export", "full-prefix", "FooBar1", {"c": True}, id="full-added"),
+    ],
+)
+def test_all_exports_export_displaced_by_a_prefixed_name_takes_the_next_free_name(
+    output_dir: Path, schema: str, strategy: str, export: str, payload: dict[str, object]
+) -> None:
+    """Keep every export when a prefixed name is also the name of another export.
+
+    The name keeps the export it referred to; the export it displaced takes the next free name.
+    """
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / f"{schema}.yaml",
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            "--disable-timestamp",
+            "--all-exports-scope",
+            "recursive",
+            "--all-exports-collision-strategy",
+            strategy,
+        ],
+        runtime_validation_module="",
+        runtime_validation_model_name=export,
+        runtime_validation_data=payload,
     )
 
 
@@ -3469,7 +5660,6 @@ def test_all_exports_scope_recursive_jsonschema_multi_file(output_dir: Path) -> 
             "--all-exports-scope",
             "recursive",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "all_exports_multi_file",
     )
 
 
@@ -3495,7 +5685,7 @@ def test_custom_file_header_path_prepend_jsonschema_multi_file(output_dir: Path,
                 # Avoid helper-created config/parity outputs changing the overlapping layout.
                 *(["--formatters", "builtin"] if layout != "sibling" else []),
             ],
-            expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "custom_file_header_path_prepend_multi_file",
+            name="tree",
         )
         if run == 0:
             for module_path in output_path.rglob("*.py"):
@@ -3515,7 +5705,35 @@ def test_all_exports_recursive_local_model_collision_error(
             "recursive",
         ],
         expected_exit=Exit.ERROR,
-        expected_stderr_contains="conflicts with a model in __init__.py",
+        expected_stderr=(
+            "Name collision detected with --all-exports-scope:\n"
+            "  'Message' conflicts with a model in __init__.py\n\n"
+            "Use --all-exports-collision-strategy minimal-prefix or full-prefix to prefix the colliding names with "
+            "their module names.\n"
+        ),
+        capsys=capsys,
+    )
+
+
+def test_all_exports_recursive_multiple_collisions_error(output_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Test --all-exports-scope=recursive lists every colliding export name in sorted order."""
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / "all_exports_multiple_collisions.yaml",
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            "--all-exports-scope",
+            "recursive",
+        ],
+        expected_exit=Exit.ERROR,
+        expected_stderr=(
+            "Name collision detected with --all-exports-scope:\n"
+            "  'Item' is defined in: .foo, .bar\n"
+            "  'Message' conflicts with a model in __init__.py\n"
+            "  'Pet' is defined in: .foo, .bar\n\n"
+            "Use --all-exports-collision-strategy minimal-prefix or full-prefix to prefix the colliding names with "
+            "their module names.\n"
+        ),
         capsys=capsys,
     )
 
@@ -3531,7 +5749,6 @@ def test_all_exports_scope_children_no_child_exports(output_dir: Path) -> None:
             "--all-exports-scope",
             "children",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "all_exports_no_child",
     )
 
 
@@ -3546,12 +5763,10 @@ def test_all_exports_scope_children_with_local_models(output_dir: Path) -> None:
             "--all-exports-scope",
             "children",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "openapi" / "all_exports_with_local_models",
     )
 
 
 def test_all_exports_scope_children_jsonschema_hyphenated_package(output_dir: Path) -> None:
-    """Test --all-exports-scope=children with hyphenated JSON Schema directories."""
     run_main_and_assert(
         input_path=JSON_SCHEMA_DATA_PATH / "all_exports_hyphenated_directory",
         output_path=output_dir,
@@ -3561,7 +5776,6 @@ def test_all_exports_scope_children_jsonschema_hyphenated_package(output_dir: Pa
             "--all-exports-scope",
             "children",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "all_exports_hyphenated_directory",
     )
 
 
@@ -3596,33 +5810,12 @@ def test_check_respects_pyproject_toml_settings(tmp_path: Path) -> None:
     )
 
     output_file = tmp_path / "output.py"
-    expected_output = """\
-# generated by datamodel-codegen:
-#   filename:  input.json
-
-from __future__ import annotations
-
-from typing import Annotated
-
-from pydantic import BaseModel, Field
-
-
-class Person(BaseModel):
-    firstName: Annotated[
-        str,
-        Field(
-            max_length=100,
-            min_length=1,
-            pattern='^[A-Za-z]+$',
-        ),
-    ]
-"""
     run_main_and_assert(
         input_path=input_json,
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--use-annotated"],
-        expected_output=expected_output,
+        name="model",
     )
 
     run_main_and_assert(
@@ -3631,6 +5824,7 @@ class Person(BaseModel):
         input_file_type="jsonschema",
         extra_args=["--disable-timestamp", "--use-annotated", "--check"],
         expected_exit=Exit.OK,
+        name="model",
     )
 
 
@@ -3667,8 +5861,6 @@ def test_use_specialized_enum_with_python_311_ok(output_file: Path) -> None:
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--use-specialized-enum", "--target-python-version", "3.11"],
-        assert_func=assert_file_content,
-        expected_file="use_specialized_enum_py311.py",
     )
 
 
@@ -3676,7 +5868,6 @@ def test_use_specialized_enum_pyproject_requires_python_311(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test use_specialized_enum in pyproject.toml requires target_python_version 3.11+."""
     pyproject_toml = tmp_path / "pyproject.toml"
     pyproject_toml.write_text(
         "[tool.datamodel-codegen]\nuse_specialized_enum = true\n",
@@ -3714,8 +5905,6 @@ def test_use_specialized_enum_pyproject_override_with_cli(output_file: Path, tmp
             output_path=output_file,
             input_file_type="jsonschema",
             extra_args=["--no-use-specialized-enum"],
-            assert_func=assert_file_content,
-            expected_file="no_use_specialized_enum.py",
         )
 
 
@@ -3742,8 +5931,6 @@ def test_cli_input_overrides_pyproject_url(
             input_path=cli_input.relative_to(tmp_path),
             output_path=output_file,
             extra_args=["--disable-timestamp"],
-            assert_func=assert_file_content,
-            expected_file="cli_input_overrides_pyproject_url.py",
         )
 
     assert_httpx_get_kwargs(httpx_get_mock, called=False)
@@ -3905,7 +6092,7 @@ def test_cli_url_overrides_pyproject_input(
             "--disable-timestamp",
         ])
 
-    assert_file_content(output_file, "cli_url_overrides_pyproject_input.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     assert_httpx_get_kwargs(httpx_get_mock, expected_url="https://example.com/schema.json")
 
 
@@ -3918,7 +6105,7 @@ named after the class in snake_case. Use with `--all-exports-scope=recursive` to
 create an __init__.py that re-exports all models for convenient imports.""",
     input_schema="jsonschema/module_split_single/input.json",
     cli_args=["--module-split-mode", "single", "--all-exports-scope", "recursive", "--use-exact-imports"],
-    golden_output="jsonschema/module_split_single",
+    golden_output="main_general/generate_builtin_string_normalization_module_split",
     related_options=["--all-exports-scope", "--use-exact-imports"],
 )
 def test_module_split_mode_single(output_dir: Path) -> None:
@@ -3940,7 +6127,6 @@ def test_module_split_mode_single(output_dir: Path) -> None:
             "recursive",
             "--use-exact-imports",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "module_split_single",
     )
 
 
@@ -3958,7 +6144,7 @@ output types. Pydantic already uses these types by default.""",
         "dataclasses.dataclass",
         "--use-standard-primitive-types",
     ],
-    golden_output="use_standard_primitive_types.py",
+    golden_output="main_general/use_standard_primitive_types.py",
     related_options=["--output-model-type", "--output-datetime-class"],
 )
 @freeze_time(TIMESTAMP)
@@ -3978,8 +6164,8 @@ def test_use_standard_primitive_types(output_file: Path) -> None:
             "--output-model-type",
             "dataclasses.dataclass",
             "--use-standard-primitive-types",
+            "--disable-timestamp",
         ],
-        expected_file=EXPECTED_MAIN_PATH / "use_standard_primitive_types.py",
     )
 
 
@@ -4003,7 +6189,7 @@ def test_format_code_fallback_on_error(tmp_path: Path, mocker: MockerFixture) ->
             disable_timestamp=True,
         )
 
-    assert_file_content(output, "format_code_fallback_on_error.py")
+    assert_output(output.read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_format_code_fallback_on_error_init_exports(tmp_path: Path, mocker: MockerFixture) -> None:
@@ -4025,7 +6211,7 @@ def test_format_code_fallback_on_error_init_exports(tmp_path: Path, mocker: Mock
             all_exports_scope=AllExportsScope.Children,
         )
 
-    assert_directory_content(output_dir, EXPECTED_MAIN_PATH / "openapi" / "format_code_fallback_on_error_init_exports")
+    assert_directory_content(output_dir)
 
 
 def test_init_exports_without_formatting(tmp_path: Path) -> None:
@@ -4039,7 +6225,7 @@ def test_init_exports_without_formatting(tmp_path: Path) -> None:
         all_exports_scope=AllExportsScope.Children,
     )
 
-    assert_generated_modules_output(results, EXPECTED_MAIN_PATH / "openapi" / "init_exports_without_formatting")
+    assert_generated_modules_output(results)
 
 
 def test_generate_parent_scoped_naming_backward_compat(tmp_path: Path) -> None:
@@ -4053,7 +6239,7 @@ def test_generate_parent_scoped_naming_backward_compat(tmp_path: Path) -> None:
         disable_timestamp=True,
         parent_scoped_naming=True,
     )
-    assert_file_content(output_file, "generate_parent_scoped_naming_backward_compat.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 def test_ruff_check_and_format_combined(output_file: Path) -> None:
@@ -4062,8 +6248,6 @@ def test_ruff_check_and_format_combined(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
         output_path=output_file,
         extra_args=["--formatters", "ruff-check", "ruff-format", "--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file="jsonschema/simple_string.py",
     )
 
 
@@ -4073,8 +6257,6 @@ def test_ruff_check_only(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
         output_path=output_file,
         extra_args=["--formatters", "ruff-check", "--disable-timestamp"],
-        assert_func=assert_file_content,
-        expected_file="jsonschema/simple_string.py",
     )
 
 
@@ -4084,17 +6266,6 @@ def test_ruff_format_only(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
         output_path=output_file,
         extra_args=["--formatters", "ruff-format", "--disable-timestamp"],
-        expected_output="""\
-# generated by datamodel-codegen:
-#   filename:  simple_string.json
-
-from __future__ import annotations
-from pydantic import BaseModel
-
-
-class Model(BaseModel):
-    s: str
-""",
     )
 
 
@@ -4107,28 +6278,109 @@ def test_builtin_formatter_does_not_validate_black_support(output_file: Path, mo
         output_path=output_file,
         input_file_type="jsonschema",
         extra_args=["--formatters", "builtin", "--disable-timestamp"],
-        expected_output="""\
-# generated by datamodel-codegen:
-#   filename:  simple_string.json
-
-from __future__ import annotations
-
-from pydantic import BaseModel
-
-
-class Model(BaseModel):
-    s: str
-""",
     )
 
 
+@pytest.mark.abnormal_path("whether the installed black formats a target Python version depends on the CI lane's black")
+@pytest.mark.parametrize("entrypoint", ["cli", "api"])
+def test_black_without_target_support_names_black_requirement(
+    output_file: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    """Test the CLI and generate() name the black requirement when the installed black cannot format the target."""
+    monkeypatch.setattr("datamodel_code_generator.format._get_black_python_version_map", dict)
+    message = (
+        "Installed black doesn't support Python version 3.15.\n"
+        "You have to install a newer black.\n"
+        f"Installed black version: {black.__version__}"
+    )
+    if entrypoint == "cli":
+        run_main_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
+            output_path=output_file,
+            input_file_type="jsonschema",
+            expected_exit=Exit.ERROR,
+            output_should_not_exist=True,
+            capsys=capsys,
+            expected_stderr=f"{message}\n",
+            extra_args=["--formatters", "black", "--target-python-version", "3.15"],
+        )
+        return
+    with pytest.raises(Error, match=f"^{re.escape(message)}$"):
+        generate(
+            JSON_SCHEMA_DATA_PATH / "simple_string.json",
+            input_file_type=InputFileType.JsonSchema,
+            output=output_file,
+            target_python_version=PythonVersion.PY_315,
+        )
+
+
 def test_ruff_batch_formatting_directory(output_dir: Path) -> None:
-    """Test ruff batch formatting for directory output (multiple files)."""
     run_main_and_assert(
         input_path=JSON_SCHEMA_DATA_PATH / "all_exports_multi_file",
         output_path=output_dir,
         extra_args=["--formatters", "ruff-check", "ruff-format", "--disable-timestamp"],
-        expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "all_exports_multi_file_ruff",
+        skip_code_validation=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("encoding", "formatters"),
+    [
+        pytest.param("utf-16", ["ruff-format"], id="utf-16-format"),
+        pytest.param("latin-1", ["ruff-format"], id="latin-1-format"),
+        pytest.param("latin-1", ["ruff-check", "ruff-format"], id="latin-1-check-format"),
+    ],
+)
+def test_ruff_formats_directory_written_in_another_encoding(
+    encoding: str, formatters: list[str], tmp_path: Path, output_dir: Path
+) -> None:
+    """Run Ruff over a model directory that is written in an encoding Ruff cannot read.
+
+    Ruff reads and writes UTF-8 only. It sees the files as UTF-8, and they are written in the requested encoding.
+    """
+    (source := tmp_path / "modular.yaml").write_bytes(
+        (OPEN_API_DATA_PATH / "modular.yaml").read_text(encoding="utf-8").encode(encoding)
+    )
+    run_main_and_assert(
+        input_path=source,
+        output_path=output_dir,
+        input_file_type="openapi",
+        extra_args=[
+            *("--encoding", encoding, "--custom-file-header", "# Café"),
+            *("--formatters", *formatters, "--disable-timestamp"),
+        ],
+        skip_code_validation=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("encoding", "formatters"),
+    [
+        pytest.param("utf-16", ["ruff-format"], id="utf-16-format"),
+        pytest.param("latin-1", ["ruff-format"], id="latin-1-format"),
+        pytest.param("latin-1", ["ruff-check"], id="latin-1-check"),
+        pytest.param("latin-1", ["ruff-check", "ruff-format"], id="latin-1-check-format"),
+    ],
+)
+def test_ruff_formats_file_written_in_another_encoding(
+    encoding: str, formatters: list[str], tmp_path: Path, output_file: Path
+) -> None:
+    """Run Ruff over a model file with a non-ASCII description that is written in an encoding Ruff cannot read.
+
+    Ruff reads and writes UTF-8 only. It is given the code as UTF-8, and the file is written in the requested encoding.
+    """
+    schema = {
+        "title": "Pet",
+        "type": "object",
+        "description": "Café",
+        "properties": {"name": {"type": "string", "description": "Café"}, "tag": {"type": "integer"}},
+    }
+    (source := tmp_path / "pet.json").write_bytes(json.dumps(schema, ensure_ascii=False).encode(encoding))
+    run_main_and_assert(
+        input_path=source,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=["--encoding", encoding, "--formatters", *formatters, "--disable-timestamp"],
         skip_code_validation=True,
     )
 
@@ -4147,8 +6399,9 @@ def test_type_checking_imports_default_to_runtime_imports_for_modular_pydantic_r
             "ruff-format",
             "--disable-timestamp",
         ],
+        name="tree",
     )
-    assert_runtime_import_package(output_dir, EXPECTED_MAIN_PATH / "openapi" / "no_use_type_checking_imports")
+    assert_runtime_import_package(output_dir, name="tree")
 
 
 @pytest.mark.cli_doc(
@@ -4171,7 +6424,7 @@ require manual `model_rebuild()` calls for cross-module runtime references.""",
         "--no-use-type-checking-imports",
         "--disable-timestamp",
     ],
-    golden_output="openapi/no_use_type_checking_imports_internal.py",
+    golden_output="main_general/no_use_type_checking_imports.tree/_internal.py",
     related_options=["--use-type-checking-imports", "--formatters", "--use-exact-imports"],
 )
 def test_no_use_type_checking_imports(output_dir: Path) -> None:
@@ -4197,12 +6450,12 @@ def test_no_use_type_checking_imports(output_dir: Path) -> None:
             "--no-use-type-checking-imports",
             "--disable-timestamp",
         ],
+        name="tree",
     )
-    assert_runtime_import_package(output_dir, EXPECTED_MAIN_PATH / "openapi" / "no_use_type_checking_imports")
+    assert_runtime_import_package(output_dir, name="tree")
 
 
 def test_generate_multi_module_pydantic_ruff_defaults_to_runtime_imports() -> None:
-    """Test generate() keeps runtime imports for multi-module Pydantic Ruff output."""
     result = generate(
         OPEN_API_DATA_PATH / "modular.yaml",
         input_file_type=InputFileType.OpenAPI,
@@ -4214,7 +6467,6 @@ def test_generate_multi_module_pydantic_ruff_defaults_to_runtime_imports() -> No
 
     assert_generated_modules_output(
         result,
-        EXPECTED_MAIN_PATH / "openapi" / "generate_multi_module_pydantic_ruff_defaults_to_runtime_imports",
     )
 
 
@@ -4234,7 +6486,7 @@ for multi-module Pydantic output where runtime imports might otherwise be preser
         "--use-type-checking-imports",
         "--disable-timestamp",
     ],
-    golden_output="openapi/use_type_checking_imports_internal.py",
+    golden_output="main_general/use_type_checking_imports_for_multi_module_pydantic_ruff/_internal.py",
     related_options=["--no-use-type-checking-imports", "--formatters", "--use-exact-imports"],
 )
 def test_use_type_checking_imports_for_multi_module_pydantic_ruff() -> None:
@@ -4255,7 +6507,6 @@ def test_use_type_checking_imports_for_multi_module_pydantic_ruff() -> None:
 
     assert_generated_modules_output(
         result,
-        EXPECTED_MAIN_PATH / "openapi" / "use_type_checking_imports_for_multi_module_pydantic_ruff",
     )
 
 
@@ -4267,7 +6518,6 @@ def test_generate_returns_string_when_output_none() -> None:
         input_file_type=InputFileType.JsonSchema,
         input_filename="test.json",
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_when_output_none.py",
     )
 
 
@@ -4282,8 +6532,6 @@ def test_generate_accepts_path_input(output_file: Path) -> None:
             disable_timestamp=True,
             settings_path=relative_root,
             http_local_ref_path=relative_root,
-            assert_func=assert_file_content,
-            expected_file="generate_accepts_path_input.py",
         )
 
 
@@ -4297,8 +6545,6 @@ def test_generate_with_empty_formatters(output_file: Path, custom_formatters: li
         disable_timestamp=True,
         formatters=[],
         custom_formatters=custom_formatters,
-        assert_func=assert_file_content,
-        expected_file="generate_with_empty_formatters.py",
     )
 
 
@@ -4320,7 +6566,7 @@ def test_generate_does_not_mutate_extra_template_data() -> None:
             config=config.model_copy(update={"allow_extra_fields": False}),
         )
 
-    assert_output(f"{result}\n", EXPECTED_MAIN_PATH / "generate_with_empty_formatters.py")
+    assert_output(f"{result}\n")
 
 
 @pytest.mark.allow_direct_assert
@@ -4431,8 +6677,47 @@ def test_generate_serializes_cwd_dependent_extensions(tmp_path: Path) -> None:
         "first": {first_output.parent},
         "second": {second_output.parent},
     }
-    assert_file_content(first_output, "generate_with_empty_formatters.py")
-    assert_file_content(second_output, "generate_with_empty_formatters.py")
+    assert_output(first_output.read_text(encoding="utf-8"), name="model", suffix=".py")
+    assert_output(second_output.read_text(encoding="utf-8"), name="model", suffix=".py")
+
+
+def test_generate_in_overlapping_threads_keeps_the_warning_hook(recwarn: pytest.WarningsRecorder) -> None:
+    """Show the warning of a later generation after two generations overlap in threads, each inside its parse.
+
+    The parse that ends first leaves the hook its warnings are shown through to the other, and the one that ends last
+    puts back the hook it replaced, so no hook of an ended parse stays to drop the warning a later generation shows.
+    """
+    warnings.simplefilter("always")
+    hook = warnings.showwarning
+    options = {
+        "input_": JSON_SCHEMA_DATA_PATH / "closed_pattern_properties.json",
+        "input_file_type": InputFileType.JsonSchema,
+        "formatters": [],
+    }
+
+    def generate_held(entered: Event, release: Event) -> str | GeneratedModules | None:
+        def hold(name: str) -> str:
+            entered.set()
+            release.wait(timeout=5)
+            return name
+
+        return generate(**options, custom_class_name_generator=hold)
+
+    first_entered, first_release, second_entered, second_release = Event(), Event(), Event(), Event()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(generate_held, first_entered, first_release)
+        observations = [f"first_inside={first_entered.wait(timeout=5)}"]
+        second = executor.submit(generate_held, second_entered, second_release)
+        observations.append(f"second_inside={second_entered.wait(timeout=5)}")
+        first_release.set()
+        first.result(timeout=5)
+        second_release.set()
+        second.result(timeout=5)
+    observations.append(f"hook_kept={warnings.showwarning is hook}")
+    shown_before = len(recwarn)
+    generate(**options)
+    observations.extend(str(warning.message) for warning in list(recwarn)[shown_before:])
+    assert_output("\n".join((*observations, "")))
 
 
 @pytest.mark.allow_direct_assert
@@ -4490,8 +6775,8 @@ def test_generate_does_not_capture_legacy_output_cwd(tmp_path: Path) -> None:
         release_legacy.set()
 
     assert Path.cwd() == caller_cwd
-    assert_file_content(legacy_output, "generate_with_empty_formatters.py")
-    assert_file_content(normal_output, "generate_with_empty_formatters.py")
+    assert_output(legacy_output.read_text(encoding="utf-8"), name="model", suffix=".py")
+    assert_output(normal_output.read_text(encoding="utf-8"), name="model", suffix=".py")
 
 
 def test_generate_resolves_relative_custom_template_dir_from_caller_cwd(
@@ -4500,7 +6785,6 @@ def test_generate_resolves_relative_custom_template_dir_from_caller_cwd(
     """Keep API template paths anchored to the caller when output changes cwd."""
     project_root = Path(__file__).parents[2]
     relative_template_dir = Path("tests/data/templates_relative_dir")
-    expected_file = EXPECTED_MAIN_PATH / "jsonschema" / "custom_template_relative.py"
     monkeypatch.chdir(project_root)
 
     generate_options = {
@@ -4510,21 +6794,19 @@ def test_generate_resolves_relative_custom_template_dir_from_caller_cwd(
     with freeze_time(TIMESTAMP):
         run_generate_and_assert(
             input_=JSON_SCHEMA_DATA_PATH / "pet_simple.json",
-            expected_file=expected_file.with_name("custom_template_relative_api.txt"),
+            name="api",
             **generate_options,
         )
         run_generate_file_and_assert(
             input_path=JSON_SCHEMA_DATA_PATH / "pet_simple.json",
             output_path=tmp_path / "relative" / "model.py",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
+            name="model",
             **generate_options,
         )
         run_generate_file_and_assert(
             input_path=JSON_SCHEMA_DATA_PATH / "pet_simple.json",
             output_path=tmp_path / "absolute" / "model.py",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
+            name="model",
             **{
                 **generate_options,
                 "custom_template_dir": project_root / relative_template_dir,
@@ -4534,8 +6816,7 @@ def test_generate_resolves_relative_custom_template_dir_from_caller_cwd(
             input_path=JSON_SCHEMA_DATA_PATH / "pet_simple.json",
             output_path=tmp_path / "cli.py",
             input_file_type="jsonschema",
-            assert_func=assert_file_content,
-            expected_file=expected_file,
+            name="model",
             force_exec_validation=True,
             extra_args=[
                 "--custom-template-dir",
@@ -4555,8 +6836,20 @@ def test_generate_with_custom_formatter_and_empty_formatters(output_file: Path) 
         disable_timestamp=True,
         formatters=[],
         custom_formatters=["tests.data.python.custom_formatters.add_comment"],
-        assert_func=assert_file_content,
-        expected_file="generate_with_custom_formatter_and_empty_formatters.py",
+    )
+
+
+def test_custom_formatters_text_with_spaces_and_empty_items(output_file: Path) -> None:
+    """Test --custom-formatters reads the modules of a comma-delimited text like --additional-imports reads imports."""
+    run_main_and_assert(
+        input_path=JSON_SCHEMA_DATA_PATH / "person.json",
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--disable-timestamp",
+            "--custom-formatters",
+            "tests.data.python.custom_formatters.add_comment, ,tests.data.python.custom_formatters.replace_text,",
+        ],
     )
 
 
@@ -4586,14 +6879,8 @@ def test_parser_formatter_builder_override_with_empty_formatters() -> None:
         source=(JSON_SCHEMA_DATA_PATH / "person.json").resolve(),
         formatters=[],
     )
-    assert_output(
-        f"{parser.parse()}\n",
-        EXPECTED_MAIN_PATH / "parser_formatter_builder_override_with_empty_formatters.py",
-    )
-    assert_output(
-        f"{parser.code_formatter_build_count}\n",
-        EXPECTED_MAIN_PATH / "parser_formatter_builder_override_with_empty_formatters_calls.txt",
-    )
+    assert_output(f"{parser.parse()}\n", suffix=".py")
+    assert_output(f"{parser.code_formatter_build_count}\n", name="calls")
 
 
 def test_parser_instance_formatter_builder_with_empty_formatters() -> None:
@@ -4623,14 +6910,8 @@ def test_parser_instance_formatter_builder_with_empty_formatters() -> None:
         return code_formatter
 
     parser._build_code_formatter = build_code_formatter  # type: ignore[method-assign]
-    assert_output(
-        f"{parser.parse()}\n",
-        EXPECTED_MAIN_PATH / "parser_formatter_builder_override_with_empty_formatters.py",
-    )
-    assert_output(
-        f"{code_formatter_build_count}\n",
-        EXPECTED_MAIN_PATH / "parser_formatter_builder_override_with_empty_formatters_calls.txt",
-    )
+    assert_output(f"{parser.parse()}\n", suffix=".py")
+    assert_output(f"{code_formatter_build_count}\n", name="calls")
 
 
 def test_generate_keeps_existing_path_string_input() -> None:
@@ -4640,7 +6921,6 @@ def test_generate_keeps_existing_path_string_input() -> None:
         input_file_type=InputFileType.Yaml,
         input_filename="inline.yaml",
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_keeps_existing_path_string_input.py",
     )
 
 
@@ -4651,7 +6931,6 @@ def test_generate_keeps_non_path_string_input() -> None:
         input_file_type=InputFileType.Yaml,
         input_filename="inline.yaml",
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_keeps_non_path_string_input.py",
     )
 
 
@@ -4713,7 +6992,6 @@ def test_generate_does_not_warn_for_non_existing_path_string_on_failure(tmp_path
 
 
 def test_generate_returns_string_with_pydantic_v2() -> None:
-    """Test that generate() returns str for Pydantic v2 models."""
     json_schema = '{"type": "object", "properties": {"value": {"type": "number"}}}'
     run_generate_and_assert(
         input_=json_schema,
@@ -4721,12 +6999,10 @@ def test_generate_returns_string_with_pydantic_v2() -> None:
         input_filename="schema.json",
         output_model_type=DataModelType.PydanticV2BaseModel,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_pydantic_v2.py",
     )
 
 
 def test_generate_returns_string_with_dataclass() -> None:
-    """Test that generate() returns str for dataclass models."""
     json_schema = '{"type": "object", "properties": {"value": {"type": "string"}}}'
     run_generate_and_assert(
         input_=json_schema,
@@ -4734,7 +7010,6 @@ def test_generate_returns_string_with_dataclass() -> None:
         input_filename="data.json",
         output_model_type=DataModelType.DataclassesDataclass,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_dataclass.py",
     )
 
 
@@ -4747,7 +7022,6 @@ def test_generate_uses_multiline_docstring_by_default() -> None:
         input_filename="schema.json",
         use_schema_description=True,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_uses_multiline_docstring_by_default.py",
     )
 
 
@@ -4761,7 +7035,6 @@ def test_generate_uses_single_line_docstring_when_enabled() -> None:
         use_schema_description=True,
         use_single_line_docstring=True,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_uses_single_line_docstring_when_enabled.py",
     )
 
 
@@ -4774,7 +7047,7 @@ as compact single-line docstrings while keeping the historical multi-line
 format as the default.""",
     input_schema="jsonschema/person.json",
     cli_args=["--use-field-description", "--use-single-line-docstring"],
-    golden_output="main/use_single_line_docstring.py",
+    golden_output="main/main_general/main_use_single_line_docstring.py",
     related_options=["--use-schema-description", "--use-field-description"],
 )
 def test_main_use_single_line_docstring(output_file: Path) -> None:
@@ -4782,14 +7055,11 @@ def test_main_use_single_line_docstring(output_file: Path) -> None:
     run_main_and_assert(
         input_path=DATA_PATH / "jsonschema" / "person.json",
         output_path=output_file,
-        assert_func=assert_file_content,
-        expected_file="use_single_line_docstring.py",
         extra_args=["--use-field-description", "--use-single-line-docstring"],
     )
 
 
 def test_generate_returns_none_when_output_path_provided(tmp_path: Path) -> None:
-    """Test that generate() returns None when output path is provided."""
     json_schema = '{"type": "object", "properties": {"name": {"type": "string"}}}'
     output = tmp_path / "model.py"
     result = generate(
@@ -4824,7 +7094,6 @@ def test_generate_file_content_matches_return_value(tmp_path: Path) -> None:
 
 
 def test_generate_returns_dict_for_multiple_modules(tmp_path: Path) -> None:
-    """Test that generate() returns GeneratedModules dict for multiple modules."""
     main_schema = tmp_path / "main.json"
     main_schema.write_text(
         """{
@@ -4865,7 +7134,7 @@ def test_generate_returns_dict_for_multiple_modules(tmp_path: Path) -> None:
 
     assert_generated_modules_output(
         result,
-        EXPECTED_MAIN_PATH / "generate_returns_dict_for_multiple_modules",
+        name="modules",
         transform=lambda output: output.replace(f"#   filename:  {tmp_path.name}", "#   filename:  <tmpdir>"),
     )
 
@@ -4877,7 +7146,7 @@ def test_generate_returns_dict_for_multiple_modules(tmp_path: Path) -> None:
         )
     assert_generated_modules_output(
         result,
-        EXPECTED_MAIN_PATH / "generate_returns_dict_for_multiple_modules",
+        name="modules",
         transform=lambda output: output.replace("#   filename:  <dict>", "#   filename:  <tmpdir>"),
     )
 
@@ -4885,9 +7154,6 @@ def test_generate_returns_dict_for_multiple_modules(tmp_path: Path) -> None:
 def test_generate_path_lists_keep_caller_or_common_base(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Generate relative and external API path lists without changing module paths."""
     source_dir = JSON_SCHEMA_DATA_PATH / "multiple_files"
-    list_api_expected_dir = EXPECTED_MAIN_PATH / "jsonschema" / "path_list_inputs_api"
-    list_file_expected_dir = EXPECTED_MAIN_PATH / "jsonschema" / "path_list_inputs"
-    directory_expected_dir = EXPECTED_MAIN_PATH / "jsonschema" / "multiple_files"
     source_names = ("file_d.json", "file_b.json", "file_a.json", "file_c.json")
     absolute_paths = [source_dir / name for name in source_names]
     formatters = [Formatter.BLACK, Formatter.ISORT]
@@ -4897,32 +7163,29 @@ def test_generate_path_lists_keep_caller_or_common_base(monkeypatch: pytest.Monk
     for input_paths in (relative_paths, absolute_paths):
         with assert_inputs_not_mutated({"input_paths": input_paths}):
             modules = generate(input_paths, input_file_type=InputFileType.Auto, formatters=formatters)
-        assert_generated_modules_output(modules, list_api_expected_dir)
+        assert_generated_modules_output(modules, name="api")
 
     run_generate_and_assert(
         input_=Path("file_b.json"),
         input_file_type=InputFileType.Auto,
-        expected_file=EXPECTED_MAIN_PATH / "jsonschema" / "path_list_single" / "file_b.py",
         formatters=formatters,
+        name="model",
     )
     run_generate_and_assert(
         input_=(source_dir / "file_b.json").read_text(encoding="utf-8"),
         input_file_type=InputFileType.Auto,
         input_filename="file_b.json",
-        expected_file=EXPECTED_MAIN_PATH / "jsonschema" / "path_list_single" / "file_b.py",
         formatters=formatters,
+        name="model",
     )
 
     single_modules = generate([Path("file_b.json")], input_file_type=InputFileType.Auto, formatters=formatters)
-    assert_generated_modules_output(
-        single_modules,
-        EXPECTED_MAIN_PATH / "jsonschema" / "path_list_single",
-    )
+    assert_generated_modules_output(single_modules, name="single")
 
     monkeypatch.chdir(tmp_path)
     with assert_inputs_not_mutated({"input_paths": absolute_paths}):
         modules = generate(absolute_paths, input_file_type=InputFileType.Auto, formatters=formatters)
-    assert_generated_modules_output(modules, list_api_expected_dir)
+    assert_generated_modules_output(modules, name="api")
 
     api_output = tmp_path / "api"
     with assert_inputs_not_mutated({"input_paths": absolute_paths}):
@@ -4932,13 +7195,13 @@ def test_generate_path_lists_keep_caller_or_common_base(monkeypatch: pytest.Monk
             output=api_output,
             formatters=formatters,
         )
-    assert_directory_content(api_output, list_file_expected_dir)
+    assert_directory_content(api_output, name="files")
 
     run_main_and_assert(
         input_path=source_dir,
         output_path=tmp_path / "cli",
         input_file_type="jsonschema",
-        expected_directory=directory_expected_dir,
+        name="cli",
     )
 
 
@@ -4973,14 +7236,8 @@ def test_generate_auto_path_list_reuses_detected_first_file(
                 encoding=encoding,
                 formatters=[Formatter.BLACK, Formatter.ISORT],
             )
-            assert_generated_modules_output(
-                modules,
-                EXPECTED_MAIN_PATH / "jsonschema" / "path_list_inputs_api",
-            )
-            assert_output(
-                f"{json.dumps(reads, indent=2)}\n",
-                EXPECTED_MAIN_PATH / "jsonschema" / "path_list_input_reads.txt",
-            )
+            assert_generated_modules_output(modules, name="api")
+            assert_output(f"{json.dumps(reads, indent=2)}\n", name="reads")
 
 
 def test_generate_modular_stdout_and_directory_match_fixture(output_dir: Path) -> None:
@@ -4988,14 +7245,13 @@ def test_generate_modular_stdout_and_directory_match_fixture(output_dir: Path) -
     generate_options = {
         "input_file_type": InputFileType.OpenAPI,
     }
-    expected_directory = EXPECTED_MAIN_PATH / "openapi" / "modular"
 
     with freeze_time(TIMESTAMP):
         generated = generate(OPEN_API_DATA_PATH / "modular.yaml", **generate_options)
-        assert_generated_modules_output(generated, expected_directory, transform=lambda output: f"{output}\n")
+        assert_generated_modules_output(generated, name="tree", transform=lambda output: f"{output}\n")
 
         generate(OPEN_API_DATA_PATH / "modular.yaml", output=output_dir, **generate_options)
-    assert_directory_content(output_dir, expected_directory)
+    assert_directory_content(output_dir, name="tree")
 
 
 def test_generate_multimodule_builtin_directory_matches_fixture(output_dir: Path) -> None:
@@ -5008,7 +7264,7 @@ def test_generate_multimodule_builtin_directory_matches_fixture(output_dir: Path
         disable_timestamp=True,
         all_exports_scope=AllExportsScope.Recursive,
     )
-    assert_directory_content(output_dir, EXPECTED_MAIN_PATH / "jsonschema" / "all_exports_multi_file")
+    assert_directory_content(output_dir)
 
 
 def test_generate_builtin_string_normalization_matches_fixture(output_file: Path) -> None:
@@ -5020,8 +7276,6 @@ def test_generate_builtin_string_normalization_matches_fixture(output_file: Path
         formatters=[Formatter.BUILTIN],
         use_double_quotes=True,
         disable_timestamp=True,
-        assert_func=assert_file_content,
-        expected_file=EXPECTED_MAIN_PATH / "jsonschema" / "person_use_double_quotes.py",
     )
 
 
@@ -5042,13 +7296,11 @@ def test_generate_builtin_string_normalization_module_split(output_dir: Path) ->
             "recursive",
             "--use-exact-imports",
         ],
-        expected_directory=EXPECTED_MAIN_PATH / "jsonschema" / "module_split_single",
     )
 
 
 @pytest.mark.allow_direct_assert
 def test_generated_modules_type_alias_is_exported() -> None:
-    """Test that GeneratedModules is exported from the module."""
     assert GeneratedModules is not None
 
 
@@ -5061,7 +7313,6 @@ def test_generate_returns_string_with_custom_file_header() -> None:
         input_file_type=InputFileType.JsonSchema,
         custom_file_header=custom_header,
         enable_version_header=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_custom_file_header.py",
     )
 
 
@@ -5080,7 +7331,7 @@ timestamp, version, and command metadata. The default `replace` mode preserves e
         "--disable-timestamp",
         "--enable-version-header",
     ],
-    golden_output="main/custom_file_header_prepend.py",
+    golden_output="main/main_general/main_custom_file_header_prepend.py",
     related_options=["--custom-file-header", "--custom-file-header-path", "--enable-version-header"],
 )
 def test_main_custom_file_header_prepend(output_file: Path) -> None:
@@ -5089,8 +7340,6 @@ def test_main_custom_file_header_prepend(output_file: Path) -> None:
         input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="custom_file_header_prepend.py",
         extra_args=[
             "--custom-file-header",
             "# Copyright {year}",
@@ -5113,7 +7362,20 @@ def test_generate_returns_string_with_custom_file_header_prepend() -> None:
         custom_file_header="# SPDX-License-Identifier: MIT",
         custom_file_header_mode=CustomFileHeaderMode.Prepend,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_custom_file_header_prepend.py",
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", [CustomFileHeaderMode.Replace, CustomFileHeaderMode.Prepend], ids=["replace", "prepend"]
+)
+def test_generate_custom_file_header_line_breaks_end_as_file_lines(mode: CustomFileHeaderMode) -> None:
+    """A CR or CRLF in a custom header is written as the file's newline, like the header's other line breaks."""
+    run_generate_and_assert(
+        input_=JSON_SCHEMA_DATA_PATH / "simple_string.json",
+        input_file_type=InputFileType.JsonSchema,
+        custom_file_header="# a\r# b\r\n# c\r\n",
+        custom_file_header_mode=mode,
+        disable_timestamp=True,
     )
 
 
@@ -5130,7 +7392,6 @@ def test_generate_returns_modules_with_custom_file_header_prepend() -> None:
 
     assert_generated_modules_output(
         result,
-        EXPECTED_MAIN_PATH / "jsonschema" / "custom_file_header_path_prepend_multi_file",
         transform=lambda output: f"{output}\n",
     )
 
@@ -5145,7 +7406,6 @@ def test_generate_custom_file_header_prepend_after_formatter_comment() -> None:
         custom_file_header='"""Module docstring."""\n\nimport sys',
         custom_file_header_mode=CustomFileHeaderMode.Prepend,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_prepend_after_formatter_comment.py",
     )
 
 
@@ -5159,7 +7419,6 @@ def test_generate_custom_file_header_prepend_after_formatter_docstring() -> None
         custom_file_header='"""Module docstring."""\n\nimport sys',
         custom_file_header_mode=CustomFileHeaderMode.Prepend,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_prepend_after_formatter_docstring.py",
     )
 
 
@@ -5173,43 +7432,36 @@ def test_generate_custom_file_header_prepend_after_formatter_parenthesized_docst
         custom_file_header='"""Module docstring."""\n\nimport sys',
         custom_file_header_mode=CustomFileHeaderMode.Prepend,
         disable_timestamp=True,
-        expected_file=(
-            EXPECTED_MAIN_PATH / "generate_custom_file_header_prepend_after_formatter_parenthesized_docstring.py"
-        ),
     )
 
 
 @pytest.mark.parametrize(
-    ("mode", "formatter", "expected_name"),
+    ("mode", "formatter"),
     [
         pytest.param(
             CustomFileHeaderMode.Replace,
             "add_docstring",
-            "generate_custom_comment_header_after_formatter_docstring.py",
             id="replace-docstring",
         ),
         pytest.param(
             CustomFileHeaderMode.Prepend,
             "add_docstring",
-            "generate_custom_comment_header_prepend_after_formatter_docstring.py",
             id="prepend-docstring",
         ),
         pytest.param(
             CustomFileHeaderMode.Replace,
             "add_parenthesized_docstring",
-            "generate_custom_comment_header_after_formatter_parenthesized_docstring.py",
             id="replace-parenthesized-docstring",
         ),
         pytest.param(
             CustomFileHeaderMode.Replace,
             "add_comment",
-            "generate_custom_comment_header_after_formatter_comment.py",
             id="replace-comment",
         ),
     ],
 )
 def test_generate_custom_comment_header_keeps_formatter_docstring_first(
-    mode: CustomFileHeaderMode, formatter: str, expected_name: str
+    mode: CustomFileHeaderMode, formatter: str
 ) -> None:
     """Keep a formatter docstring as the module docstring under a comment-only header."""
     run_generate_and_assert(
@@ -5220,7 +7472,30 @@ def test_generate_custom_comment_header_keeps_formatter_docstring_first(
         custom_file_header="# My header",
         custom_file_header_mode=mode,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / expected_name,
+    )
+
+
+def test_generate_custom_file_header_with_a_backslash_continued_blank_line(tmp_path: Path, output_file: Path) -> None:
+    """Place the future import before the import of a header whose blank line is continued by a backslash."""
+    header_path = tmp_path / "header.txt"
+    header_path.write_text("# Header\n\\\n\nimport os\n", encoding="utf-8")
+    input_path = tmp_path / "schema.json"
+    input_path.write_text(
+        '{"type": "object", "title": "A", "properties": {"a": {"type": "string"}}}',
+        encoding="utf-8",
+    )
+
+    run_main_and_assert(
+        input_path=input_path,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[
+            "--disable-timestamp",
+            "--formatters",
+            "builtin",
+            "--custom-file-header-path",
+            str(header_path),
+        ],
     )
 
 
@@ -5319,8 +7594,6 @@ def test_custom_file_header_prepend_preserves_future_import_text(output_file: Pa
         input_path=JSON_SCHEMA_DATA_PATH / "custom_file_header_schema_description_future.json",
         output_path=output_file,
         input_file_type="jsonschema",
-        assert_func=assert_file_content,
-        expected_file="jsonschema/custom_file_header_schema_description_future.py",
         extra_args=[
             "--custom-file-header",
             "# SPDX-License-Identifier: MIT",
@@ -5340,7 +7613,6 @@ def test_generate_returns_string_with_custom_file_header_and_code() -> None:
         input_=json_schema,
         input_file_type=InputFileType.JsonSchema,
         custom_file_header=custom_header,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_custom_file_header_and_code.py",
     )
 
 
@@ -5352,7 +7624,6 @@ def test_generate_custom_file_header_preserves_runtime_target_tokenizer_boundary
         custom_file_header_path=DATA_PATH / "custom_file_header_with_newer_target_syntax.txt",
         target_python_version=PythonVersion.PY_312,
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_with_newer_target_syntax.py",
     )
 
 
@@ -5364,7 +7635,6 @@ def test_generate_custom_file_header_does_not_treat_fstring_as_docstring() -> No
         custom_file_header_path=DATA_PATH / "custom_file_header_with_fstring.txt",
         target_python_version=PythonVersion.PY_312,
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_with_fstring.py",
     )
 
 
@@ -5375,7 +7645,6 @@ def test_generate_custom_file_header_does_not_treat_postfix_call_as_docstring() 
         input_file_type=InputFileType.JsonSchema,
         custom_file_header_path=DATA_PATH / "custom_file_header_with_postfix_call.txt",
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_with_postfix_call.py",
     )
 
 
@@ -5386,7 +7655,6 @@ def test_generate_custom_file_header_with_form_feed() -> None:
         input_file_type=InputFileType.JsonSchema,
         custom_file_header_path=DATA_PATH / "custom_file_header_with_form_feed.txt",
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_with_form_feed.py",
     )
 
 
@@ -5397,7 +7665,6 @@ def test_generate_custom_file_header_comments_only_fast_path() -> None:
         input_file_type=InputFileType.JsonSchema,
         custom_file_header_path=DATA_PATH / "custom_file_header_fast_path.txt",
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_comments_only.py",
     )
 
 
@@ -5409,7 +7676,6 @@ def test_generate_custom_file_header_with_parenthesized_docstring() -> None:
         custom_file_header_path=DATA_PATH / "custom_file_header_with_parenthesized_docstring.txt",
         target_python_version=PythonVersion.PY_312,
         formatters=[],
-        expected_file=EXPECTED_MAIN_PATH / "generate_custom_file_header_with_parenthesized_docstring.py",
     )
 
 
@@ -5422,7 +7688,6 @@ def test_generate_returns_string_with_custom_file_header_no_future() -> None:
         input_file_type=InputFileType.JsonSchema,
         custom_file_header=custom_header,
         disable_future_imports=True,
-        expected_file=EXPECTED_MAIN_PATH / "generate_returns_string_with_custom_file_header_no_future.py",
     )
 
 
@@ -5434,12 +7699,11 @@ def test_generate_with_dict_jsonschema() -> None:
         input_=jsonschema_dict,
         input_file_type=InputFileType.JsonSchema,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "dict_input" / "jsonschema.py",
         assert_input_unchanged=True,
     )
 
 
-def test_generate_with_dict_jsonschema_boolean_exclusive_bounds_keeps_input_unchanged(tmp_path: Path) -> None:
+def test_generate_with_dict_jsonschema_boolean_exclusive_bounds_keeps_input_unchanged() -> None:
     """Test boolean exclusive bounds in dict input are normalized without mutating the caller's schema."""
     schema: dict[str, object] = {
         "type": "object",
@@ -5453,26 +7717,11 @@ def test_generate_with_dict_jsonschema_boolean_exclusive_bounds_keeps_input_unch
             },
         },
     }
-    expected_file = tmp_path / "expected.py"
-    expected_file.write_text(
-        """# generated by datamodel-codegen:
-#   filename:  <dict>
-
-from __future__ import annotations
-
-from pydantic import BaseModel, confloat
-
-
-class Model(BaseModel):
-    score: confloat(ge=0.0, lt=10.0) | None = None""",
-        encoding="utf-8",
-    )
 
     run_generate_and_assert(
         input_=schema,
         input_file_type=InputFileType.JsonSchema,
         disable_timestamp=True,
-        expected_file=expected_file,
         assert_input_unchanged=True,
     )
 
@@ -5485,13 +7734,11 @@ def test_generate_with_dict_openapi() -> None:
         input_=openapi_dict,
         input_file_type=InputFileType.OpenAPI,
         disable_timestamp=True,
-        expected_file=EXPECTED_MAIN_PATH / "dict_input" / "openapi.py",
         assert_input_unchanged=True,
     )
 
 
 def test_generate_with_dict_auto_raises_error() -> None:
-    """Test generate() with dict input + Auto raises error."""
     from tests.data.dict_input import auto_error_dict
 
     with pytest.raises(Error, match="input_file_type=Auto is not supported for dict input"):
@@ -5499,7 +7746,6 @@ def test_generate_with_dict_auto_raises_error() -> None:
 
 
 def test_generate_with_dict_graphql_raises_error() -> None:
-    """Test generate() with dict input + GraphQL raises error."""
     from tests.data.dict_input import graphql_error_dict
 
     with pytest.raises(Error, match="Dict input is not supported for GraphQL"):
@@ -5507,7 +7753,6 @@ def test_generate_with_dict_graphql_raises_error() -> None:
 
 
 def test_generate_with_dict_xmlschema_raises_error() -> None:
-    """Test generate() with dict input + XML Schema raises error."""
     from tests.data.dict_input import auto_error_dict
 
     with pytest.raises(Error, match="Dict input is not supported for xmlschema"):
@@ -5527,9 +7772,7 @@ def test_generate_with_dict_openapi_validation_warns() -> None:
             input_file_type=InputFileType.OpenAPI,
             validation=True,
             disable_timestamp=True,
-            expected_file=EXPECTED_MAIN_PATH / "dict_input" / "openapi.py",
         )
-        # Check that both deprecated warning and dict input warning were raised
         assert_warnings_contain(w, "deprecated", "dict input")
 
 
@@ -5547,7 +7790,6 @@ def test_generate_with_dict_raw_data_types_raises_error(input_file_type: InputFi
 
 
 def test_generate_with_config_object(output_file: Path) -> None:
-    """Test generate() with GenerateConfig object."""
     from datamodel_code_generator.model.pydantic_v2 import UnionMode
     from datamodel_code_generator.types import StrictTypes
 
@@ -5566,7 +7808,7 @@ def test_generate_with_config_object(output_file: Path) -> None:
         input_='{"type": "object", "properties": {"userName": {"type": "string"}}}',
         config=config,
     )
-    assert_file_content(output_file, "generate_with_config_object.py")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 _EXTRA_TEMPLATE_COMMENT = "safe comment\rprint('PWNED')\nraise SystemExit(1)\vimport os\fexec('PWNED')"
@@ -5595,7 +7837,6 @@ _BUILTIN_TEMPLATE_RESERVED_DATA_PATH = JSON_SCHEMA_DATA_PATH / "extra_data_built
 _BUILTIN_TEMPLATE_TYPED_DICT_DATA_PATH = JSON_SCHEMA_DATA_PATH / "extra_data_builtin_template_typed_dict.json"
 _BUILTIN_TEMPLATE_CUSTOM_DIR = DATA_PATH / "templates_builtin_template_data"
 _BUILTIN_TEMPLATE_INCLUDE_ONLY_DIR = DATA_PATH / "templates_include_only"
-_BUILTIN_TEMPLATE_EXPECTED_PATH = EXPECTED_MAIN_PATH / "template_data"
 
 
 def _generate_with_extra_template_comment(input_: str, **generate_kwargs: Any) -> str:
@@ -5705,7 +7946,7 @@ def test_generate_builtin_template_data_is_non_executing() -> None:
     if not isinstance(generated, str):  # pragma: no cover
         pytest.fail(f"Expected generate() to return str, got {type(generated).__name__}")
     validate_generated_code(generated, "<generated>")
-    assert_output(f"{generated}\n", _BUILTIN_TEMPLATE_EXPECTED_PATH / "api_builtin_config.py")
+    assert_output(f"{generated}\n", suffix=".py")
     tree = ast.parse(generated)
     marker_assignments = [
         node
@@ -5718,24 +7959,21 @@ def test_generate_builtin_template_data_is_non_executing() -> None:
 
 
 @pytest.mark.parametrize(
-    ("output_model_type", "template_data_path", "expected_file"),
+    ("output_model_type", "template_data_path"),
     [
         pytest.param(
             "pydantic_v2.BaseModel",
             _BUILTIN_TEMPLATE_CONFIG_DATA_PATH,
-            _BUILTIN_TEMPLATE_EXPECTED_PATH / "builtin_config.py",
             id="pydantic-config",
         ),
         pytest.param(
             "msgspec.Struct",
             _BUILTIN_TEMPLATE_MSGSPEC_DATA_PATH,
-            _BUILTIN_TEMPLATE_EXPECTED_PATH / "builtin_msgspec.py",
             id="msgspec-base-class-kwargs",
         ),
         pytest.param(
             "typing.TypedDict",
             _BUILTIN_TEMPLATE_TYPED_DICT_DATA_PATH,
-            _BUILTIN_TEMPLATE_EXPECTED_PATH / "builtin_typed_dict.py",
             id="typed-dict-extra-items",
         ),
     ],
@@ -5744,7 +7982,6 @@ def test_main_builtin_template_data_is_non_executing(
     output_file: Path,
     output_model_type: str,
     template_data_path: Path,
-    expected_file: Path,
 ) -> None:
     """Keep built-in CLI template data literal-only with fixture-backed output."""
     run_main_and_assert(
@@ -5762,9 +7999,42 @@ def test_main_builtin_template_data_is_non_executing(
             "--extra-template-data",
             str(template_data_path),
         ],
-        assert_func=assert_file_content,
-        expected_file=expected_file,
     )
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param('{"title": "Model", "type": "object", "properties": {"name": {"type": "string"}}}', id="model"),
+        pytest.param('{"title": "Model", "type": "string"}', id="root-model"),
+    ],
+)
+def test_main_pydantic_v2_config_warns_for_keys_it_leaves_out(output_file: Path, tmp_path: Path, schema: str) -> None:
+    """Warn for the keys of the config template data that a Pydantic v2 model leaves out of model_config (#7001)."""
+    input_path = tmp_path / "schema.json"
+    input_path.write_text(schema, encoding="utf-8")
+    template_data_path = tmp_path / "extra_template_data.json"
+    template_data_path.write_text(
+        json.dumps({"Model": {"config": {"validate_assignment": True, "str_strip_whitespace": True, "frozen": True}}}),
+        encoding="utf-8",
+    )
+    with pytest.warns(
+        UserWarning, match="The config of Model sets 'validate_assignment', 'str_strip_whitespace', which"
+    ):
+        run_main_and_assert(
+            input_path=input_path,
+            output_path=output_file,
+            input_file_type="jsonschema",
+            extra_args=[
+                "--disable-timestamp",
+                "--formatters",
+                "builtin",
+                "--output-model-type",
+                "pydantic_v2.BaseModel",
+                "--extra-template-data",
+                str(template_data_path),
+            ],
+        )
 
 
 def test_main_rejects_reserved_builtin_template_data(capsys: pytest.CaptureFixture[str], output_file: Path) -> None:
@@ -5824,8 +8094,6 @@ def test_main_custom_template_data_remains_unrestricted(output_file: Path) -> No
             "--extra-template-data",
             str(_BUILTIN_TEMPLATE_RESERVED_DATA_PATH),
         ],
-        assert_func=assert_file_content,
-        expected_file=_BUILTIN_TEMPLATE_EXPECTED_PATH / "custom_template.py",
     )
 
 
@@ -5849,7 +8117,7 @@ def test_generate_extra_template_data_comment_object_is_safe() -> None:
     assert_no_uncommented_generated_code(generated, forbidden_starts=("__import__(",))
 
 
-@pytest.mark.skipif(sys.version_info < (3, 12), reason="type statement requires Python 3.12+")
+@needs("type-statements")
 @pytest.mark.skipif(version.parse(black.__version__) < version.parse("23.3.0"), reason="black too old")
 def test_generate_extra_template_data_comment_is_safe_for_type_statement() -> None:
     """Ensure type statement comments cannot add Python statements."""
@@ -5862,7 +8130,6 @@ def test_generate_extra_template_data_comment_is_safe_for_type_statement() -> No
 
 
 def test_generate_config_with_union_mode() -> None:
-    """Test GenerateConfig with union_mode field."""
     config = GenerateConfig(
         output_model_type=DataModelType.PydanticV2BaseModel,
         union_mode=UnionMode.left_to_right,
@@ -5871,12 +8138,10 @@ def test_generate_config_with_union_mode() -> None:
     run_generate_and_assert(
         input_='{"type": "object", "properties": {"value": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}}',
         config=config,
-        expected_file=EXPECTED_MAIN_PATH / "generate_config_union_mode.py",
     )
 
 
 def test_generate_with_config_and_kwargs_raises_error(output_file: Path) -> None:
-    """Test generate() raises error when both config and kwargs are provided."""
     from datamodel_code_generator.model.pydantic_v2 import UnionMode
     from datamodel_code_generator.types import StrictTypes
 
@@ -5885,7 +8150,6 @@ def test_generate_with_config_and_kwargs_raises_error(output_file: Path) -> None
         input_filename="test.json",
         output_model_type=DataModelType.PydanticV2BaseModel,
     )
-    # Passing both config and kwargs should raise ValueError
     with pytest.raises(ValueError, match="Cannot specify both 'config' and keyword arguments"):
         generate(
             input_='{"type": "object", "properties": {"name": {"type": "string"}}}',
@@ -5902,7 +8166,7 @@ def test_generate_disposes_parser_when_parse_raises(parse_error: BaseException, 
     parser = mocker.Mock()
     parser.parse.side_effect = parse_error
     parser.dispose.side_effect = RuntimeError("dispose failed")
-    mocker.patch.object(datamodel_code_generator, "_build_parser", return_value=parser)
+    mocker.patch("datamodel_code_generator._generation._build_parser", return_value=parser)
 
     with pytest.raises(type(parse_error)) as exc_info:
         generate("{}", input_file_type=InputFileType.JsonSchema, formatters=[])
@@ -5912,7 +8176,6 @@ def test_generate_disposes_parser_when_parse_raises(parse_error: BaseException, 
 
 
 def test_parser_with_config_and_options_raises_error() -> None:
-    """Test Parser raises error when both config and options are provided."""
     from datamodel_code_generator.config import ParserConfig
     from datamodel_code_generator.model.base import DataModel, DataModelFieldBase
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
@@ -5933,7 +8196,6 @@ def test_parser_with_config_and_options_raises_error() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_jsonschema_parser_with_explicit_target_datetime_class() -> None:
-    """Test JsonSchemaParser with explicit target_datetime_class option."""
     from datamodel_code_generator.format import DatetimeClassType
     from datamodel_code_generator.parser.jsonschema import JsonSchemaParser
 
@@ -5943,7 +8205,6 @@ def test_jsonschema_parser_with_explicit_target_datetime_class() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_openapi_parser_with_explicit_wrap_string_literal() -> None:
-    """Test OpenAPIParser with explicit wrap_string_literal option."""
     from datamodel_code_generator.parser.openapi import OpenAPIParser
 
     parser = OpenAPIParser(
@@ -5955,7 +8216,6 @@ def test_openapi_parser_with_explicit_wrap_string_literal() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_graphql_parser_with_explicit_target_datetime_class() -> None:
-    """Test GraphQLParser with explicit target_datetime_class option."""
     from datamodel_code_generator.format import DatetimeClassType
     from datamodel_code_generator.parser.graphql import GraphQLParser
 
@@ -6069,6 +8329,20 @@ def test_aliases_unparsable_json(
     )
 
 
+def test_json_config_depth_limit_applies_to_a_file_object() -> None:
+    """Refuse a file object that nests deeper than the field allows, as the same text given as a string is.
+
+    Only the Python API can give a file object, so the command line cannot reach it.
+    """
+    text = '{"a":' * 70 + "1" + "}" * 70
+    messages = []
+    for source in (text, StringIO(text)):
+        with pytest.raises(JsonConfigError) as error:
+            load_json_config_field("client_protocols", source)
+        messages.append(str(error.value))
+    assert_output("\n".join(messages) + "\n")
+
+
 def test_default_values_non_dict(output_file: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Test --default-values with non-dict JSON file returns error."""
     run_main_and_assert(
@@ -6109,8 +8383,40 @@ def test_use_annotated_deprecation_warning_pydantic_v2(output_file: Path) -> Non
         )
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected_stderr_contains"),
+    [
+        pytest.param(
+            ["--output-model-type", "pydantic_v2.BaseModel"],
+            "DeprecationWarning: Pydantic v2 with --use-annotated is recommended",
+            id="model-run-options",
+        ),
+        pytest.param(
+            ["--allow-extra-fields"],
+            "DeprecationWarning: --allow-extra-fields is deprecated",
+            id="config",
+        ),
+    ],
+)
+def test_option_warning_as_error_fails_the_run(
+    extra_args: list[str], expected_stderr_contains: str, output_file: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A warning turned into an error while the options are processed fails the run with exit 2 (#5212)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        run_main_and_assert(
+            input_path=JSON_SCHEMA_DATA_PATH / "simple_string.json",
+            output_path=output_file,
+            input_file_type="jsonschema",
+            extra_args=extra_args,
+            expected_exit=Exit.ERROR,
+            capsys=capsys,
+            expected_stderr_contains=expected_stderr_contains,
+            output_should_not_exist=True,
+        )
+
+
 def test_use_annotated_no_warning_with_flag(output_file: Path) -> None:
-    """Test that no warning is emitted when --use-annotated is explicitly set."""
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         run_main_and_assert(
@@ -6123,7 +8429,6 @@ def test_use_annotated_no_warning_with_flag(output_file: Path) -> None:
 
 
 def test_use_annotated_no_warning_with_no_flag(output_file: Path) -> None:
-    """Test that no warning is emitted when --no-use-annotated is explicitly set."""
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         run_main_and_assert(
@@ -6137,7 +8442,6 @@ def test_use_annotated_no_warning_with_no_flag(output_file: Path) -> None:
 
 @pytest.mark.allow_direct_assert
 def test_import_generate_config_from_top_level() -> None:
-    """Test that GenerateConfig can be imported from top-level module."""
     from datamodel_code_generator import GenerateConfig as TopLevelGenerateConfig
 
     assert TopLevelGenerateConfig is not None
@@ -6145,12 +8449,10 @@ def test_import_generate_config_from_top_level() -> None:
 
 
 def test_generate_with_imported_config_from_top_level() -> None:
-    """Test generate() with GenerateConfig imported from top-level."""
     config = datamodel_code_generator.GenerateConfig(class_name="TestModel", disable_timestamp=True)
     run_generate_and_assert(
         input_='{"type": "object"}',
         config=config,
-        expected_file=EXPECTED_MAIN_PATH / "generate_with_imported_config_from_top_level.py",
     )
 
 
@@ -6167,14 +8469,14 @@ def test_config_models_allow_internal_model_extra_options() -> None:
 
 @pytest.mark.allow_direct_assert
 def test_all_exports_includes_generate_config() -> None:
-    """Test that __all__ includes GenerateConfig."""
     assert "GenerateConfig" in datamodel_code_generator.__all__
 
 
 @pytest.mark.parametrize(
-    ("family", "target", "formatters"),
+    ("date", "family", "target", "formatters"),
     [
         pytest.param(
+            date,
             family,
             target,
             formatters,
@@ -6184,12 +8486,24 @@ def test_all_exports_includes_generate_config() -> None:
                 reason="Installed Black does not support this target",
             ),
         )
+        for date, targets in (
+            ("20260909", ("310", "311", "312", "313", "314")),
+            ("20261015", ("310", "311", "312", "313", "314", "315")),
+            ("20261017", ("310", "311", "312", "313", "314", "315")),
+            ("20261027", ("310", "311", "312", "313", "314", "315")),
+            ("20261104", ("310", "311", "312", "313", "314", "315")),
+            ("20261106", ("310", "311", "312", "313", "314", "315")),
+            ("20261111", ("310", "311", "312", "313", "314", "315")),
+            ("20261112", ("310", "311", "312", "313", "314", "315")),
+            ("20261113", ("310", "311", "312", "313", "314", "315")),
+        )
         for family in ("standard", "practical")
-        for target in ("310", "311", "312", "313", "314")
+        for target in targets
         for formatters in ([], ["black", "isort"], ["ruff-check", "ruff-format"])
     ],
 )
 def test_builtin_preset_formatter_selection(
+    date: str,
     family: str,
     target: str,
     formatters: list[str],
@@ -6207,18 +8521,15 @@ def test_builtin_preset_formatter_selection(
                 "--output",
                 str(output_file),
                 "--preset",
-                f"{family}-py{target}-20260909",
+                f"{family}-py{target}-{date}",
                 *(["--formatters", *formatters] if formatters else []),
             ],
             use_builtin_default_formatter=False,
         )
-    assert_output(
-        output_file.read_text(encoding="utf-8"),
-        EXPECTED_MAIN_PATH / "formatter_policy" / f"{family}-{target}-{formatters[0] if formatters else 'builtin'}.py",
-    )
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
     assert_output(
         "\n".join(str(item.message) for item in recorded if "Default formatters" in str(item.message)),
-        EXPECTED_MAIN_PATH / "formatter_policy" / "no_warning.txt",
+        name="warnings",
     )
 
 
@@ -6261,16 +8572,8 @@ def test_formatter_policy_warning(mode: str, api: bool, output_file: Path) -> No
                 use_builtin_default_formatter=False,
             )
     formatter_warnings = "\n".join(str(item.message) for item in recorded if "Default formatters" in str(item.message))
-    assert_output(
-        formatter_warnings,
-        EXPECTED_MAIN_PATH
-        / "formatter_policy"
-        / ("warning.txt" if mode in {"implicit", "old-preset"} else "no_warning.txt"),
-    )
-    assert_output(
-        output_file.read_text(encoding="utf-8"),
-        EXPECTED_MAIN_PATH / "formatter_policy" / f"{mode}-{'api' if api else 'cli'}.py",
-    )
+    assert_output(formatter_warnings, name="warnings")
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
 
 
 @pytest.mark.parametrize("mode", ["builtin", "ruff", "black", "empty", "implicit"])
@@ -6294,11 +8597,407 @@ def test_formatter_policy_pyproject(mode: str, override: bool, output_file: Path
         )
     assert_output(
         "\n".join(str(item.message) for item in recorded if "Default formatters" in str(item.message)),
-        EXPECTED_MAIN_PATH
-        / "formatter_policy"
-        / ("warning.txt" if mode == "implicit" and not override else "no_warning.txt"),
+        name="warnings",
     )
-    assert_output(
-        output_file.read_text(encoding="utf-8"),
-        EXPECTED_MAIN_PATH / "formatter_policy" / f"pyproject-{mode}-{'override' if override else 'configured'}.py",
+    assert_output(output_file.read_text(encoding="utf-8"), suffix=".py")
+
+
+@pytest.mark.parametrize(
+    ("input_name", "args"),
+    [
+        pytest.param(
+            "allof_required_inherited_dataclass_metadata.yaml",
+            ["--output-model-type", "dataclasses.dataclass"],
+            id="constructor-ordering",
+        ),
+        pytest.param(
+            "redundant_reference_null.yaml", ["--strict-nullable", "--omit-redundant-reference-null"], id="decisions"
+        ),
+    ],
+)
+@freeze_time(TIMESTAMP)
+def test_generation_without_parse_checks(
+    monkeypatch: pytest.MonkeyPatch, output_file: Path, input_name: str, args: list[str]
+) -> None:
+    """Generation with the finality check off, as users run it, writes what the checked run writes."""
+    monkeypatch.setenv(CHECK_FACT_FINALITY_ENV, "0")
+    run_main_and_assert(
+        input_path=OPEN_API_DATA_PATH / input_name,
+        output_path=output_file,
+        input_file_type="openapi",
+        extra_args=args,
     )
+
+
+_IMPORT_ALIAS_PATH = JSON_SCHEMA_DATA_PATH / "import_alias_late_types"
+_DATE_MESSAGE = "Input should be a valid date"
+_STATE_MESSAGE = "Input should be 'UNWRAPPED'"
+_WHEN_DATE = json.dumps({"Item.when": "datetime.date"})
+
+
+class _AliasPayload(NamedTuple):
+    valid_json: str
+    invalid_json: str
+    error_type: str
+    field: str
+    value: object
+
+
+_WHEN_PAYLOAD = _AliasPayload(
+    '{"when": "2024-01-02"}', '{"when": "x"}', "date_from_datetime_parsing", "when", dt.date(2024, 1, 2)
+)
+_WHEN_LIST_PAYLOAD = _AliasPayload(
+    '{"when": ["2024-01-02"]}', '{"when": [null]}', "date_type", "when", [dt.date(2024, 1, 2)]
+)
+
+
+@pytest.mark.parametrize(
+    ("input_name", "args", "payload", "imports"),
+    [
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="issue-pydantic_v2.BaseModel",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "pydantic_v2.dataclass", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="issue-pydantic_v2.dataclass",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--preset", "standard-py314-20261127", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="issue-preset",
+        ),
+        pytest.param(
+            "item_alone.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="alone",
+        ),
+        pytest.param(
+            "item_required.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD._replace(invalid_json='{"when": null}', error_type="date_type"),
+            True,
+            id="required",
+        ),
+        pytest.param(
+            "same_model.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="same_model",
+        ),
+        pytest.param(
+            "stdlib.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Item.amount": "decimal.Decimal", "Item.ident": "uuid.UUID"}),
+            ],
+            _AliasPayload('{"amount": "1.5"}', '{"amount": "x"}', "decimal_parsing", "amount", Decimal("1.5")),
+            True,
+            id="stdlib-pydantic_v2.BaseModel",
+        ),
+        pytest.param(
+            "stdlib.json",
+            [
+                *("--output-model-type", "dataclasses.dataclass", "--type-overrides"),
+                json.dumps({"Item.amount": "decimal.Decimal", "Item.ident": "uuid.UUID"}),
+            ],
+            None,
+            True,
+            id="stdlib-dataclasses.dataclass",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Item.when": "datetime.date | None"}),
+            ],
+            _WHEN_PAYLOAD,
+            True,
+            id="annotation",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Item.when": "list[datetime.date]"}),
+            ],
+            _WHEN_LIST_PAYLOAD,
+            True,
+            id="annotation_list",
+        ),
+        pytest.param(
+            "union.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Item.opt": "datetime.date | int | None"}),
+            ],
+            _AliasPayload(
+                '{"opt": "2024-01-02"}', '{"opt": "x"}', "date_from_datetime_parsing", "opt", dt.date(2024, 1, 2)
+            ),
+            True,
+            id="annotation_union_int",
+        ),
+        pytest.param(
+            "model_level.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", json.dumps({"Day": "datetime.date"})],
+            _WHEN_PAYLOAD,
+            True,
+            id="model_level",
+        ),
+        pytest.param(
+            "model_level.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Day": "list[datetime.date]"}),
+            ],
+            _WHEN_LIST_PAYLOAD,
+            True,
+            id="model_level_annotation_list",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE),
+                "--type-overrides-replace-whole-type",
+            ],
+            _WHEN_PAYLOAD,
+            True,
+            id="replace_whole_type",
+        ),
+        pytest.param(
+            "item_python_type.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="python_type_field",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "dataclasses.dataclass", "--type-overrides", _WHEN_DATE],
+            None,
+            True,
+            id="issue-dataclasses.dataclass",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "typing.TypedDict", "--type-overrides", _WHEN_DATE],
+            None,
+            True,
+            id="issue-typing.TypedDict",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "msgspec.Struct", "--type-overrides", _WHEN_DATE],
+            None,
+            True,
+            id="issue-msgspec.Struct",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            [
+                *("--output-model-type", "pydantic_v2.BaseModel", "--type-overrides"),
+                json.dumps({"Item.when": "pendulum.date"}),
+            ],
+            None,
+            False,
+            id="other_identity",
+        ),
+        pytest.param(
+            "item_and_plain.json",
+            ["--output-model-type", "pydantic_v2.BaseModel"],
+            _WHEN_PAYLOAD,
+            True,
+            id="no_override",
+        ),
+        pytest.param(
+            "unaliased.json",
+            ["--output-model-type", "pydantic_v2.BaseModel", "--type-overrides", _WHEN_DATE],
+            _WHEN_PAYLOAD,
+            True,
+            id="unaliased_control",
+        ),
+    ],
+)
+def test_type_overrides_spell_the_module_import_alias(
+    output_file: Path, input_name: str, args: list[str], payload: _AliasPayload | None, *, imports: bool
+) -> None:
+    """A type a type override writes names the alias the module gave its import where a field name hides it (#7601).
+
+    The module aliases ``from datetime import date as date_aliased`` because ``Item`` has a field ``date``; the
+    override of ``Item.when``, written after that decision, names the alias too, whichever channel it renders by: the
+    class name a class override writes, the annotation text of an annotation override, a model-level override, the
+    whole type, also where an ``x-python-type`` field beside it makes the module decide its aliases from its structured
+    imports. The bare ``date`` resolved to the field's default (None) in a Pydantic class body: ``date | None``
+    failed at import, and ``date``, ``list[date]`` and ``date | int`` rejected every valid date. The dataclass,
+    TypedDict and msgspec outputs (no alias of ``date`` there), another identity of the same name (``pendulum.date``,
+    which the module binds as ``date_aliased_1`` and is not installed), the input without the override and an override
+    that is the only ``date`` of the module keep their output.
+    """
+    run_main_and_assert(
+        input_path=_IMPORT_ALIAS_PATH / input_name,
+        output_path=output_file,
+        input_file_type="jsonschema",
+        extra_args=[*args, "--formatters", "builtin", "--disable-timestamp"],
+        force_exec_validation=imports,
+    )
+    if payload is not None:
+        assert_generated_model_json_validation(
+            output_file,
+            module_name="import_alias_late_types",
+            model_name="Item",
+            valid_json=payload.valid_json,
+            invalid_json=payload.invalid_json,
+            expected_error_type=payload.error_type,
+            expected_attribute_path=(payload.field,),
+            expected_attribute_value=payload.value,
+        )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["--type-overrides", _WHEN_DATE], id="modular"),
+        pytest.param(["--use-exact-imports", "--type-overrides", _WHEN_DATE], id="modular_exact_imports"),
+        pytest.param(
+            ["--all-exports-scope", "recursive", "--type-overrides", _WHEN_DATE], id="modular_all_exports_recursive"
+        ),
+    ],
+)
+def test_type_overrides_spell_the_module_import_alias_in_a_package(output_dir: Path, args: list[str]) -> None:
+    """The overridden ``a.Item.when`` names the alias module ``a`` gave ``date`` beside its field ``date`` (#7601).
+
+    Module ``a`` dropped the aliased import, which no type of it named, and wrote ``when: date | None``, which failed at
+    import; ``b.Plain`` keeps its own ``date``, and ``__init__.py`` keeps its exports.
+    """
+    run_main_and_assert(
+        input_path=_IMPORT_ALIAS_PATH / "modules.json",
+        output_path=output_dir,
+        input_file_type="jsonschema",
+        extra_args=[
+            *("--output-model-type", "pydantic_v2.BaseModel", "--formatters", "builtin", "--disable-timestamp"),
+            *args,
+        ],
+        force_exec_validation=True,
+        runtime_validation_module="a",
+        runtime_validation_model_name="Item",
+        runtime_validation_data={"when": "2024-01-02"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_name", "module", "model", "data", "invalid", "message", "python"),
+    [
+        pytest.param(
+            "collapse_scalar.json",
+            "b",
+            "Item",
+            {"when": "2024-01-02"},
+            {"when": "x"},
+            _DATE_MESSAGE,
+            "3.10",
+            id="scalar",
+        ),
+        pytest.param(
+            "collapse_list.json",
+            "b",
+            "Item",
+            {"when": ["2024-01-02"], "other": {"days": ["2024-01-02"]}},
+            {"when": [None]},
+            _DATE_MESSAGE,
+            "3.10",
+            id="list",
+        ),
+        pytest.param(
+            "collapse_aliasing_root.json",
+            "a",
+            "Other",
+            {"days": ["2024-01-01"], "d2": "2024-01-02"},
+            {"days": [None]},
+            _DATE_MESSAGE,
+            "3.10",
+            id="aliasing_root",
+        ),
+        pytest.param(
+            "collapse_aliasing_root_mirror.json",
+            "b",
+            "Other",
+            {"days": ["2024-01-01"], "d2": "2024-01-02"},
+            {"days": [None]},
+            _DATE_MESSAGE,
+            "3.10",
+            id="aliasing_root_mirror",
+        ),
+        pytest.param(
+            "collapse_module_symbol.json",
+            "a",
+            "Other",
+            {"states": ["WRAPPED"]},
+            {"states": ["OPEN"]},
+            _STATE_MESSAGE,
+            "3.11",
+            id="module_symbol",
+        ),
+        pytest.param(
+            "collapse_module_symbol_mirror.json",
+            "b",
+            "Other",
+            {"states": ["WRAPPED"]},
+            {"states": ["OPEN"]},
+            _STATE_MESSAGE,
+            "3.11",
+            id="module_symbol_mirror",
+        ),
+    ],
+)
+def test_collapse_root_models_spell_the_module_import_alias(
+    output_dir: Path,
+    input_name: str,
+    module: str,
+    model: str,
+    data: dict[str, object],
+    invalid: dict[str, object],
+    message: str,
+    python: str,
+) -> None:
+    """A root type collapse copies into another module names the binding that module gave ``date`` (#7604, #7615).
+
+    ``b`` aliases ``date`` beside its field ``Item.date``; the collapsed ``a.Day`` wrote ``date | None``, which failed
+    at import, and ``a.Days`` wrote ``list[date] | None``, which rejected every valid date. Module ``a``, whose
+    ``Other.days`` holds the same root type and which has no field ``date``, keeps ``list[date]``. The other way
+    round, ``b.Days`` of the aliasing module ``b`` carried ``date_aliased`` into ``a.Other.days``, and ``a``, which
+    aliased nothing, imported only ``date as date_aliased`` and left its own ``d2: date`` unbound; it now writes
+    ``date`` throughout. With the module names swapped the receiving module is prepared first and was right already.
+    The same holds for a root typed by a module-qualified ``x-python-import`` name (``sslproto.SSLProtocolState`` of
+    ``asyncio``, which ``b`` imports as ``asyncio_aliased`` beside its field ``asyncio``): ``a`` imports the module
+    bare and spells ``asyncio.sslproto...`` with it, where it spelled the qualifier ``asyncio_aliased`` of the other
+    module's import and left it unbound. ``SSLProtocolState`` exists from Python 3.11 on, so those outputs target 3.11.
+    """
+    run_main_and_assert(
+        input_path=_IMPORT_ALIAS_PATH / input_name,
+        output_path=output_dir,
+        input_file_type="jsonschema",
+        extra_args=[
+            *("--output-model-type", "pydantic_v2.BaseModel", "--collapse-root-models"),
+            *("--formatters", "builtin", "--disable-timestamp", "--target-python-version", python),
+        ],
+        force_exec_validation=True,
+        runtime_validation_module=module,
+        runtime_validation_model_name=model,
+        runtime_validation_data=data,
+    )
+    with (
+        _generated_package_module(output_dir, module) as generated,
+        pytest.raises(ValidationError, match=message),
+    ):
+        getattr(generated, model).model_validate(invalid)

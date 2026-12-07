@@ -6,6 +6,7 @@
 |--------|-------------|
 | [`--aliases`](#aliases) | Apply custom field and class name aliases via inline JSON or... |
 | [`--capitalize-enum-members`](#capitalize-enum-members) | Capitalize enum member names to UPPER_CASE format. |
+| [`--capitalize-numbered-enum-members`](#capitalize-numbered-enum-members) | Capitalize the numbered name an enum member takes when its n... |
 | [`--default-values`](#default-values) | Override field default values via inline JSON or a JSON file... |
 | [`--deserialize-default-values`](#deserialize-default-values) | Deserialize selected direct scalar field defaults into their... |
 | [`--empty-enum-field-name`](#empty-enum-field-name) | Name for empty string enum field values. |
@@ -15,24 +16,41 @@
 | [`--field-extra-keys-without-x-prefix`](#field-extra-keys-without-x-prefix) | Include schema extension keys in Field() without requiring '... |
 | [`--field-include-all-keys`](#field-include-all-keys) | Include all schema keys in Field() json_schema_extra. |
 | [`--field-type-collision-strategy`](#field-type-collision-strategy) | Rename type class instead of field when names collide (Pydan... |
-| [`--infer-union-variant-names`](#infer-union-variant-names) | Infer names for inline oneOf/anyOf object variants from lite... |
+| [`--infer-union-discriminators`](#infer-union-discriminators) | Write a oneOf or anyOf whose branches each pin a tag as a di... |
+| [`--infer-union-variant-names`](#infer-union-variant-names) | Name inline oneOf/anyOf branch models after the value of the... |
+| [`--keep-string-keywords-beside-formats`](#keep-string-keywords-beside-formats) | Keep the string keywords beside a format Pydantic writes as ... |
+| [`--merge-shared-variant-tags`](#merge-shared-variant-tags) | Give a variant that discriminated unions tag differently eve... |
+| [`--name-allof-union-members-after-branches`](#name-allof-union-members-after-branches) | Name the classes an allOf gives the branches of a oneOf or a... |
 | [`--no-alias`](#no-alias) | Disable Field alias generation for non-Python-safe property ... |
 | [`--no-deserialize-default-values`](#no-deserialize-default-values) | Keep serialized schema defaults instead of deserializing sel... |
+| [`--omit-redundant-constraints`](#omit-redundant-constraints) | Do not write a constraint again beside a type that already e... |
 | [`--original-field-name-delimiter`](#original-field-name-delimiter) | Specify delimiter for original field names when using snake-... |
+| [`--read-length-keywords-by-type`](#read-length-keywords-by-type) | Read the string and the array keywords for their own kind on... |
+| [`--read-mapping-keys-by-schema-tag-type`](#read-mapping-keys-by-schema-tag-type) | Read discriminator mapping keys as values of the tag type th... |
+| [`--read-msgspec-union-bounds-exactly`](#read-msgspec-union-bounds-exactly) | Decide the bounds of the int member of a msgspec union on th... |
+| [`--read-object-keywords-by-type`](#read-object-keywords-by-type) | Read the keywords that constrain objects only beside an `any... |
 | [`--remove-special-field-name-prefix`](#remove-special-field-name-prefix) | Remove the special prefix from field names. |
+| [`--rename-fields-hiding-types-from-type-checkers`](#rename-fields-hiding-types-from-type-checkers) | Tell a field named like its type from that type for type che... |
+| [`--rename-redeclared-fields-hiding-types`](#rename-redeclared-fields-hiding-types) | Give a field that a subclass redeclares the name its base's ... |
 | [`--serialization-aliases`](#serialization-aliases) | Apply custom Pydantic v2 serialization aliases via inline JS... |
 | [`--set-default-enum-member`](#set-default-enum-member) | Use the legacy flag for deserializing enum defaults. |
 | [`--snake-case-field`](#snake-case-field) | Convert field names to snake_case format. |
 | [`--special-field-name-prefix`](#special-field-name-prefix) | Prefix to add to special field names (like reserved keywords... |
 | [`--use-attribute-docstrings`](#use-attribute-docstrings) | Generate field descriptions as attribute docstrings instead ... |
+| [`--use-bounds-for-float-const`](#use-bounds-for-float-const) | Type a finite float `const` as a float whose minimum and max... |
 | [`--use-enum-values-in-discriminator`](#use-enum-values-in-discriminator) | Use enum values in discriminator mappings for union types. |
 | [`--use-field-description`](#use-field-description) | Include schema descriptions as Field docstrings. |
 | [`--use-field-description-example`](#use-field-description-example) | Add field examples to docstrings. |
 | [`--use-inline-field-description`](#use-inline-field-description) | Add field descriptions as inline comments. |
+| [`--use-one-model-per-ref-site`](#use-one-model-per-ref-site) | Give an object `$ref` with sibling keywords one model per pl... |
+| [`--use-root-types-for-mixed-union-map-keys`](#use-root-types-for-mixed-union-map-keys) | Type the RootModel members of a union map key with a non-Roo... |
 | [`--use-schema-description`](#use-schema-description) | Use schema description as class docstring. |
 | [`--use-serialization-alias`](#use-serialization-alias) | Use serialization_alias instead of alias for field aliasing ... |
 | [`--use-single-line-docstring`](#use-single-line-docstring) | Emit short docstrings on a single line. |
+| [`--use-site-models-for-constrained-refs`](#use-site-models-for-constrained-refs) | Give an allOf of `$ref` members whose other parts add assert... |
+| [`--use-tag-as-union-variant-name`](#use-tag-as-union-variant-name) | Name inline oneOf/anyOf branch models after their tag: what ... |
 | [`--use-title-as-name`](#use-title-as-name) | Use schema title as the generated class name. |
+| [`--use-unmapped-variant-tag-values`](#use-unmapped-variant-tag-values) | Give a mapped variant the unmapped values of its tag propert... |
 
 ---
 
@@ -64,7 +82,7 @@ providing fine-grained control over generated names independent of schema defini
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --aliases openapi/aliases.json --target-python-version 3.10 # (1)!
+    datamodel-codegen --input api.yaml --aliases openapi/aliases.json --target-python-version 3.10 # (1)!
     ```
 
     1. :material-arrow-left: `--aliases` - the option documented here
@@ -459,6 +477,10 @@ providing fine-grained control over generated names independent of schema defini
             typename__: Literal['DateTimePeriod'] | None = Field(
                 'DateTimePeriod', alias='__typename'
             )
+
+            @property
+            def __typename(self) -> Literal['DateTimePeriod'] | None:
+                return self.typename__
         ```
 
         <!-- fmt: on -->
@@ -478,7 +500,7 @@ naming conventions for constants.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --capitalize-enum-members # (1)!
+    datamodel-codegen --input many_case_enum.json --capitalize-enum-members # (1)!
     ```
 
     1. :material-arrow-left: `--capitalize-enum-members` - the option documented here
@@ -525,6 +547,113 @@ naming conventions for constants.
 
 ---
 
+## `--capitalize-numbered-enum-members` {#capitalize-numbered-enum-members}
+
+Capitalize the numbered name an enum member takes when its name is taken.
+
+Under `--capitalize-enum-members` the members `a` and `A` both capitalize to `A`, so the second one is numbered, and
+the number goes on the name as written: `a_1`. With `--capitalize-numbered-enum-members` the numbered name is
+capitalized too: `A_1`. Without `--capitalize-enum-members` the option changes nothing.
+
+**Aliases:** `--capitalise-numbered-enum-members` | **Related:** [`--capitalize-enum-members`](#capitalize-enum-members)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input capitalise_numbered_enum_members.json --capitalize-enum-members --capitalize-numbered-enum-members # (1)!
+    ```
+
+    1. :material-arrow-left: `--capitalize-numbered-enum-members` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "title": "Holder",
+      "type": "object",
+      "properties": {
+        "kind": {"type": "string", "enum": ["a", "A", "a_1", "b"]},
+        "mode": {"type": "string", "enum": ["On", "ON", "on"]}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  capitalise_numbered_enum_members.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel
+
+
+        class Kind(Enum):
+            A = 'a'
+            A_1 = 'A'
+            A_1_1 = 'a_1'
+            B = 'b'
+
+
+        class Mode(Enum):
+            ON = 'On'
+            ON_1 = 'ON'
+            ON_2 = 'on'
+
+
+        class Holder(BaseModel):
+            kind: Kind | None = None
+            mode: Mode | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  capitalise_numbered_enum_members.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel
+
+
+        class Kind(Enum):
+            A = 'a'
+            a_1 = 'A'
+            A_1 = 'a_1'
+            B = 'b'
+
+
+        class Mode(Enum):
+            ON = 'On'
+            on_1 = 'ON'
+            on_2 = 'on'
+
+
+        class Holder(BaseModel):
+            kind: Kind | None = None
+            mode: Mode | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--default-values` {#default-values}
 
 Override field default values via inline JSON or a JSON file path.
@@ -535,7 +664,7 @@ Supports scoped format (ClassName.field) for hierarchical overrides.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --default-values default_values/scoped_defaults.json # (1)!
+    datamodel-codegen --input default_values_override.json --default-values default_values/scoped_defaults.json # (1)!
     ```
 
     1. :material-arrow-left: `--default-values` - the option documented here
@@ -606,10 +735,22 @@ The `--deserialize-default-values` option accepts an explicit list of generated 
 while `--deserialize-default-values enum` emits matching scalar and list defaults as enum members. Defaults that
 cannot be deserialized remain serialized so the generated module stays importable.
 
+`--deserialize-default-values model` is for `dataclasses.dataclass` output. A dataclass does not validate its
+defaults, so a default holding objects for generated models is written as those models at every depth, in lists,
+tuples and maps and in the fields of a model:
+`stops: list[Address] = field(default_factory=lambda: [Address(city='Tokyo')])`. Selected beside it, `decimal` and
+`enum` deserialize the values of every list, tuple, set and map default at every depth too, also one that holds no
+model (a `dict[str, Level]` default `{'a': 2}` gives `{'a': Level.integer_2}`). Without `model` only a default that is
+one object for the field's model is built, and the fields of that object keep their JSON values, enum and decimal values
+included. A default holding an object that builds no model or more than one, or a model the field's module does not
+name, is written as without `model`. Pydantic, msgspec and TypedDict output are not changed.
+
+**Related:** [`--preset`](base-options.md#preset)
+
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --deserialize-default-values decimal --target-python-version 3.10 # (1)!
+    datamodel-codegen --input serialized_decimal_defaults.json --deserialize-default-values decimal --target-python-version 3.10 # (1)!
     ```
 
     1. :material-arrow-left: `--deserialize-default-values` - the option documented here
@@ -782,7 +923,7 @@ The `--empty-enum-field-name` flag configures the code generation behavior.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --empty-enum-field-name empty # (1)!
+    datamodel-codegen --input special_enum.json --empty-enum-field-name empty # (1)!
     ```
 
     1. :material-arrow-left: `--empty-enum-field-name` - the option documented here
@@ -852,10 +993,12 @@ The `--extra-fields` flag sets the generated models to allow, forbid, or
 ignore extra fields. With `--extra-fields allow`, models will accept and
 store fields not defined in the schema. Options: allow, ignore, forbid.
 
+**See also:** [Options That Replace Post-Processing](../post-processing-options.md)
+
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --extra-fields allow # (1)!
+    datamodel-codegen --input simple-star-wars.graphql --extra-fields allow # (1)!
     ```
 
     1. :material-arrow-left: `--extra-fields` - the option documented here
@@ -1072,6 +1215,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         vehicles_ids: list[ID]
         typename__: Literal['Film'] | None = Field('Film', alias='__typename')
 
+        @property
+        def __typename(self) -> Literal['Film'] | None:
+            return self.typename__
+
 
     class Person(BaseModel):
         model_config = ConfigDict(
@@ -1098,6 +1245,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         vehicles_ids: list[ID]
         typename__: Literal['Person'] | None = Field('Person', alias='__typename')
 
+        @property
+        def __typename(self) -> Literal['Person'] | None:
+            return self.typename__
+
 
     class Planet(BaseModel):
         model_config = ConfigDict(
@@ -1119,6 +1270,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         terrain: String | None = None
         typename__: Literal['Planet'] | None = Field('Planet', alias='__typename')
 
+        @property
+        def __typename(self) -> Literal['Planet'] | None:
+            return self.typename__
+
 
     class Species(BaseModel):
         model_config = ConfigDict(
@@ -1139,6 +1294,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         people_ids: list[ID]
         skin_colors: String | None = None
         typename__: Literal['Species'] | None = Field('Species', alias='__typename')
+
+        @property
+        def __typename(self) -> Literal['Species'] | None:
+            return self.typename__
 
 
     class Starship(BaseModel):
@@ -1165,6 +1324,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         starship_class: String | None = None
         typename__: Literal['Starship'] | None = Field('Starship', alias='__typename')
 
+        @property
+        def __typename(self) -> Literal['Starship'] | None:
+            return self.typename__
+
 
     class Vehicle(BaseModel):
         model_config = ConfigDict(
@@ -1187,6 +1350,10 @@ store fields not defined in the schema. Options: allow, ignore, forbid.
         pilots_ids: list[ID]
         vehicle_class: String | None = None
         typename__: Literal['Vehicle'] | None = Field('Vehicle', alias='__typename')
+
+        @property
+        def __typename(self) -> Literal['Vehicle'] | None:
+            return self.typename__
 
 
     Film.model_rebuild()
@@ -1211,7 +1378,7 @@ validation constraints (min/max length, pattern, etc.) from the schema.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --field-constraints # (1)!
+    datamodel-codegen --input api_constrained.yaml --field-constraints # (1)!
     ```
 
     1. :material-arrow-left: `--field-constraints` - the option documented here
@@ -1654,10 +1821,12 @@ Include specific extra keys in Field() definitions.
 
 The `--field-extra-keys` flag configures the code generation behavior.
 
+**See also:** [Kubernetes Schemas](../kubernetes.md)
+
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --field-extra-keys key2 --field-extra-keys-without-x-prefix x-repr # (1)!
+    datamodel-codegen --input extras.json --field-extra-keys key2 --field-extra-keys-without-x-prefix x-repr # (1)!
     ```
 
     1. :material-arrow-left: `--field-extra-keys` - the option documented here
@@ -1752,7 +1921,7 @@ in Field(). This is useful for custom schema extensions and vendor-specific meta
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --field-include-all-keys --field-extra-keys-without-x-prefix x-repr # (1)!
+    datamodel-codegen --input extras.json --field-include-all-keys --field-extra-keys-without-x-prefix x-repr # (1)!
     ```
 
     1. :material-arrow-left: `--field-extra-keys-without-x-prefix` - the option documented here
@@ -1857,7 +2026,7 @@ The `--field-include-all-keys` flag configures the code generation behavior.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --field-include-all-keys # (1)!
+    datamodel-codegen --input person.json --field-include-all-keys # (1)!
     ```
 
     1. :material-arrow-left: `--field-include-all-keys` - the option documented here
@@ -1936,7 +2105,7 @@ to preserve the original field name, instead of renaming the field and adding an
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --output-model-type pydantic_v2.BaseModel --field-type-collision-strategy rename-type # (1)!
+    datamodel-codegen --input field_has_same_name.json --output-model-type pydantic_v2.BaseModel --field-type-collision-strategy rename-type # (1)!
     ```
 
     1. :material-arrow-left: `--field-type-collision-strategy` - the option documented here
@@ -1989,9 +2158,170 @@ to preserve the original field name, instead of renaming the field and adding an
 
 ---
 
+## `--infer-union-discriminators` {#infer-union-discriminators}
+
+Write a oneOf or anyOf whose branches each pin a tag as a discriminated union.
+
+Typed languages write an internally tagged enum as a `oneOf` whose every branch requires one property holding one
+value, a `const` or a one-value `enum`, without a `discriminator` keyword. With this option such a union is written
+as a discriminated union, as a `discriminator` keyword writes it: Pydantic `Field(discriminator=...)`, and msgspec
+Structs tagged with `tag_field` and `tag`. It applies where every branch that is not null requires the same property
+with one string or integer value, read from the branch, the schema its local `$ref` names and its `allOf` members,
+and no two branches share a value; in Pydantic output a union that declares a `discriminator` keeps it. Valid
+payloads parse to the same values, and an invalid payload reports the errors of the branch its tag names, or one
+error for an unknown or missing tag, instead of an error for every branch. A tag written as a one-value `enum`
+without `--use-single-value-enum-as-const` or `--enum-field-as-literal` is typed by its value (`Literal['email']`),
+as a `discriminator` keyword types it; under `--use-one-literal-as-default` a payload without the tag is rejected, as
+the schema rejects it. Without this option these unions are smart unions in Pydantic output, and msgspec output tags
+only those whose tags are written on the branches themselves, as in 0.96.0. The option does not apply to
+`dataclasses.dataclass` and `typing.TypedDict` output, which validate nothing.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input serde_tagged_root.json --infer-union-discriminators # (1)!
+    ```
+
+    1. :material-arrow-left: `--infer-union-discriminators` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Notification",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "const": "email"
+            },
+            "address": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "address"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "const": "sms"
+            },
+            "number": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel",
+            "number"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "const": "push"
+            }
+          },
+          "required": [
+            "channel"
+          ]
+        }
+      ]
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  serde_tagged_root.json
+
+        from __future__ import annotations
+
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Notification1(BaseModel):
+            channel: Literal['email']
+            address: str
+
+
+        class Notification2(BaseModel):
+            channel: Literal['sms']
+            number: str
+
+
+        class Notification3(BaseModel):
+            channel: Literal['push']
+
+
+        class Notification(RootModel[Notification1 | Notification2 | Notification3]):
+            root: Notification1 | Notification2 | Notification3 = Field(
+                ..., discriminator='channel', title='Notification'
+            )
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  serde_tagged_root.json
+
+        from __future__ import annotations
+
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Notification1(BaseModel):
+            channel: Literal['email']
+            address: str
+
+
+        class Notification2(BaseModel):
+            channel: Literal['sms']
+            number: str
+
+
+        class Notification3(BaseModel):
+            channel: Literal['push']
+
+
+        class Notification(RootModel[Notification1 | Notification2 | Notification3]):
+            root: Notification1 | Notification2 | Notification3 = Field(
+                ..., title='Notification'
+            )
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--infer-union-variant-names` {#infer-union-variant-names}
 
-Infer names for inline oneOf/anyOf object variants from literal fields.
+Name inline oneOf/anyOf branch models after the value of their tag field (`Pet` + `type: "cat"` -> `PetCat`) instead of `Pet1`, `Pet2`.
 
 The `--infer-union-variant-names` flag uses branch-local `const` values or
 single-value enums on a shared discriminator-style property to name generated
@@ -1999,14 +2329,19 @@ inline union models. This is useful when inline union branches would otherwise
 receive position-based names such as `Event` and `Event1`.
 
 The literal value can also come from a single-value enum or an internal `$ref`.
+At least two branches need distinct values on the field; to also name a union's
+only tagged branch and branches tagged by their only key, use
+`--use-tag-as-union-variant-name`.
 Existing generated output is preserved unless this option is enabled.
 
-**Related:** [`--use-title-as-name`](#use-title-as-name)
+**Related:** [`--use-tag-as-union-variant-name`](#use-tag-as-union-variant-name), [`--use-title-as-name`](#use-title-as-name)
+
+**See also:** [Options That Replace Post-Processing](../post-processing-options.md)
 
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --infer-union-variant-names # (1)!
+    datamodel-codegen --input infer_union_variant_names.json --infer-union-variant-names # (1)!
     ```
 
     1. :material-arrow-left: `--infer-union-variant-names` - the option documented here
@@ -2114,6 +2449,761 @@ Existing generated output is preserved unless this option is enabled.
 
 ---
 
+## `--keep-string-keywords-beside-formats` {#keep-string-keywords-beside-formats}
+
+Keep the string keywords beside a format Pydantic writes as a class `constr` cannot constrain.
+
+`format: email` and `byte` are written as `EmailStr` and `Base64Str`, and `format: uri` as
+`AnyUrl`, none of which `constr` constrains, so a `maxLength` or `pattern` beside them is left out of the model,
+silently or with a warning, as in 0.100.0. With the option an email takes the keywords it takes in
+`Annotated[EmailStr, Field(...)]`, a `byte` is written in front of its base64 decoding (`EncodedStr`, Pydantic 2.10
+or later), so the keywords check the base64 text in the field forms too, and a `uri` with a keyword is
+the plain string the keyword checks, as `AnyUrl` takes no `pattern` and checks a length on the normalised URL. A
+`uri` without a keyword stays `AnyUrl`. An output that writes a date or UUID format as `str`, as msgspec does, keeps the
+keywords an `allOf` member adds beside a `$ref` to it.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input format_string_keywords.json --keep-string-keywords-beside-formats # (1)!
+    ```
+
+    1. :material-arrow-left: `--keep-string-keywords-beside-formats` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "Contact",
+      "type": "object",
+      "properties": {
+        "email": {"type": "string", "format": "email", "maxLength": 12, "pattern": "\\.io$"},
+        "avatar": {"type": "string", "format": "byte", "maxLength": 8},
+        "home": {"type": "string", "format": "uri", "maxLength": 20, "pattern": "^https"},
+        "emails": {"type": "array", "items": {"type": "string", "format": "email", "maxLength": 12}},
+        "link": {"anyOf": [{"type": "string", "format": "uri", "maxLength": 20}, {"type": "integer"}]},
+        "plainLink": {"type": "string", "format": "uri"},
+        "plainEmail": {"type": "string", "format": "email"}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  format_string_keywords.json
+
+        from __future__ import annotations
+
+        from typing import Annotated
+
+        from pydantic import (
+            AnyUrl,
+            Base64Encoder,
+            BaseModel,
+            EmailStr,
+            EncodedStr,
+            Field,
+            constr,
+        )
+
+
+        class Contact(BaseModel):
+            email: Annotated[EmailStr, Field(pattern=r'\.io$', max_length=12)] | None = None
+            avatar: (
+                Annotated[str, Field(max_length=8), EncodedStr(encoder=Base64Encoder)] | None
+            ) = None
+            home: constr(pattern=r'^https', max_length=20) | None = None
+            emails: list[Annotated[EmailStr, Field(max_length=12)]] | None = None
+            link: constr(max_length=20) | int | None = None
+            plainLink: AnyUrl | None = None
+            plainEmail: EmailStr | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  format_string_keywords.json
+
+        from __future__ import annotations
+
+        from pydantic import AnyUrl, Base64Str, BaseModel, EmailStr
+
+
+        class Contact(BaseModel):
+            email: EmailStr | None = None
+            avatar: Base64Str | None = None
+            home: AnyUrl | None = None
+            emails: list[EmailStr] | None = None
+            link: AnyUrl | int | None = None
+            plainLink: AnyUrl | None = None
+            plainEmail: EmailStr | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--merge-shared-variant-tags` {#merge-shared-variant-tags}
+
+Give a variant that discriminated unions tag differently every tag they give it.
+
+A variant that several discriminated unions list has one tag field. Without the option it keeps the tags of the first
+union that tags it, so a union that tags it otherwise, by a mapping key or by the schema name, rejects the documents
+that select the variant by a tag it does not keep, and a warning says so. With `--merge-shared-variant-tags` its tag
+field is a `Literal` of every tag the unions give it, so each union decodes the documents it selects the variant by; a
+union then also accepts the tags the other unions give the variant. A tag that the pattern of the tag field rejects is
+left out, as the schema rejects the documents it selects the variant by. A variant keeps the first union's tags where a
+union listing it, or nesting a union that lists it, would then read one of its tags on another variant, as crossing
+mappings do, and msgspec Structs, which take one tag, are unchanged.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input discriminator_merged_variant_tags.yaml --merge-shared-variant-tags # (1)!
+    ```
+
+    1. :material-arrow-left: `--merge-shared-variant-tags` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.0.3
+    info:
+      title: Variants Shared by Discriminated Unions
+      version: 1.0.0
+    paths: {}
+    components:
+      schemas:
+        Holder:
+          type: object
+          properties:
+            byName:
+              $ref: '#/components/schemas/ByName'
+            byKey:
+              $ref: '#/components/schemas/ByKey'
+            stock:
+              $ref: '#/components/schemas/Stock'
+            herd:
+              $ref: '#/components/schemas/Herd'
+            pet:
+              $ref: '#/components/schemas/Pet'
+            animal:
+              $ref: '#/components/schemas/Animal'
+            forward:
+              $ref: '#/components/schemas/Forward'
+            backward:
+              $ref: '#/components/schemas/Backward'
+            mixed:
+              $ref: '#/components/schemas/Mixed'
+        Cat:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            meow: {type: string}
+        Dog:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            bark: {type: string}
+        ByName:
+          oneOf:
+            - $ref: '#/components/schemas/Cat'
+            - $ref: '#/components/schemas/Dog'
+          discriminator:
+            propertyName: kind
+        ByKey:
+          oneOf:
+            - $ref: '#/components/schemas/Cat'
+            - $ref: '#/components/schemas/Dog'
+          discriminator:
+            propertyName: kind
+            mapping:
+              cat: '#/components/schemas/Cat'
+              dog: '#/components/schemas/Dog'
+        Cow:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            moo: {type: string}
+        Pig:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            oink: {type: string}
+        Stock:
+          oneOf:
+            - $ref: '#/components/schemas/Cow'
+            - $ref: '#/components/schemas/Pig'
+          discriminator:
+            propertyName: kind
+            mapping:
+              cow: '#/components/schemas/Cow'
+              pig: '#/components/schemas/Pig'
+        Herd:
+          oneOf:
+            - $ref: '#/components/schemas/Cow'
+            - $ref: '#/components/schemas/Pig'
+          discriminator:
+            propertyName: kind
+        Fox:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            den: {type: string}
+        Owl:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            nest: {type: string}
+        Pet:
+          oneOf:
+            - $ref: '#/components/schemas/Fox'
+            - $ref: '#/components/schemas/Owl'
+          discriminator:
+            propertyName: kind
+            mapping:
+              fox: '#/components/schemas/Fox'
+              owl: '#/components/schemas/Owl'
+        Animal:
+          oneOf:
+            - $ref: '#/components/schemas/Fox'
+            - $ref: '#/components/schemas/Owl'
+          discriminator:
+            propertyName: kind
+            mapping:
+              vulpine: '#/components/schemas/Fox'
+              avian: '#/components/schemas/Owl'
+        Red:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            hue: {type: integer}
+        Blue:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string}
+            depth: {type: integer}
+        Forward:
+          oneOf:
+            - $ref: '#/components/schemas/Red'
+            - $ref: '#/components/schemas/Blue'
+          discriminator:
+            propertyName: kind
+            mapping:
+              a: '#/components/schemas/Red'
+              b: '#/components/schemas/Blue'
+        Backward:
+          oneOf:
+            - $ref: '#/components/schemas/Red'
+            - $ref: '#/components/schemas/Blue'
+          discriminator:
+            propertyName: kind
+            mapping:
+              b: '#/components/schemas/Red'
+              a: '#/components/schemas/Blue'
+        Name:
+          type: string
+        Mixed:
+          oneOf:
+            - $ref: '#/components/schemas/Cat'
+            - $ref: '#/components/schemas/Name'
+          discriminator:
+            propertyName: kind
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  discriminator_merged_variant_tags.yaml
+
+        from __future__ import annotations
+
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Cat(BaseModel):
+            kind: Literal['Cat', 'cat']
+            meow: str | None = None
+
+
+        class Dog(BaseModel):
+            kind: Literal['Dog', 'dog']
+            bark: str | None = None
+
+
+        class ByName(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+
+
+        class ByKey(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+
+
+        class Cow(BaseModel):
+            kind: Literal['cow', 'Cow']
+            moo: str | None = None
+
+
+        class Pig(BaseModel):
+            kind: Literal['pig', 'Pig']
+            oink: str | None = None
+
+
+        class Stock(RootModel[Cow | Pig]):
+            root: Cow | Pig = Field(..., discriminator='kind')
+
+
+        class Herd(RootModel[Cow | Pig]):
+            root: Cow | Pig = Field(..., discriminator='kind')
+
+
+        class Fox(BaseModel):
+            kind: Literal['fox', 'vulpine']
+            den: str | None = None
+
+
+        class Owl(BaseModel):
+            kind: Literal['owl', 'avian']
+            nest: str | None = None
+
+
+        class Pet(RootModel[Fox | Owl]):
+            root: Fox | Owl = Field(..., discriminator='kind')
+
+
+        class Animal(RootModel[Fox | Owl]):
+            root: Fox | Owl = Field(..., discriminator='kind')
+
+
+        class Red(BaseModel):
+            kind: Literal['a']
+            hue: int | None = None
+
+
+        class Blue(BaseModel):
+            kind: Literal['b']
+            depth: int | None = None
+
+
+        class Forward(RootModel[Red | Blue]):
+            root: Red | Blue = Field(..., discriminator='kind')
+
+
+        class Backward(RootModel[Red | Blue]):
+            root: Red | Blue = Field(..., discriminator='kind')
+
+
+        class Name(RootModel[str]):
+            root: str
+
+
+        class Mixed(RootModel[Cat | Name]):
+            root: Cat | Name
+
+
+        class Holder(BaseModel):
+            byName: ByName | None = None
+            byKey: ByKey | None = None
+            stock: Stock | None = None
+            herd: Herd | None = None
+            pet: Pet | None = None
+            animal: Animal | None = None
+            forward: Forward | None = None
+            backward: Backward | None = None
+            mixed: Mixed | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  discriminator_merged_variant_tags.yaml
+
+        from __future__ import annotations
+
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Cat(BaseModel):
+            kind: Literal['Cat']
+            meow: str | None = None
+
+
+        class Dog(BaseModel):
+            kind: Literal['Dog']
+            bark: str | None = None
+
+
+        class ByName(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+
+
+        class ByKey(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+
+
+        class Cow(BaseModel):
+            kind: Literal['cow']
+            moo: str | None = None
+
+
+        class Pig(BaseModel):
+            kind: Literal['pig']
+            oink: str | None = None
+
+
+        class Stock(RootModel[Cow | Pig]):
+            root: Cow | Pig = Field(..., discriminator='kind')
+
+
+        class Herd(RootModel[Cow | Pig]):
+            root: Cow | Pig = Field(..., discriminator='kind')
+
+
+        class Fox(BaseModel):
+            kind: Literal['fox']
+            den: str | None = None
+
+
+        class Owl(BaseModel):
+            kind: Literal['owl']
+            nest: str | None = None
+
+
+        class Pet(RootModel[Fox | Owl]):
+            root: Fox | Owl = Field(..., discriminator='kind')
+
+
+        class Animal(RootModel[Fox | Owl]):
+            root: Fox | Owl = Field(..., discriminator='kind')
+
+
+        class Red(BaseModel):
+            kind: Literal['a']
+            hue: int | None = None
+
+
+        class Blue(BaseModel):
+            kind: Literal['b']
+            depth: int | None = None
+
+
+        class Forward(RootModel[Red | Blue]):
+            root: Red | Blue = Field(..., discriminator='kind')
+
+
+        class Backward(RootModel[Red | Blue]):
+            root: Red | Blue = Field(..., discriminator='kind')
+
+
+        class Name(RootModel[str]):
+            root: str
+
+
+        class Mixed(RootModel[Cat | Name]):
+            root: Cat | Name
+
+
+        class Holder(BaseModel):
+            byName: ByName | None = None
+            byKey: ByKey | None = None
+            stock: Stock | None = None
+            herd: Herd | None = None
+            pet: Pet | None = None
+            animal: Animal | None = None
+            forward: Forward | None = None
+            backward: Backward | None = None
+            mixed: Mixed | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--name-allof-union-members-after-branches` {#name-allof-union-members-after-branches}
+
+Name the classes an allOf gives the branches of a oneOf or anyOf it holds after the branches.
+
+An allOf that holds a oneOf or anyOf gives each branch a class that combines it with the other parts of the allOf.
+These classes are numbered after the holder, `Event1` to `Event5` for two branches, and `--infer-union-variant-names`
+names the branch-only bases after their tags, not the classes of the union. With
+`--name-allof-union-members-after-branches` each class of the union takes the holder's name and the branch's tag
+(under `--infer-union-variant-names` or `--use-tag-as-union-variant-name`), the class of a `$ref` branch, or its
+position (`EventCreated`, `NoticeOpened`, `Event1`), a branch-only base takes the class's name and `Base`
+(`EventCreatedBase`), and the part the branches share takes the holder's name and `Base` (`EventBase`).
+
+**Related:** [`--infer-union-variant-names`](#infer-union-variant-names), [`--naming-strategy`](model-customization.md#naming-strategy), [`--use-tag-as-union-variant-name`](#use-tag-as-union-variant-name)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input allof_union_members.yaml --name-allof-union-members-after-branches --infer-union-variant-names # (1)!
+    ```
+
+    1. :material-arrow-left: `--name-allof-union-members-after-branches` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: 3.1.0
+    info: {title: allOf union members, version: "1"}
+    paths: {}
+    components:
+      schemas:
+        Envelope:
+          type: object
+          required: [id]
+          properties:
+            id: {type: string}
+        Event:
+          allOf:
+            - $ref: '#/components/schemas/Envelope'
+            - oneOf:
+                - type: object
+                  required: [type]
+                  properties:
+                    type: {type: string, enum: [created]}
+                    name: {type: string}
+                - type: object
+                  required: [type]
+                  properties:
+                    type: {type: string, enum: [deleted]}
+                    reason: {type: string}
+        Opened:
+          type: object
+          required: [state]
+          properties:
+            state: {type: string, enum: [opened]}
+        Closed:
+          type: object
+          required: [state]
+          properties:
+            state: {type: string, enum: [closed]}
+        Notice:
+          allOf:
+            - $ref: '#/components/schemas/Envelope'
+            - oneOf:
+                - $ref: '#/components/schemas/Opened'
+                - $ref: '#/components/schemas/Closed'
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  allof_union_members.yaml
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Envelope(BaseModel):
+            id: str
+
+
+        class Type(Enum):
+            created = 'created'
+
+
+        class EventCreatedBase(BaseModel):
+            type: Type
+            name: str | None = None
+
+
+        class Type1(Enum):
+            deleted = 'deleted'
+
+
+        class EventDeletedBase(BaseModel):
+            type: Type1
+            reason: str | None = None
+
+
+        class EventBase(Envelope):
+            pass
+
+
+        class EventCreated(EventCreatedBase, EventBase):
+            pass
+
+
+        class EventDeleted(EventDeletedBase, EventBase):
+            pass
+
+
+        class Event(RootModel[EventCreated | EventDeleted]):
+            root: EventCreated | EventDeleted
+
+
+        class State(Enum):
+            opened = 'opened'
+
+
+        class Opened(BaseModel):
+            state: State
+
+
+        class State1(Enum):
+            closed = 'closed'
+
+
+        class Closed(BaseModel):
+            state: State1
+
+
+        class NoticeBase(Envelope):
+            pass
+
+
+        class NoticeOpened(Opened, NoticeBase):
+            pass
+
+
+        class NoticeClosed(Closed, NoticeBase):
+            pass
+
+
+        class Notice(RootModel[NoticeOpened | NoticeClosed]):
+            root: NoticeOpened | NoticeClosed
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  allof_union_members.yaml
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Envelope(BaseModel):
+            id: str
+
+
+        class Type(Enum):
+            created = 'created'
+
+
+        class EventCreated(BaseModel):
+            type: Type
+            name: str | None = None
+
+
+        class Type1(Enum):
+            deleted = 'deleted'
+
+
+        class EventDeleted(BaseModel):
+            type: Type1
+            reason: str | None = None
+
+
+        class Event1(Envelope):
+            pass
+
+
+        class Event2(EventCreated, Event1):
+            pass
+
+
+        class Event3(EventDeleted, Event1):
+            pass
+
+
+        class Event(RootModel[Event2 | Event3]):
+            root: Event2 | Event3
+
+
+        class State(Enum):
+            opened = 'opened'
+
+
+        class Opened(BaseModel):
+            state: State
+
+
+        class State1(Enum):
+            closed = 'closed'
+
+
+        class Closed(BaseModel):
+            state: State1
+
+
+        class Notice1(Envelope):
+            pass
+
+
+        class Notice2(Opened, Notice1):
+            pass
+
+
+        class Notice3(Closed, Notice1):
+            pass
+
+
+        class Notice(RootModel[Notice2 | Notice3]):
+            root: Notice2 | Notice3
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--no-alias` {#no-alias}
 
 Disable Field alias generation for non-Python-safe property names.
@@ -2128,7 +3218,7 @@ With this flag, only Python-safe names are used without aliases.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --no-alias # (1)!
+    datamodel-codegen --input no_alias.json --no-alias # (1)!
     ```
 
     1. :material-arrow-left: `--no-alias` - the option documented here
@@ -2218,7 +3308,7 @@ match the generated Python type.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --preset standard-py310-20260826 --no-deserialize-default-values --disable-timestamp --formatters builtin # (1)!
+    datamodel-codegen --input serialized_decimal_defaults.json --preset standard-py310-20260826 --no-deserialize-default-values --disable-timestamp --formatters builtin # (1)!
     ```
 
     1. :material-arrow-left: `--no-deserialize-default-values` - the option documented here
@@ -2285,6 +3375,300 @@ match the generated Python type.
 
 ---
 
+## `--omit-redundant-constraints` {#omit-redundant-constraints}
+
+Do not write a constraint again beside a type that already enforces it.
+
+In the field forms (`--field-constraints`, `--use-annotated`), a zero-bound class from
+`--use-non-positive-negative-number-constrained-types`, such as `NonNegativeInt`, enforces its bound, so a nullable
+field, a root model or an item writes `NonNegativeInt | None` instead of repeating `Field(ge=0)`; under
+`--strict-types` the field writes the bound beside `StrictInt` instead of a strict `conint`. The `Literal` of a const
+or an enum enforces the length and number constraints beside it by its values: values that violate them are left
+out and the field writes none of them, and a const branch of a oneOf or anyOf whose constraints its value meets stays
+a `Literal` instead of a root model. A `pattern` and a `multipleOf` the check cannot decide stay written.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input redundant_constraints.json --use-annotated --use-non-positive-negative-number-constrained-types --use-single-value-enum-as-const --omit-redundant-constraints # (1)!
+    ```
+
+    1. :material-arrow-left: `--omit-redundant-constraints` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "RedundantConstraints",
+      "type": "object",
+      "$defs": {
+        "Count": {"type": "integer", "minimum": 0},
+        "NullableCount": {"type": ["integer", "null"], "minimum": 0},
+        "Bounded": {"type": "integer", "minimum": 0, "maximum": 9},
+        "Ratio": {"type": "number", "exclusiveMinimum": 0},
+        "ModelIds": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "string", "enum": ["gpt-live-1"]}]},
+        "ConstIds": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "string", "const": "gpt-live-1"}]},
+        "Code": {"type": "string", "const": "abc", "minLength": 1},
+        "Level": {"type": "string", "enum": ["a", "bb", "ccc"], "minLength": 2}
+      },
+      "properties": {
+        "count": {"type": ["integer", "null"], "minimum": 0},
+        "plain": {"type": "integer", "minimum": 0},
+        "negative": {"type": ["integer", "null"], "exclusiveMaximum": 0},
+        "positive": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "both": {"type": ["integer", "null"], "minimum": 0, "maximum": 10},
+        "counts": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}},
+        "root_count": {"$ref": "#/$defs/Count"},
+        "nullable_count": {"$ref": "#/$defs/NullableCount"},
+        "bounded": {"$ref": "#/$defs/Bounded"},
+        "ratio": {"$ref": "#/$defs/Ratio"},
+        "model": {"$ref": "#/$defs/ModelIds", "minLength": 1},
+        "const_model": {"$ref": "#/$defs/ConstIds", "minLength": 1},
+        "direct": {"type": "string", "const": "abc", "minLength": 1},
+        "number": {"type": "integer", "const": 5, "minimum": 1},
+        "codes": {"type": "array", "items": {"type": "string", "const": "abc", "minLength": 2}},
+        "code": {"$ref": "#/$defs/Code"},
+        "level": {"$ref": "#/$defs/Level"},
+        "unmet": {"type": "string", "const": "abc", "maxLength": 2},
+        "ratios": {"type": "array", "items": {"type": "number", "const": 1.5, "minimum": 1}},
+        "patterned": {"type": "array", "items": {"type": "string", "const": "abc", "pattern": "^a", "minLength": 1}}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  redundant_constraints.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Annotated, Literal
+
+        from pydantic import (
+            BaseModel,
+            Field,
+            NegativeInt,
+            NonNegativeInt,
+            PositiveFloat,
+            RootModel,
+        )
+
+
+        class Count(RootModel[NonNegativeInt | None]):
+            root: NonNegativeInt | None
+
+
+        class Model(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ConstModel(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class Ratio1(RootModel[float]):
+            root: Annotated[float, Field(ge=1.0)]
+
+
+        class CountModel(RootModel[NonNegativeInt]):
+            root: NonNegativeInt
+
+
+        class NullableCount(RootModel[NonNegativeInt | None]):
+            root: NonNegativeInt | None
+
+
+        class Bounded(RootModel[NonNegativeInt]):
+            root: Annotated[NonNegativeInt, Field(le=9)]
+
+
+        class Ratio(RootModel[PositiveFloat]):
+            root: PositiveFloat
+
+
+        class ModelIds1(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ModelIds(RootModel[ModelIds1 | Literal['gpt-live-1']]):
+            root: ModelIds1 | Literal['gpt-live-1']
+
+
+        class ConstIds1(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ConstIds(RootModel[ConstIds1 | Literal['gpt-live-1']]):
+            root: ConstIds1 | Literal['gpt-live-1']
+
+
+        class Code(RootModel[Literal['abc']]):
+            root: Literal['abc']
+
+
+        class Level(Enum):
+            bb = 'bb'
+            ccc = 'ccc'
+
+
+        class RedundantConstraints(BaseModel):
+            count: NonNegativeInt | None = None
+            plain: NonNegativeInt | None = None
+            negative: NegativeInt | None = None
+            positive: PositiveFloat | None = None
+            both: Annotated[NonNegativeInt | None, Field(le=10)] = None
+            counts: list[Count | None] | None = None
+            root_count: CountModel | None = None
+            nullable_count: NullableCount | None = None
+            bounded: Bounded | None = None
+            ratio: Ratio | None = None
+            model: Model | Literal['gpt-live-1'] | None = None
+            const_model: ConstModel | Literal['gpt-live-1'] | None = None
+            direct: Literal['abc'] | None = None
+            number: Literal[5] | None = None
+            codes: list[Literal['abc']] | None = None
+            code: Code | None = None
+            level: Level | None = None
+            unmet: Annotated[Literal['abc'] | None, Field(max_length=2)] = None
+            ratios: list[Ratio1] | None = None
+            patterned: list[Literal['abc']] | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  redundant_constraints.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Annotated, Literal
+
+        from pydantic import (
+            BaseModel,
+            Field,
+            NegativeInt,
+            NonNegativeInt,
+            PositiveFloat,
+            RootModel,
+        )
+
+
+        class Count(RootModel[NonNegativeInt | None]):
+            root: Annotated[NonNegativeInt | None, Field(ge=0)]
+
+
+        class Model(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class Model1(RootModel[Literal['gpt-live-1']]):
+            root: Annotated[Literal['gpt-live-1'], Field(min_length=1)]
+
+
+        class ConstModel(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ConstModel1(RootModel[Literal['gpt-live-1']]):
+            root: Annotated[Literal['gpt-live-1'], Field(min_length=1)]
+
+
+        class Code(RootModel[Literal['abc']]):
+            root: Annotated[Literal['abc'], Field(min_length=2)]
+
+
+        class Ratio1(RootModel[float]):
+            root: Annotated[float, Field(ge=1.0)]
+
+
+        class PatternedItem(RootModel[Literal['abc']]):
+            root: Annotated[Literal['abc'], Field(min_length=1, pattern='^a')]
+
+
+        class CountModel(RootModel[NonNegativeInt]):
+            root: Annotated[NonNegativeInt, Field(ge=0)]
+
+
+        class NullableCount(RootModel[NonNegativeInt | None]):
+            root: Annotated[NonNegativeInt | None, Field(ge=0)]
+
+
+        class Bounded(RootModel[NonNegativeInt]):
+            root: Annotated[NonNegativeInt, Field(ge=0, le=9)]
+
+
+        class Ratio(RootModel[PositiveFloat]):
+            root: Annotated[PositiveFloat, Field(gt=0)]
+
+
+        class ModelIds1(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ModelIds(RootModel[ModelIds1 | Literal['gpt-live-1']]):
+            root: ModelIds1 | Literal['gpt-live-1']
+
+
+        class ConstIds1(RootModel[str]):
+            root: Annotated[str, Field(min_length=1)]
+
+
+        class ConstIds(RootModel[ConstIds1 | Literal['gpt-live-1']]):
+            root: ConstIds1 | Literal['gpt-live-1']
+
+
+        class CodeModel(RootModel[Literal['abc']]):
+            root: Annotated[Literal['abc'], Field(min_length=1)]
+
+
+        class Level(Enum):
+            bb = 'bb'
+            ccc = 'ccc'
+
+
+        class RedundantConstraints(BaseModel):
+            count: Annotated[NonNegativeInt | None, Field(ge=0)] = None
+            plain: NonNegativeInt | None = None
+            negative: Annotated[NegativeInt | None, Field(lt=0)] = None
+            positive: Annotated[PositiveFloat | None, Field(gt=0)] = None
+            both: Annotated[NonNegativeInt | None, Field(ge=0, le=10)] = None
+            counts: list[Count | None] | None = None
+            root_count: CountModel | None = None
+            nullable_count: NullableCount | None = None
+            bounded: Bounded | None = None
+            ratio: Ratio | None = None
+            model: Model | Model1 | None = None
+            const_model: ConstModel | ConstModel1 | None = None
+            direct: Annotated[Literal['abc'] | None, Field(min_length=1)] = None
+            number: Annotated[Literal[5] | None, Field(ge=1)] = None
+            codes: list[Code] | None = None
+            code: CodeModel | None = None
+            level: Level | None = None
+            unmet: Annotated[Literal['abc'] | None, Field(max_length=2)] = None
+            ratios: list[Ratio1] | None = None
+            patterned: list[PatternedItem] | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--original-field-name-delimiter` {#original-field-name-delimiter}
 
 Specify delimiter for original field names when using snake-case conversion.
@@ -2301,7 +3685,7 @@ snake_case conversion.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --snake-case-field --original-field-name-delimiter " " # (1)!
+    datamodel-codegen --input space_field_enum.json --snake-case-field --original-field-name-delimiter " " # (1)!
     ```
 
     1. :material-arrow-left: `--original-field-name-delimiter` - the option documented here
@@ -2358,6 +3742,649 @@ snake_case conversion.
 
 ---
 
+## `--read-length-keywords-by-type` {#read-length-keywords-by-type}
+
+Read the string and the array keywords for their own kind only, as JSON Schema does.
+
+`minLength`, `maxLength` and `pattern` apply to strings and `minItems`, `maxItems` and `uniqueItems` to arrays. Without
+this option a declared array writes `minLength` and `maxLength` as its item counts (`Field(max_length=2)` on a list,
+which rejects `["a", "b", "c"]`, valid for the schema) and a declared string `minItems` and `maxItems` as its length
+(`constr(max_length=2)`, which rejects `"abc"`). With it such a keyword is left out silently, as `minimum` beside a
+string is: at a property, an item, a map value, a root, the branches of a union and a schema with `items` but no
+`type`, also where an override writes the field as another type.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input length_keywords_by_type.json --use-annotated --read-length-keywords-by-type # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-length-keywords-by-type` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "LengthKeywordsByType",
+      "type": "object",
+      "properties": {
+        "tags": {"type": "array", "items": {"type": "string"}, "minLength": 1, "maxLength": 2},
+        "counted": {"type": "array", "items": {"type": "string"}, "maxItems": 3, "maxLength": 2},
+        "code": {"type": "string", "minItems": 1, "maxItems": 2},
+        "either": {"type": ["string", "array"], "items": {"type": "integer"}, "maxLength": 2},
+        "branch": {"maxLength": 3, "anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "string"}]},
+        "untyped": {"items": {"type": "integer"}, "maxLength": 2},
+        "nested": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}, "maxLength": 1}},
+        "by_key": {
+          "type": "object",
+          "additionalProperties": {"type": "array", "items": {"type": "integer"}, "maxLength": 1}
+        },
+        "letters": {"type": "array", "items": {"enum": ["xx", "yy"]}, "maxLength": 2},
+        "letter_seq": {
+          "type": "array",
+          "items": {"enum": ["xx", "yy"]},
+          "maxLength": 2,
+          "x-python-type": "Sequence[str]"
+        },
+        "as_text": {"type": "array", "items": {"type": "integer"}, "maxLength": 2, "x-python-type": "str"},
+        "count": {"type": "integer", "format": "int64", "maxLength": 2},
+        "short": {"$ref": "#/$defs/Short"},
+        "named": {"$ref": "#/$defs/Name", "minItems": 1}
+      },
+      "$defs": {
+        "Short": {"type": "array", "items": {"type": "integer"}, "maxLength": 2},
+        "Name": {"type": "string"}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  length_keywords_by_type.json
+
+        from __future__ import annotations
+
+        from collections.abc import Sequence
+        from enum import Enum
+        from typing import Annotated
+
+        from pydantic import BaseModel, Field, RootModel
+        from typing_extensions import TypeAliasType
+
+        EitherString = TypeAliasType("EitherString", Annotated[str, Field(max_length=2)])
+
+
+        class Branch(RootModel[list[int]]):
+            root: list[int]
+
+
+        class Branch1(RootModel[str]):
+            root: Annotated[str, Field(max_length=3)]
+
+
+        class NestedItem(RootModel[list[int]]):
+            root: list[int]
+
+
+        class Letter(Enum):
+            xx = 'xx'
+            yy = 'yy'
+
+
+        class LetterSeqEnum(Enum):
+            xx = 'xx'
+            yy = 'yy'
+
+
+        class Short(RootModel[list[int]]):
+            root: list[int]
+
+
+        class Name(RootModel[str]):
+            root: str
+
+
+        class LengthKeywordsByType(BaseModel):
+            tags: list[str] | None = None
+            counted: Annotated[list[str] | None, Field(max_length=3)] = None
+            code: str | None = None
+            either: EitherString | list[int] | None = None
+            branch: Branch | Branch1 | None = None
+            untyped: list[int] | None = None
+            nested: list[NestedItem] | None = None
+            by_key: dict[str, list[int]] | None = None
+            letters: list[Letter] | None = None
+            letter_seq: Sequence[LetterSeqEnum] | None = None
+            as_text: str | None = None
+            count: int | None = None
+            short: Short | None = None
+            named: str | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  length_keywords_by_type.json
+
+        from __future__ import annotations
+
+        from collections.abc import Sequence
+        from enum import Enum
+        from typing import Annotated
+
+        from pydantic import BaseModel, Field, RootModel
+        from typing_extensions import TypeAliasType
+
+        EitherString = TypeAliasType("EitherString", Annotated[str, Field(max_length=2)])
+
+
+        class Branch(RootModel[list[int]]):
+            root: Annotated[list[int], Field(max_length=3)]
+
+
+        class Branch1(RootModel[str]):
+            root: Annotated[str, Field(max_length=3)]
+
+
+        class NestedItem(RootModel[list[int]]):
+            root: Annotated[list[int], Field(max_length=1)]
+
+
+        class Letter(Enum):
+            xx = 'xx'
+            yy = 'yy'
+
+
+        class LetterSeqEnum(Enum):
+            xx = 'xx'
+            yy = 'yy'
+
+
+        class Short(RootModel[list[int]]):
+            root: Annotated[list[int], Field(max_length=2)]
+
+
+        class Name(RootModel[str]):
+            root: str
+
+
+        class LengthKeywordsByType(BaseModel):
+            tags: Annotated[list[str] | None, Field(max_length=2, min_length=1)] = None
+            counted: Annotated[list[str] | None, Field(max_length=3)] = None
+            code: Annotated[str | None, Field(max_length=2, min_length=1)] = None
+            either: EitherString | list[int] | None = None
+            branch: Branch | Branch1 | None = None
+            untyped: Annotated[list[int] | None, Field(max_length=2)] = None
+            nested: list[NestedItem] | None = None
+            by_key: dict[str, list[int]] | None = None
+            letters: Annotated[list[Letter] | None, Field(max_length=2)] = None
+            letter_seq: Annotated[Sequence[LetterSeqEnum] | None, Field(max_length=2)] = None
+            as_text: Annotated[str | None, Field(max_length=2)] = None
+            count: int | None = None
+            short: Short | None = None
+            named: Annotated[str | None, Field(min_length=1)] = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-mapping-keys-by-schema-tag-type` {#read-mapping-keys-by-schema-tag-type}
+
+Read discriminator mapping keys as values of the tag type the schema declares.
+
+A mapping key is text, so the key `'2'` of a variant whose tag property is an integer enum names the integer `2`. When
+an earlier discriminated union already wrote the tag field of the variant, or of the base it inherits it from, as its
+own `Literal`, the key was read against that `Literal` or stayed text, `Literal['2']`, so the union rejected
+`{"kind": 2}` and accepted `{"kind": "2"}`, and the output depended on the order of the unions (as in 0.100.0). With
+this option the key is read against the type the schema declares, `Literal[2]`, whichever union comes first.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input mapping_key_after_union.yaml --read-mapping-keys-by-schema-tag-type # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-mapping-keys-by-schema-tag-type` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: '3.1.0'
+    info: {title: A mapping key naming a subclass of a variant an earlier union tagged, version: 1.0.0}
+    paths: {}
+    components:
+      schemas:
+        Base:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: integer, enum: [1, 2]}
+        Child:
+          allOf:
+            - $ref: '#/components/schemas/Base'
+            - type: object
+              properties:
+                name: {type: string}
+        Other:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: integer, const: 5}
+        First:
+          oneOf:
+            - $ref: '#/components/schemas/Base'
+            - $ref: '#/components/schemas/Other'
+          discriminator:
+            propertyName: kind
+            mapping:
+              '1': '#/components/schemas/Base'
+              '5': '#/components/schemas/Other'
+        Second:
+          oneOf:
+            - $ref: '#/components/schemas/Child'
+            - $ref: '#/components/schemas/Other'
+          discriminator:
+            propertyName: kind
+            mapping:
+              '2': '#/components/schemas/Child'
+              '5': '#/components/schemas/Other'
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  mapping_key_after_union.yaml
+
+        from __future__ import annotations
+
+        from enum import IntEnum
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Kind(IntEnum):
+            integer_1 = 1
+            integer_2 = 2
+
+
+        class Base(BaseModel):
+            kind: Literal[1]
+
+
+        class Child(Base):
+            name: str | None = None
+            kind: Literal[2]
+
+
+        class Other(BaseModel):
+            kind: Literal[5]
+
+
+        class First(RootModel[Base | Other]):
+            root: Base | Other = Field(..., discriminator='kind')
+
+
+        class Second(RootModel[Child | Other]):
+            root: Child | Other = Field(..., discriminator='kind')
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  mapping_key_after_union.yaml
+
+        from __future__ import annotations
+
+        from enum import IntEnum
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Kind(IntEnum):
+            integer_1 = 1
+            integer_2 = 2
+
+
+        class Base(BaseModel):
+            kind: Literal[1]
+
+
+        class Child(Base):
+            name: str | None = None
+            kind: Literal['2']
+
+
+        class Other(BaseModel):
+            kind: Literal[5]
+
+
+        class First(RootModel[Base | Other]):
+            root: Base | Other = Field(..., discriminator='kind')
+
+
+        class Second(RootModel[Child | Other]):
+            root: Child | Other = Field(..., discriminator='kind')
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-msgspec-union-bounds-exactly` {#read-msgspec-union-bounds-exactly}
+
+Decide the bounds of the int member of a msgspec union on the bounds the schema writes.
+
+msgspec decodes every JSON integer as the int member of a union that has a float member too, so the int member goes
+without its `Meta` bounds when they would reject an integer the float member accepts. Without this option the float
+member's bound is read as the float it is written as, which past `2**53` is another integer: `{"type": "number",
+"minimum": 1234567890123456700}` reads as `1234567890123456768`, so `Annotated[int, Meta(ge=1234567890123456750)]`
+keeps its bound and rejects `1234567890123456720`, which the number branch accepts. With it the check reads the bounds
+the schema writes, exactly (msgspec.Struct output only).
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input union_integer_bounds.json --output-model-type msgspec.Struct --read-msgspec-union-bounds-exactly # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-msgspec-union-bounds-exactly` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Model",
+      "type": "object",
+      "properties": {
+        "wide": {
+          "anyOf": [
+            {"type": "integer", "minimum": 1234567890123456750},
+            {"type": "number", "minimum": 1234567890123456700}
+          ]
+        },
+        "narrow": {
+          "anyOf": [
+            {"type": "integer", "minimum": 1234567890123456769},
+            {"type": "number", "minimum": 1234567890123456770}
+          ]
+        },
+        "small": {
+          "anyOf": [
+            {"type": "integer", "minimum": 10},
+            {"type": "number", "minimum": 5.5}
+          ]
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  union_integer_bounds.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from typing import Annotated, TypeAlias
+
+        from msgspec import UNSET, Meta, Struct, UnsetType
+
+        Wide: TypeAlias = Annotated[int, Meta(ge=1234567890123456750)]
+
+
+        Wide1: TypeAlias = Annotated[float, Meta(ge=1.2345678901234568e+18)]
+
+
+        Narrow: TypeAlias = Annotated[int, Meta(ge=1234567890123456769)]
+
+
+        Narrow1: TypeAlias = Annotated[float, Meta(ge=1.2345678901234568e+18)]
+
+
+        Small: TypeAlias = Annotated[int, Meta(ge=10)]
+
+
+        Small1: TypeAlias = Annotated[float, Meta(ge=5.5)]
+
+
+        class Model(Struct):
+            wide: int | Wide1 | UnsetType = UNSET
+            narrow: Narrow | Narrow1 | UnsetType = UNSET
+            small: int | Small1 | UnsetType = UNSET
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  union_integer_bounds.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from typing import Annotated, TypeAlias
+
+        from msgspec import UNSET, Meta, Struct, UnsetType
+
+        Wide: TypeAlias = Annotated[int, Meta(ge=1234567890123456750)]
+
+
+        Wide1: TypeAlias = Annotated[float, Meta(ge=1.2345678901234568e+18)]
+
+
+        Narrow: TypeAlias = Annotated[int, Meta(ge=1234567890123456769)]
+
+
+        Narrow1: TypeAlias = Annotated[float, Meta(ge=1.2345678901234568e+18)]
+
+
+        Small: TypeAlias = Annotated[int, Meta(ge=10)]
+
+
+        Small1: TypeAlias = Annotated[float, Meta(ge=5.5)]
+
+
+        class Model(Struct):
+            wide: Wide | Wide1 | UnsetType = UNSET
+            narrow: int | Narrow1 | UnsetType = UNSET
+            small: int | Small1 | UnsetType = UNSET
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--read-object-keywords-by-type` {#read-object-keywords-by-type}
+
+Read the keywords that constrain objects only beside an `anyOf` or `oneOf` for its objects.
+
+`properties`, `patternProperties`, `additionalProperties`, `propertyNames`, `unevaluatedProperties`, `required`,
+`minProperties` and `maxProperties` apply to objects only. Without this option every branch of an `anyOf` or `oneOf`
+is read with those beside it, so a `{"type": "string"}` branch beside `patternProperties` becomes a map, which merges
+with the object branch and leaves the string out: `"icons/star.png"` is rejected. With it a branch that admits no
+object, such as a string `type`, a `const`, an `enum`, an `allOf` of such parts or a `$ref` naming such a schema, is
+read without them and keeps its type, while the object branches still take them. Under
+`--generate-schema-validators` such a site is the union of its branches instead of one validated object model.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input string_branches_beside_object_keywords.json --read-object-keywords-by-type # (1)!
+    ```
+
+    1. :material-arrow-left: `--read-object-keywords-by-type` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "Manifest",
+      "type": "object",
+      "properties": {
+        "default_icon": {"$ref": "#/definitions/icon"},
+        "page_icon": {
+          "anyOf": [{"type": "string"}, {"type": "object"}],
+          "patternProperties": {"^[1-9]\\d+$": {"type": "string"}},
+          "additionalProperties": false
+        },
+        "theme": {
+          "oneOf": [{"type": ["string", "null"]}, {"type": "object"}],
+          "properties": {"light": {"type": "string"}, "dark": {"type": "string"}},
+          "required": ["light"]
+        },
+        "action_icon": {
+          "anyOf": [{"$ref": "#/definitions/path"}, {"type": "object"}],
+          "patternProperties": {"^[1-9]\\d+$": {"type": "string"}}
+        },
+        "sidebar_theme": {
+          "anyOf": [{"$ref": "#/definitions/path"}, {"type": "object"}],
+          "properties": {"light": {"type": "string"}},
+          "required": ["light"]
+        }
+      },
+      "definitions": {
+        "path": {"type": "string"},
+        "icon": {
+          "anyOf": [{"type": "string"}, {"type": "object"}],
+          "additionalProperties": false,
+          "patternProperties": {"^[1-9]\\d+$": {"type": "string", "format": "uri-reference"}},
+          "format": "uri-reference"
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  string_branches_beside_object_keywords.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel, constr
+
+
+        class Theme(BaseModel):
+            light: str
+            dark: str | None = None
+
+
+        class SidebarTheme(BaseModel):
+            light: str
+
+
+        class Path(RootModel[str]):
+            root: str
+
+
+        class Icon(RootModel[str | dict[constr(pattern=r'^[1-9]\d+$'), str]]):
+            root: str | dict[constr(pattern=r'^[1-9]\d+$'), str]
+
+
+        class Manifest(BaseModel):
+            default_icon: Icon | None = None
+            page_icon: str | dict[constr(pattern=r'^[1-9]\d+$'), str] | None = None
+            theme: str | Theme | None = None
+            action_icon: Path | dict[constr(pattern=r'^[1-9]\d+$'), str] | None = None
+            sidebar_theme: Path | SidebarTheme | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  string_branches_beside_object_keywords.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel, constr
+
+
+        class Theme(BaseModel):
+            light: str
+            dark: str | None = None
+
+
+        class SidebarTheme(BaseModel):
+            light: str
+
+
+        class Path(RootModel[str]):
+            root: str
+
+
+        class Icon(RootModel[dict[constr(pattern=r'^[1-9]\d+$'), str]]):
+            root: dict[constr(pattern=r'^[1-9]\d+$'), str]
+
+
+        class Manifest(BaseModel):
+            default_icon: Icon | None = None
+            page_icon: dict[constr(pattern=r'^[1-9]\d+$'), str] | None = None
+            theme: Theme | None = None
+            action_icon: Path | dict[constr(pattern=r'^[1-9]\d+$'), str] | None = None
+            sidebar_theme: SidebarTheme | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--remove-special-field-name-prefix` {#remove-special-field-name-prefix}
 
 Remove the special prefix from field names.
@@ -2367,7 +4394,7 @@ The `--remove-special-field-name-prefix` flag configures the code generation beh
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --remove-special-field-name-prefix # (1)!
+    datamodel-codegen --input special_prefix_model.json --remove-special-field-name-prefix # (1)!
     ```
 
     1. :material-arrow-left: `--remove-special-field-name-prefix` - the option documented here
@@ -2424,6 +4451,401 @@ The `--remove-special-field-name-prefix` flag configures the code generation beh
 
 ---
 
+## `--rename-fields-hiding-types-from-type-checkers` {#rename-fields-hiding-types-from-type-checkers}
+
+Tell a field named like its type from that type for type checkers.
+
+A field that the class body assigns (`Address: Address | None = None`, `field(...)`) and that is named like the type
+of its annotation is read by type checkers as the field itself, so ty and Pyright reject the annotation, although the
+generated class works at run time. With the option `msgspec.Struct` output renames the field and keeps the wire name in
+`name=` (`Address_1: Address | UnsetType = field(name='Address', default=UNSET)`), and `dataclasses.dataclass` output,
+which has no alias to keep the wire name, renames the type (`class Address_1`), as `--field-type-collision-strategy
+rename-type` does for Pydantic. A field that the class body does not assign, and a `TypedDict` key, keep their names.
+A subclass that redeclares a renamed field takes its name, as with `--rename-redeclared-fields-hiding-types`. Without
+the option the output is as in 0.100.0.
+
+**Option relationships:**
+
+- **Implies:** [`--rename-redeclared-fields-hiding-types`](field-customization.md#rename-redeclared-fields-hiding-types) enabled
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input field_named_like_type_assigned.json --rename-fields-hiding-types-from-type-checkers --output-model-type dataclasses.dataclass # (1)!
+    ```
+
+    1. :material-arrow-left: `--rename-fields-hiding-types-from-type-checkers` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Model",
+      "type": "object",
+      "required": ["Address"],
+      "properties": {
+        "Address": {"$ref": "#/$defs/Address"},
+        "Phone": {"$ref": "#/$defs/Phone"},
+        "Tag": {"type": "array", "items": {"$ref": "#/$defs/Tag"}},
+        "Contact": {"$ref": "#/$defs/Contact"}
+      },
+      "$defs": {
+        "Address": {"type": "object", "properties": {"city": {"type": "string"}}},
+        "Phone": {"type": "object", "properties": {"number": {"type": "string"}}},
+        "Tag": {"type": "object", "properties": {"label": {"type": "string"}}},
+        "Contact": {
+          "type": "object",
+          "required": ["Contact"],
+          "properties": {"Contact": {"$ref": "#/$defs/Phone"}, "Phone": {"$ref": "#/$defs/Phone"}}
+        },
+        "Business": {
+          "allOf": [
+            {"$ref": "#/$defs/Contact"},
+            {"properties": {"Phone": {"$ref": "#/$defs/Address"}, "Tag": {"$ref": "#/$defs/Tag"}}}
+          ]
+        },
+        "Branch": {"allOf": [{"$ref": "#/$defs/Contact"}, {"properties": {"Phone": {"$ref": "#/$defs/Phone"}}}]}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  field_named_like_type_assigned.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from dataclasses import dataclass
+
+
+        @dataclass
+        class Address:
+            city: str | None = None
+
+
+        @dataclass
+        class Phone_1:
+            number: str | None = None
+
+
+        @dataclass
+        class Tag_1:
+            label: str | None = None
+
+
+        @dataclass
+        class Contact_1:
+            Contact: Phone_1
+            Phone: Phone_1 | None = None
+
+
+        @dataclass
+        class Business(Contact_1):
+            Phone: Address | None = None
+            Tag: Tag_1 | None = None
+
+
+        @dataclass
+        class Branch(Contact_1):
+            Phone: Phone_1 | None = None
+
+
+        @dataclass
+        class Model:
+            Address: Address
+            Phone: Phone_1 | None = None
+            Tag: list[Tag_1] | None = None
+            Contact: Contact_1 | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  field_named_like_type_assigned.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from dataclasses import dataclass, field
+
+
+        @dataclass
+        class Address:
+            city: str | None = None
+
+
+        @dataclass
+        class Phone:
+            number: str | None = None
+
+
+        @dataclass
+        class Tag:
+            label: str | None = None
+
+
+        @dataclass
+        class Contact:
+            Contact: Phone
+            Phone: Phone | None = field(default_factory=lambda: None)
+
+
+        @dataclass
+        class Business(Contact):
+            Phone: Address | None = None
+            Tag: Tag | None = field(default_factory=lambda: None)
+
+
+        @dataclass
+        class Branch(Contact):
+            Phone: Phone | None = field(default_factory=lambda: None)
+
+
+        @dataclass
+        class Model:
+            Address: Address
+            Phone: Phone | None = field(default_factory=lambda: None)
+            Tag: list[Tag] | None = field(default_factory=lambda: None)
+            Contact: Contact | None = field(default_factory=lambda: None)
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--rename-redeclared-fields-hiding-types` {#rename-redeclared-fields-hiding-types}
+
+Give a field that a subclass redeclares the name its base's field was given.
+
+A field named like its type (`Pet: Pet`) is renamed with the wire name as its alias (`Pet_1` with `alias='Pet'`). A
+subclass that redeclares the field with another type (`Pet: Dog`) has no type of that name to hide, so it kept its own
+name beside the inherited renamed field, and the class held two fields that read the key `Pet`: a payload set both
+and a dump by alias wrote the key twice. With the option the redeclared field takes the name of the field of its
+family that was renamed, and overrides it; without it the output is as in 0.100.0. The option also applies to what
+`--rename-fields-hiding-types-from-type-checkers` renames.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input field_named_like_type_redeclared.json --rename-redeclared-fields-hiding-types --output-model-type pydantic_v2.BaseModel # (1)!
+    ```
+
+    1. :material-arrow-left: `--rename-redeclared-fields-hiding-types` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Kennel",
+      "type": "object",
+      "properties": {
+        "owner": {"$ref": "#/$defs/Owner"},
+        "leaf": {"$ref": "#/$defs/Leaf"},
+        "hiding": {"$ref": "#/$defs/Hiding"},
+        "below": {"$ref": "#/$defs/Below"},
+        "bottom": {"$ref": "#/$defs/Bottom"}
+      },
+      "$defs": {
+        "Pet": {"type": "object", "properties": {"name": {"type": "string"}}},
+        "Dog": {"type": "object", "properties": {"bark": {"type": "boolean"}}},
+        "Cat": {"type": "object", "properties": {"purr": {"type": "boolean"}}},
+        "Base": {"type": "object", "properties": {"Pet": {"$ref": "#/$defs/Pet"}}},
+        "Owner": {"allOf": [{"$ref": "#/$defs/Base"}, {"properties": {"Pet": {"$ref": "#/$defs/Dog"}}}]},
+        "Mid": {"allOf": [{"$ref": "#/$defs/Base"}, {"properties": {"Pet": {"$ref": "#/$defs/Dog"}}}]},
+        "Leaf": {"allOf": [{"$ref": "#/$defs/Mid"}, {"properties": {"Pet": {"$ref": "#/$defs/Cat"}}}]},
+        "Plain": {"type": "object", "properties": {"Pet": {"$ref": "#/$defs/Dog"}}},
+        "Hiding": {"allOf": [{"$ref": "#/$defs/Plain"}, {"properties": {"Pet": {"$ref": "#/$defs/Pet"}}}]},
+        "Bridge": {"allOf": [{"$ref": "#/$defs/Base"}, {"properties": {"note": {"type": "string"}}}]},
+        "Below": {"allOf": [{"$ref": "#/$defs/Bridge"}, {"properties": {"Pet": {"$ref": "#/$defs/Cat"}}}]},
+        "Top": {"type": "object", "properties": {"Pet": {"$ref": "#/$defs/Dog"}}},
+        "Middle": {"allOf": [{"$ref": "#/$defs/Top"}, {"properties": {"note": {"type": "string"}}}]},
+        "Bottom": {"allOf": [{"$ref": "#/$defs/Middle"}, {"properties": {"Pet": {"$ref": "#/$defs/Pet"}}}]}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  field_named_like_type_redeclared.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field
+
+
+        class Pet(BaseModel):
+            name: str | None = None
+
+
+        class Dog(BaseModel):
+            bark: bool | None = None
+
+
+        class Cat(BaseModel):
+            purr: bool | None = None
+
+
+        class Base(BaseModel):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Owner(Base):
+            Pet_1: Dog | None = Field(None, alias='Pet')
+
+
+        class Mid(Base):
+            Pet_1: Dog | None = Field(None, alias='Pet')
+
+
+        class Leaf(Mid):
+            Pet_1: Cat | None = Field(None, alias='Pet')
+
+
+        class Plain(BaseModel):
+            Pet_1: Dog | None = Field(None, alias='Pet')
+
+
+        class Hiding(Plain):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Bridge(Base):
+            note: str | None = None
+
+
+        class Below(Bridge):
+            Pet_1: Cat | None = Field(None, alias='Pet')
+
+
+        class Top(BaseModel):
+            Pet_1: Dog | None = Field(None, alias='Pet')
+
+
+        class Middle(Top):
+            note: str | None = None
+
+
+        class Bottom(Middle):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Kennel(BaseModel):
+            owner: Owner | None = None
+            leaf: Leaf | None = None
+            hiding: Hiding | None = None
+            below: Below | None = None
+            bottom: Bottom | None = None
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  field_named_like_type_redeclared.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field
+
+
+        class Pet(BaseModel):
+            name: str | None = None
+
+
+        class Dog(BaseModel):
+            bark: bool | None = None
+
+
+        class Cat(BaseModel):
+            purr: bool | None = None
+
+
+        class Base(BaseModel):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Owner(Base):
+            Pet: Dog | None = None
+
+
+        class Mid(Base):
+            Pet: Dog | None = None
+
+
+        class Leaf(Mid):
+            Pet: Cat | None = None
+
+
+        class Plain(BaseModel):
+            Pet: Dog | None = None
+
+
+        class Hiding(Plain):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Bridge(Base):
+            note: str | None = None
+
+
+        class Below(Bridge):
+            Pet: Cat | None = None
+
+
+        class Top(BaseModel):
+            Pet: Dog | None = None
+
+
+        class Middle(Top):
+            note: str | None = None
+
+
+        class Bottom(Middle):
+            Pet_1: Pet | None = Field(None, alias='Pet')
+
+
+        class Kennel(BaseModel):
+            owner: Owner | None = None
+            leaf: Leaf | None = None
+            hiding: Hiding | None = None
+            below: Below | None = None
+            bottom: Bottom | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--serialization-aliases` {#serialization-aliases}
 
 Apply custom Pydantic v2 serialization aliases via inline JSON or a JSON file path.
@@ -2434,7 +4856,7 @@ or validation aliases while using separate output-only names for serialization.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --aliases aliases/serialization_aliases.json --serialization-aliases aliases/serialization_aliases_output.json --output-model-type pydantic_v2.BaseModel # (1)!
+    datamodel-codegen --input serialization_aliases.json --aliases aliases/serialization_aliases.json --serialization-aliases aliases/serialization_aliases_output.json --output-model-type pydantic_v2.BaseModel # (1)!
     ```
 
     1. :material-arrow-left: `--serialization-aliases` - the option documented here
@@ -2739,7 +5161,7 @@ The `--set-default-enum-member` flag is deprecated. Use `--deserialize-default-v
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --reuse-model --set-default-enum-member # (1)!
+    datamodel-codegen --input duplicate_enum.json --reuse-model --set-default-enum-member # (1)!
     ```
 
     1. :material-arrow-left: `--set-default-enum-member` - the option documented here
@@ -2859,7 +5281,7 @@ conventions (PEP 8).
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --snake-case-field # (1)!
+    datamodel-codegen --input invalid_enum_name.json --snake-case-field # (1)!
     ```
 
     1. :material-arrow-left: `--snake-case-field` - the option documented here
@@ -2920,7 +5342,7 @@ The `--special-field-name-prefix` flag configures the code generation behavior.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --special-field-name-prefix special # (1)!
+    datamodel-codegen --input special_enum.json --special-field-name-prefix special # (1)!
     ```
 
     1. :material-arrow-left: `--special-field-name-prefix` - the option documented here
@@ -2996,7 +5418,7 @@ This provides better IDE support for hovering over attributes. Requires
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --output-model-type pydantic_v2.BaseModel --use-field-description --use-attribute-docstrings # (1)!
+    datamodel-codegen --input use_attribute_docstrings_test.json --output-model-type pydantic_v2.BaseModel --use-field-description --use-attribute-docstrings # (1)!
     ```
 
     1. :material-arrow-left: `--use-attribute-docstrings` - the option documented here
@@ -3056,6 +5478,142 @@ This provides better IDE support for hovering over attributes. Requires
 
 ---
 
+## `--use-bounds-for-float-const` {#use-bounds-for-float-const}
+
+Type a finite float `const` as a float whose minimum and maximum both equal it.
+
+No `Literal` holds a float, so without this option a float `const`, such as `{"type": "number", "const": 1.5}`, is typed
+`float`, which accepts any other number, with a warning. With it the const takes an equal `minimum` and `maximum`,
+written as the output writes number bounds: `confloat(ge=1.5, le=1.5)` for Pydantic, `Field(ge=1.5, le=1.5)` under
+`--field-constraints` and inside `Annotated` under `--use-annotated`, and `Meta(ge=1.5, le=1.5)` for msgspec, so other
+numbers are rejected and the members of a `oneOf` that differ by such consts accept only their own. Of a `minimum` or
+`maximum` beside the const the tighter bound is kept, and the other number keywords stay, so a const the schema rejects
+stays rejected. Output that checks no bounds, such as dataclasses and TypedDict, keeps `float` with the warning, and so
+do the items, map values and union members where the bounds are written on the field (`--field-constraints`, msgspec), a
+field of a Pydantic dataclass with `--field-constraints` and without `--use-annotated`, where `Field()` could move it in
+the constructor, and a const beside an `enum`.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input float_const_bounds.json --use-bounds-for-float-const # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-bounds-for-float-const` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Model",
+      "type": "object",
+      "properties": {
+        "exact": {"const": 1.5},
+        "typed": {"type": "number", "const": 2.5},
+        "bounded": {"type": "number", "const": 3.5, "minimum": 0},
+        "stepped": {"type": "number", "const": 1.5, "multipleOf": 0.5, "maximum": 10},
+        "items": {"type": "array", "items": {"const": 1.5}},
+        "values": {"type": "object", "additionalProperties": {"const": 1.5}},
+        "either": {"anyOf": [{"const": 4.5}, {"type": "string"}]},
+        "ratio": {"$ref": "#/$defs/Ratio"},
+        "variant": {"oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}]}
+      },
+      "required": ["exact", "variant"],
+      "$defs": {
+        "Ratio": {"type": "number", "const": 0.5},
+        "A": {"type": "object", "properties": {"k": {"const": 1.5}}, "required": ["k"]},
+        "B": {"type": "object", "properties": {"k": {"const": 2.5}}, "required": ["k"]}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  float_const_bounds.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel, confloat
+
+
+        class Ratio(RootModel[confloat(ge=0.5, le=0.5)]):
+            root: confloat(ge=0.5, le=0.5)
+
+
+        class A(BaseModel):
+            k: confloat(ge=1.5, le=1.5)
+
+
+        class B(BaseModel):
+            k: confloat(ge=2.5, le=2.5)
+
+
+        class Model(BaseModel):
+            exact: confloat(ge=1.5, le=1.5)
+            typed: confloat(ge=2.5, le=2.5) = None
+            bounded: confloat(ge=3.5, le=3.5) = None
+            stepped: confloat(ge=1.5, le=1.5, multiple_of=0.5) = None
+            items: list[confloat(ge=1.5, le=1.5)] | None = None
+            values: dict[str, confloat(ge=1.5, le=1.5)] | None = None
+            either: confloat(ge=4.5, le=4.5) | str | None = None
+            ratio: Ratio | None = None
+            variant: A | B
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  float_const_bounds.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, RootModel
+
+
+        class Ratio(RootModel[float]):
+            root: float
+
+
+        class A(BaseModel):
+            k: float
+
+
+        class B(BaseModel):
+            k: float
+
+
+        class Model(BaseModel):
+            exact: float
+            typed: float = None
+            bounded: float = None
+            stepped: float = None
+            items: list[float] | None = None
+            values: dict[str, float] | None = None
+            either: float | str | None = None
+            ratio: Ratio | None = None
+            variant: A | B
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--use-enum-values-in-discriminator` {#use-enum-values-in-discriminator}
 
 Use enum values in discriminator mappings for union types.
@@ -3065,7 +5623,7 @@ The `--use-enum-values-in-discriminator` flag configures the code generation beh
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-enum-values-in-discriminator --output-model-type pydantic_v2.BaseModel # (1)!
+    datamodel-codegen --input discriminator_enum.yaml --use-enum-values-in-discriminator --output-model-type pydantic_v2.BaseModel # (1)!
     ```
 
     1. :material-arrow-left: `--use-enum-values-in-discriminator` - the option documented here
@@ -3145,11 +5703,11 @@ The `--use-enum-values-in-discriminator` flag configures the code generation beh
 
     class RequestV1(RequestBase):
         request_id: str = Field(..., description='there is description', title='test title')
-        version: Literal[RequestVersionEnum.v1]
+        version: Literal[RequestVersionEnum.v1, 'v1']
 
 
     class RequestV2(RequestBase):
-        version: Literal[RequestVersionEnum.v2]
+        version: Literal[RequestVersionEnum.v2, 'v2']
 
 
     class Request(RootModel[RequestV1 | RequestV2]):
@@ -3173,7 +5731,7 @@ generated models, preserving documentation from the original schema.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-type-alias --use-field-description # (1)!
+    datamodel-codegen --input type_alias.json --use-type-alias --use-field-description # (1)!
     ```
 
     1. :material-arrow-left: `--use-field-description` - the option documented here
@@ -3549,7 +6107,7 @@ is visible in IDE intellisense.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-field-description-example # (1)!
+    datamodel-codegen --input extras.json --use-field-description-example # (1)!
     ```
 
     1. :material-arrow-left: `--use-field-description-example` - the option documented here
@@ -3648,7 +6206,7 @@ documentation without using Field() wrappers.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-inline-field-description # (1)!
+    datamodel-codegen --input api_multiline_docstrings.yaml --use-inline-field-description # (1)!
     ```
 
     1. :material-arrow-left: `--use-inline-field-description` - the option documented here
@@ -3979,6 +6537,395 @@ documentation without using Field() wrappers.
 
 ---
 
+## `--use-one-model-per-ref-site` {#use-one-model-per-ref-site}
+
+Give an object `$ref` with sibling keywords one model per place it is written.
+
+A `$ref` beside other keywords is parsed as its target merged with them. Without this option the merged object is
+parsed at the path that reaches it, and the copy of each such `$ref` its target holds is parsed again below it, so a
+chain of N definitions whose `next` is a `$ref` to the next one beside `required` gives N(N-1)/2 site models (`Next`,
+`Next1`, ..., where the copies of one place, such as `Next1` and `Next4`, validate the same documents), one nested
+parse per hop, which stops with "Schema nesting is too deep" for a long chain. With it each place such a `$ref` is
+written, with the `$dynamicAnchor` bindings of its dynamic scope, gets one model, which every unchanged copy of the
+place shares, parsed from a worklist without nesting: N-1 site models beside the N definitions. The field that holds
+the `$ref` keeps its own required, default and alias. Where `--read-only-write-only-model-type request-response`
+splits the models, the model of a place is parsed where it is first met, so a chain still nests one parse per hop.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input ref_site_chain.json --use-one-model-per-ref-site # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-one-model-per-ref-site` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Chain",
+      "$ref": "#/$defs/Link0",
+      "$defs": {
+        "Link0": {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "integer"
+            },
+            "next": {
+              "$ref": "#/$defs/Link1",
+              "required": [
+                "v"
+              ],
+              "description": "link 0"
+            }
+          }
+        },
+        "Link1": {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "integer"
+            },
+            "next": {
+              "$ref": "#/$defs/Link2",
+              "required": [
+                "v"
+              ],
+              "description": "link 1"
+            }
+          }
+        },
+        "Link2": {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "integer"
+            },
+            "next": {
+              "$ref": "#/$defs/Link3",
+              "required": [
+                "v"
+              ],
+              "description": "link 2"
+            }
+          }
+        },
+        "Link3": {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "integer"
+            },
+            "next": {
+              "$ref": "#/$defs/Link4",
+              "required": [
+                "v"
+              ],
+              "description": "link 3"
+            }
+          }
+        },
+        "Link4": {
+          "type": "object",
+          "properties": {
+            "v": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ref_site_chain.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Next3(BaseModel):
+            v: int
+
+
+        class Link3(BaseModel):
+            v: int | None = None
+            next: Next3 | None = Field(None, description='link 3')
+
+
+        class Link4(BaseModel):
+            v: int | None = None
+
+
+        class Next2(BaseModel):
+            v: int
+            next: Next3 | None = Field(None, description='link 3')
+
+
+        class Link2(BaseModel):
+            v: int | None = None
+            next: Next2 | None = Field(None, description='link 2')
+
+
+        class Next1(BaseModel):
+            v: int
+            next: Next2 | None = Field(None, description='link 2')
+
+
+        class Link1(BaseModel):
+            v: int | None = None
+            next: Next1 | None = Field(None, description='link 1')
+
+
+        class Next(BaseModel):
+            v: int
+            next: Next1 | None = Field(None, description='link 1')
+
+
+        class Link0(BaseModel):
+            v: int | None = None
+            next: Next | None = Field(None, description='link 0')
+
+
+        class Chain(RootModel[Link0]):
+            root: Link0 = Field(..., title='Chain')
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  ref_site_chain.json
+
+        from __future__ import annotations
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Next3(BaseModel):
+            v: int
+
+
+        class Next2(BaseModel):
+            v: int
+            next: Next3 | None = Field(None, description='link 3')
+
+
+        class Next1(BaseModel):
+            v: int
+            next: Next2 | None = Field(None, description='link 2')
+
+
+        class Next(BaseModel):
+            v: int
+            next: Next1 | None = Field(None, description='link 1')
+
+
+        class Link0(BaseModel):
+            v: int | None = None
+            next: Next | None = Field(None, description='link 0')
+
+
+        class Next6(BaseModel):
+            v: int
+
+
+        class Next5(BaseModel):
+            v: int
+            next: Next6 | None = Field(None, description='link 3')
+
+
+        class Next4(BaseModel):
+            v: int
+            next: Next5 | None = Field(None, description='link 2')
+
+
+        class Link1(BaseModel):
+            v: int | None = None
+            next: Next4 | None = Field(None, description='link 1')
+
+
+        class Next8(BaseModel):
+            v: int
+
+
+        class Next7(BaseModel):
+            v: int
+            next: Next8 | None = Field(None, description='link 3')
+
+
+        class Link2(BaseModel):
+            v: int | None = None
+            next: Next7 | None = Field(None, description='link 2')
+
+
+        class Next9(BaseModel):
+            v: int
+
+
+        class Link3(BaseModel):
+            v: int | None = None
+            next: Next9 | None = Field(None, description='link 3')
+
+
+        class Link4(BaseModel):
+            v: int | None = None
+
+
+        class Chain(RootModel[Link0]):
+            root: Link0 = Field(..., title='Chain')
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--use-root-types-for-mixed-union-map-keys` {#use-root-types-for-mixed-union-map-keys}
+
+Type the RootModel members of a union map key with a non-RootModel member by their root types.
+
+A `propertyNames` `anyOf` of an enum, or of a `str` with a `maxLength`, and a RootModel is written with the RootModel
+class, which Pydantic cannot hash, so a key that only the RootModel matches raises `TypeError`, and a key that both
+match is read by the other member, as in 0.100.0. With the option the member is written as its root type
+(`dict[constr(max_length=64) | UUID, int]`), as the key of a RootModel alone is. For JSON input, a key that both the
+`str` and a uuid-format RootModel match parses as the `UUID`; for a Python dict input it stays a `str`. A key whose
+members are all RootModels is typed by the root types with or without the option.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input property_names_root_model_mixed_union_keys.json --use-root-types-for-mixed-union-map-keys # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-root-types-for-mixed-union-map-keys` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "title": "Model",
+      "type": "object",
+      "properties": {
+        "open": {"type": "object", "propertyNames": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/Ext"}]}, "additionalProperties": {"type": "integer"}},
+        "mixed": {"type": "object", "propertyNames": {"anyOf": [{"$ref": "#/$defs/Unit"}, {"type": "string", "pattern": "^y-"}, {"$ref": "#/$defs/Ext"}]}, "additionalProperties": {"type": "integer"}},
+        "ids": {"type": "object", "propertyNames": {"anyOf": [{"type": "string", "maxLength": 64}, {"$ref": "#/$defs/Id"}]}, "additionalProperties": {"type": "integer"}},
+        "units": {"type": "object", "propertyNames": {"anyOf": [{"$ref": "#/$defs/Unit"}, {"$ref": "#/$defs/Ext"}]}, "additionalProperties": {"type": "integer"}},
+        "anything": {"type": "object", "propertyNames": {"anyOf": [{}, {"$ref": "#/$defs/Ext"}]}, "additionalProperties": {"type": "integer"}}
+      },
+      "$defs": {
+        "Unit": {"type": "string", "enum": ["kg", "lb"]},
+        "Ext": {"type": "string", "pattern": "^x-"},
+        "Id": {"type": "string", "format": "uuid"}
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  property_names_root_model_mixed_union_keys.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Any
+        from uuid import UUID
+
+        from pydantic import BaseModel, RootModel, constr
+
+
+        class Model(BaseModel):
+            open: dict[str | constr(pattern=r'^x-'), int] | None = None
+            mixed: dict[Unit | constr(pattern=r'^y-') | constr(pattern=r'^x-'), int] | None = (
+                None
+            )
+            ids: dict[constr(max_length=64) | UUID, int] | None = None
+            units: dict[Unit | constr(pattern=r'^x-'), int] | None = None
+            anything: dict[Any | constr(pattern=r'^x-'), int] | None = None
+
+
+        class Unit(Enum):
+            kg = 'kg'
+            lb = 'lb'
+
+
+        class Ext(RootModel[constr(pattern=r'^x-')]):
+            root: constr(pattern=r'^x-')
+
+
+        class Id(RootModel[UUID]):
+            root: UUID
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  property_names_root_model_mixed_union_keys.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Any
+        from uuid import UUID
+
+        from pydantic import BaseModel, RootModel, constr
+
+
+        class Model(BaseModel):
+            open: dict[str | Ext, int] | None = None
+            mixed: dict[Unit | constr(pattern=r'^y-') | Ext, int] | None = None
+            ids: dict[constr(max_length=64) | Id, int] | None = None
+            units: dict[Unit | Ext, int] | None = None
+            anything: dict[Any | Ext, int] | None = None
+
+
+        class Unit(Enum):
+            kg = 'kg'
+            lb = 'lb'
+
+
+        class Ext(RootModel[constr(pattern=r'^x-')]):
+            root: constr(pattern=r'^x-')
+
+
+        class Id(RootModel[UUID]):
+            root: UUID
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--use-schema-description` {#use-schema-description}
 
 Use schema description as class docstring.
@@ -3992,7 +6939,7 @@ useful for preserving documentation from your schema in the generated code.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-schema-description # (1)!
+    datamodel-codegen --input api_multiline_docstrings.yaml --use-schema-description # (1)!
     ```
 
     1. :material-arrow-left: `--use-schema-description` - the option documented here
@@ -4282,7 +7229,7 @@ serializing to the original JSON property name.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-serialization-alias --output-model-type pydantic_v2.BaseModel # (1)!
+    datamodel-codegen --input no_alias.json --use-serialization-alias --output-model-type pydantic_v2.BaseModel # (1)!
     ```
 
     1. :material-arrow-left: `--use-serialization-alias` - the option documented here
@@ -4372,7 +7319,7 @@ format as the default.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-field-description --use-single-line-docstring # (1)!
+    datamodel-codegen --input person.json --use-field-description --use-single-line-docstring # (1)!
     ```
 
     1. :material-arrow-left: `--use-single-line-docstring` - the option documented here
@@ -4441,6 +7388,428 @@ format as the default.
 
 ---
 
+## `--use-site-models-for-constrained-refs` {#use-site-models-for-constrained-refs}
+
+Give an allOf of `$ref` members whose other parts add assertions its own model.
+
+Without the option such an allOf is written as the referenced type, which leaves out the constraints, the enum values
+or the type its other parts add: `allOf: [{$ref: Quantity}], maximum: 10` accepts 11. With the option the site gets
+its own model of the values all parts admit (`conint(ge=1, le=10)`), named after the site, and an allOf of enum
+references gets an enum of the members they share. The referenced type stays where it enforces what the parts enforce
+together in the output (dataclasses and TypedDict check no constraints, so only types and literals count there), and
+msgspec writes the added constraints beside the reference where its `Meta` takes them. A model-level
+`--type-overrides` entry of the referenced model applies to its site models too.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input site_models_for_constrained_refs.json --use-site-models-for-constrained-refs # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-site-models-for-constrained-refs` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Order",
+      "type": "object",
+      "properties": {
+        "quantity": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/Quantity"
+            }
+          ],
+          "maximum": 10
+        },
+        "sizes": {
+          "type": "array",
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/Size"
+              },
+              {
+                "enum": [
+                  "m",
+                  "l"
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "$defs": {
+        "Quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "Size": {
+          "type": "string",
+          "enum": [
+            "s",
+            "m",
+            "l"
+          ]
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  site_models_for_constrained_refs.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel, conint
+
+
+        class Quantity1(RootModel[conint(ge=1, le=10)]):
+            root: conint(ge=1, le=10)
+
+
+        class Size2(Enum):
+            m = 'm'
+            l = 'l'
+
+
+        class Order(BaseModel):
+            quantity: Quantity1 | None = None
+            sizes: list[Size2] | None = None
+
+
+        class Quantity(RootModel[conint(ge=1)]):
+            root: conint(ge=1)
+
+
+        class Size(Enum):
+            s = 's'
+            m = 'm'
+            l = 'l'
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  site_models_for_constrained_refs.json
+
+        from __future__ import annotations
+
+        from enum import Enum
+
+        from pydantic import BaseModel, RootModel, conint
+
+
+        class Quantity(RootModel[conint(ge=1)]):
+            root: conint(ge=1)
+
+
+        class Size(Enum):
+            s = 's'
+            m = 'm'
+            l = 'l'
+
+
+        class Order(BaseModel):
+            quantity: Quantity | None = None
+            sizes: list[Size] | None = None
+        ```
+
+        <!-- fmt: on -->
+
+---
+
+## `--use-tag-as-union-variant-name` {#use-tag-as-union-variant-name}
+
+Name inline oneOf/anyOf branch models after their tag: what `--infer-union-variant-names` does, skipping tags whose class names collide, plus single-branch unions (`type: "exec"` -> `LocalShellActionExec`) and single-key branches (`{"granular": ...}` -> `AskForApprovalGranular`).
+
+`--infer-union-variant-names` needs at least two branches with distinct literals
+on one field, so a union with one tagged branch keeps a position-based name that
+changes once a second branch is added, and a branch tagged by its only key, as in
+externally tagged enums, is never named. `--use-tag-as-union-variant-name` gives
+the names `--infer-union-variant-names` gives wherever that option names a union
+with distinct class names, and in the other unions also names:
+
+- the branches after a literal field that only one branch carries or that the key
+  branches below lack, picked like `--infer-union-variant-names` picks it (the
+  `discriminator` property first, then property order) except that a field the
+  union schema itself fixes to a single literal is skipped; a branch that is a
+  union itself is not named this way;
+- a key branch after its key: its only own property (one the union schema does
+  not declare), required and not a single literal, when the branch has no
+  `oneOf`/`anyOf` and no `allOf` of its own that adds properties (the union
+  schema's `allOf` is shared by every branch), and fixes no field the union
+  declares without a literal to a single literal, unless the union is one branch
+  beside `null`.
+
+String enum branches and branches with several untagged properties keep
+position-based names. Names are compared as the class names they become, so
+`foo-bar` and `fooBar` (both `FooBar`) collide: a literal field whose names
+collide is skipped for the next one, and literal names win over key names, so a
+key name that collides with a literal name or another key name is dropped and
+its branch keeps a position-based name.
+
+Under `--naming-strategy parent-prefixed` or `full-path`, a model in the value
+of a branch named after its key is named as if the branch were not in its path,
+so the key is not repeated: the branch `ItemEditedChangesFieldValue` holds
+`ItemEditedFieldValue`, not `ItemEditedChangesFieldValueFieldValue`, numbered
+like any other name when another model has it.
+
+| Branches | default | `--infer-union-variant-names` | `--use-tag-as-union-variant-name` |
+|----------|---------|-------------------------------|-----------------------------------|
+| Several branches, distinct `type` literals | `Pet1`, `Pet2` | `PetCat`, `PetDog` | `PetCat`, `PetDog` |
+| Single branch (`type: "exec"`) | `LocalShellAction1` | `LocalShellAction1` | `LocalShellActionExec` |
+| Single-key branch (`{"granular": ...}`) | `AskForApproval2` | `AskForApproval2` | `AskForApprovalGranular` |
+
+**Related:** [`--infer-union-variant-names`](#infer-union-variant-names), [`--use-title-as-name`](#use-title-as-name)
+
+**See also:** [Options That Replace Post-Processing](../post-processing-options.md)
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input use_tag_as_union_variant_name.json --use-tag-as-union-variant-name # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-tag-as-union-variant-name` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "Session",
+      "type": "object",
+      "required": ["pet", "action", "approval"],
+      "properties": {
+        "pet": {"$ref": "#/definitions/Pet"},
+        "action": {"$ref": "#/definitions/LocalShellAction"},
+        "approval": {"$ref": "#/definitions/AskForApproval"}
+      },
+      "definitions": {
+        "Pet": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["type", "meows"],
+              "properties": {
+                "type": {"const": "cat"},
+                "meows": {"type": "boolean"}
+              }
+            },
+            {
+              "type": "object",
+              "required": ["type", "barks"],
+              "properties": {
+                "type": {"const": "dog"},
+                "barks": {"type": "boolean"}
+              }
+            }
+          ]
+        },
+        "LocalShellAction": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["command", "type"],
+              "properties": {
+                "command": {"type": "array", "items": {"type": "string"}},
+                "type": {"type": "string", "enum": ["exec"]}
+              }
+            }
+          ]
+        },
+        "AskForApproval": {
+          "oneOf": [
+            {"type": "string", "enum": ["untrusted", "never"]},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["granular"],
+              "properties": {
+                "granular": {
+                  "type": "object",
+                  "required": ["sandbox"],
+                  "properties": {
+                    "sandbox": {"type": "boolean"}
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  use_tag_as_union_variant_name.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Literal
+
+        from pydantic import BaseModel, ConfigDict, RootModel
+
+
+        class PetCat(BaseModel):
+            type: Literal['cat']
+            meows: bool
+
+
+        class PetDog(BaseModel):
+            type: Literal['dog']
+            barks: bool
+
+
+        class Pet(RootModel[PetCat | PetDog]):
+            root: PetCat | PetDog
+
+
+        class Type(Enum):
+            exec = 'exec'
+
+
+        class LocalShellActionExec(BaseModel):
+            command: list[str]
+            type: Type
+
+
+        class LocalShellAction(RootModel[LocalShellActionExec]):
+            root: LocalShellActionExec
+
+
+        class AskForApproval1(Enum):
+            untrusted = 'untrusted'
+            never = 'never'
+
+
+        class Granular(BaseModel):
+            sandbox: bool
+
+
+        class AskForApprovalGranular(BaseModel):
+            model_config = ConfigDict(
+                extra='forbid',
+            )
+            granular: Granular
+
+
+        class AskForApproval(RootModel[AskForApproval1 | AskForApprovalGranular]):
+            root: AskForApproval1 | AskForApprovalGranular
+
+
+        class Session(BaseModel):
+            pet: Pet
+            action: LocalShellAction
+            approval: AskForApproval
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  use_tag_as_union_variant_name.json
+        #   timestamp: 2019-07-26T00:00:00+00:00
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Literal
+
+        from pydantic import BaseModel, ConfigDict, RootModel
+
+
+        class Pet1(BaseModel):
+            type: Literal['cat']
+            meows: bool
+
+
+        class Pet2(BaseModel):
+            type: Literal['dog']
+            barks: bool
+
+
+        class Pet(RootModel[Pet1 | Pet2]):
+            root: Pet1 | Pet2
+
+
+        class Type(Enum):
+            exec = 'exec'
+
+
+        class LocalShellAction1(BaseModel):
+            command: list[str]
+            type: Type
+
+
+        class LocalShellAction(RootModel[LocalShellAction1]):
+            root: LocalShellAction1
+
+
+        class AskForApproval1(Enum):
+            untrusted = 'untrusted'
+            never = 'never'
+
+
+        class Granular(BaseModel):
+            sandbox: bool
+
+
+        class AskForApproval2(BaseModel):
+            model_config = ConfigDict(
+                extra='forbid',
+            )
+            granular: Granular
+
+
+        class AskForApproval(RootModel[AskForApproval1 | AskForApproval2]):
+            root: AskForApproval1 | AskForApproval2
+
+
+        class Session(BaseModel):
+            pet: Pet
+            action: LocalShellAction
+            approval: AskForApproval
+        ```
+
+        <!-- fmt: on -->
+
+---
+
 ## `--use-title-as-name` {#use-title-as-name}
 
 Use schema title as the generated class name.
@@ -4454,7 +7823,7 @@ This is useful when schemas have descriptive titles that should be preserved.
 !!! tip "Usage"
 
     ```bash
-    datamodel-codegen --input schema.json --use-title-as-name # (1)!
+    datamodel-codegen --input titles.json --use-title-as-name # (1)!
     ```
 
     1. :material-arrow-left: `--use-title-as-name` - the option documented here
@@ -4629,5 +7998,144 @@ This is useful when schemas have descriptive titles that should be preserved.
     ```
 
     <!-- fmt: on -->
+
+---
+
+## `--use-unmapped-variant-tag-values` {#use-unmapped-variant-tag-values}
+
+Give a mapped variant the unmapped values of its tag property.
+
+A discriminated variant whose tag property admits several values, `Cat.kind: enum [cat, kitty]`, is selected by every
+one of them in the schema's `oneOf`. Without this option a variant that a mapping key names takes only its mapping
+keys, `Literal['cat']`, as in 0.97.0, so `{"kind": "kitty"}`, which the schema accepts, is rejected. With it the
+variant keeps its mapping keys and also takes the values of its tag property that no mapping key and no other variant
+claim, `Literal['cat', 'kitty']`, so the union accepts the documents of the variant that carry them. A value that
+another variant also admits stays rejected, as a tag selects one variant. A variant that no mapping key names takes
+those values without the option. A msgspec Struct keeps its one tag.
+
+!!! tip "Usage"
+
+    ```bash
+    datamodel-codegen --input several_values_mapped.yaml --use-unmapped-variant-tag-values # (1)!
+    ```
+
+    1. :material-arrow-left: `--use-unmapped-variant-tag-values` - the option documented here
+
+??? example "Examples"
+
+    **Input Schema:**
+
+    ```yaml
+    openapi: '3.1.0'
+    info: {title: A mapped variant whose tag property admits several values, version: 1.0.0}
+    paths: {}
+    components:
+      schemas:
+        Cat:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string, enum: [cat, kitty]}
+            name: {type: string}
+        Dog:
+          type: object
+          required: [kind]
+          properties:
+            kind: {type: string, enum: [dog]}
+            bark: {type: boolean}
+        Pet:
+          oneOf:
+            - $ref: '#/components/schemas/Cat'
+            - $ref: '#/components/schemas/Dog'
+          discriminator:
+            propertyName: kind
+            mapping:
+              cat: '#/components/schemas/Cat'
+              dog: '#/components/schemas/Dog'
+    ```
+
+    **Output:**
+
+    === "With Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  several_values_mapped.yaml
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Kind(Enum):
+            cat = 'cat'
+            kitty = 'kitty'
+
+
+        class Cat(BaseModel):
+            kind: Literal['cat', 'kitty']
+            name: str | None = None
+
+
+        class Kind1(Enum):
+            dog = 'dog'
+
+
+        class Dog(BaseModel):
+            kind: Literal['dog']
+            bark: bool | None = None
+
+
+        class Pet(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+        ```
+
+        <!-- fmt: on -->
+
+    === "Without Option"
+
+        <!-- fmt: off -->
+
+        ```python
+        # generated by datamodel-codegen:
+        #   filename:  several_values_mapped.yaml
+
+        from __future__ import annotations
+
+        from enum import Enum
+        from typing import Literal
+
+        from pydantic import BaseModel, Field, RootModel
+
+
+        class Kind(Enum):
+            cat = 'cat'
+            kitty = 'kitty'
+
+
+        class Cat(BaseModel):
+            kind: Literal['cat']
+            name: str | None = None
+
+
+        class Kind1(Enum):
+            dog = 'dog'
+
+
+        class Dog(BaseModel):
+            kind: Literal['dog']
+            bark: bool | None = None
+
+
+        class Pet(RootModel[Cat | Dog]):
+            root: Cat | Dog = Field(..., discriminator='kind')
+        ```
+
+        <!-- fmt: on -->
 
 ---

@@ -16,44 +16,34 @@ from io import UnsupportedOperation
 from os import SEEK_END, SEEK_SET, urandom
 from typing import TYPE_CHECKING, Final, Generic, Literal, NoReturn, TypeAlias, TypeVar, cast
 
-from typing_extensions import TypeAliasType, TypeIs
+import httpx2
+from typing_extensions import TypeIs, override
 
 from ..model_codecs.errors import CodecError, ParameterEncodingError
+from ..model_codecs.media import JSON_MEDIA_TYPE, media_kind
 from ..model_codecs.media import json_bytes as _json_bytes
-from ..model_codecs.media import media_kind
 from ..model_codecs.parameters import ParameterPlan, part_pairs
 from ..model_codecs.unset import UNSET
 from .bodies import AsyncBinaryBody, SyncBinaryBody, is_binary_input, next_chunk
 from .body_sources import BinaryBodies, BodyBindings, BoundBody
-from .errors import DecodeError
+from .errors import request_failure
 from .logical import in_thread
-from .media import encode_text, most_specific, normalized, with_charset
+from .media import encode_text
+from .parts import MEDIA_OUTSIDE_ENCODING, PartPlan
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Iterator
-    from typing import Any, Protocol
+    from typing import Any
 
     from ..model_codecs.media import JSONValue
     from .bodies import BinaryContent, BinarySource
     from .content import AsyncContent, BodyEntry, SyncContent
 
-    class PartCodec(Protocol):
-        """The codec of a sent member's values, as the generated operation registry binds it."""
-
-        def dump(self, value: Any) -> object:
-            """Return the JSON value of a value."""
-            ...
-
-        @property
-        def errors(self) -> tuple[type[Exception], ...]:
-            """Return the failures of the codec's backend."""
-            ...
-
 
 PartT = TypeVar("PartT")
 PartT_co = TypeVar("PartT_co", covariant=True)
-PartKind: TypeAlias = Literal["string", "integer", "number", "boolean", "json"]
 ContentT_co = TypeVar("ContentT_co", bound="SyncBinaryBody | AsyncBinaryBody", covariant=True)
+ItemT_co = TypeVar("ItemT_co", covariant=True)
 Entry: TypeAlias = tuple[str, str | None, object, str | None, tuple[tuple[str, str], ...]]
 
 _MULTIPART: Final = "A multipart body must be a MultipartBody or an AsyncMultipartBody"
@@ -61,7 +51,6 @@ _PART: Final = "A multipart part must be a FieldPart or a FilePart named by a st
 _SYNC: Final = (
     "A multipart file part must be read synchronously: bytes, a binary file object, a path, or an iterable of bytes"
 )
-_MEDIA: Final = "A part's media type must fall within its member's encoding"
 _TEXT: Final = "A text part carries a scalar"
 _DISPOSITION: Final = "A part's Content-Disposition comes from its name and filename, so its headers may not name it"
 _CLAIMED: Final = "Two form-data members write parts of the same name"
@@ -72,7 +61,8 @@ _FORM_DATA: Final = "multipart/form-data"
 class FieldPart(Generic[PartT_co]):
     """A form-data part that is not a file: a named value, sent with the media type and headers it names.
 
-    A string is sent as it is, another scalar as JSON text, and an object or array as JSON; UNSET leaves it out.
+    A string is sent as it is, another scalar as JSON text, and an object or array as JSON; UNSET or None leaves it
+    out, as a form cannot write null.
     """
 
     __slots__ = ("_content_type", "_headers", "_name", "_value")
@@ -85,6 +75,7 @@ class FieldPart(Generic[PartT_co]):
         headers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         """Keep the part's name, value, media type, and extra headers in their order."""
+        super().__init__()
         self._name = name
         self._value: PartT_co | UNSET = value
         self._content_type = content_type
@@ -125,6 +116,7 @@ class FilePart(Generic[ContentT_co]):
         headers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         """Keep the part's name, body, filename, media type, and extra headers in their order."""
+        super().__init__()
         self._name = name
         self._content = content
         self._filename = filename
@@ -157,87 +149,46 @@ class FilePart(Generic[ContentT_co]):
         return self._headers
 
 
-class MultipartBody(Generic[PartT]):
+class OrderedParts(Generic[ItemT_co]):
+    """Parts in their order, as a multipart body or response holds them."""
+
+    __slots__ = ("_parts",)
+
+    def __init__(self, parts: tuple[ItemT_co, ...]) -> None:
+        """Keep the parts in their order."""
+        super().__init__()
+        self._parts = parts
+
+    @property
+    def parts(self) -> tuple[ItemT_co, ...]:
+        """Return the parts in their order."""
+        return self._parts
+
+
+class MultipartBody(OrderedParts[FilePart[SyncBinaryBody] | FieldPart[PartT]]):
     """The ordered parts of a multipart/form-data body a synchronous client sends."""
 
-    __slots__ = ("_parts",)
-
-    def __init__(self, parts: tuple[FilePart[SyncBinaryBody] | FieldPart[PartT], ...]) -> None:
-        """Keep the parts in their order."""
-        self._parts = parts
-
-    @property
-    def parts(self) -> tuple[FilePart[SyncBinaryBody] | FieldPart[PartT], ...]:
-        """Return the parts in their order."""
-        return self._parts
+    __slots__ = ()
 
 
-class AsyncMultipartBody(Generic[PartT]):
+class AsyncMultipartBody(OrderedParts[FilePart[AsyncBinaryBody] | FieldPart[PartT]]):
     """The ordered parts of a multipart/form-data body an asyncio client sends."""
 
-    __slots__ = ("_parts",)
-
-    def __init__(self, parts: tuple[FilePart[AsyncBinaryBody] | FieldPart[PartT], ...]) -> None:
-        """Keep the parts in their order."""
-        self._parts = parts
-
-    @property
-    def parts(self) -> tuple[FilePart[AsyncBinaryBody] | FieldPart[PartT], ...]:
-        """Return the parts in their order."""
-        return self._parts
+    __slots__ = ()
 
 
 if TYPE_CHECKING:
     BodyInput: TypeAlias = SyncBinaryBody | MultipartBody[PartT]
     AsyncBodyInput: TypeAlias = AsyncBinaryBody | AsyncMultipartBody[PartT]
 else:
+    from typing_extensions import TypeAliasType
+
     BodyInput = TypeAliasType("BodyInput", "SyncBinaryBody | MultipartBody[PartT]", type_params=(PartT,))
     AsyncBodyInput = TypeAliasType(
         "AsyncBodyInput",
         "AsyncBinaryBody | AsyncMultipartBody[PartT]",
         type_params=(PartT,),
     )
-
-
-class PartPlan:
-    """How one form-data member is sent or read: its kind, repeats, codec, media types, and style.
-
-    A received part is read in its lexical kind, or as JSON. A sent value is encoded by the codec, when the member
-    has one, and each item of a repeated member becomes its own part. The media types of the member's encoding bound
-    the media type a part names, and the first concrete one is its default. A member whose encoding gives a query
-    style writes a part for each name and value that style gives its value.
-    """
-
-    __slots__ = ("codec", "content_types", "kind", "name", "repeated", "style")
-
-    def __init__(  # noqa: PLR0913
-        self,
-        name: str,
-        kind: PartKind = "string",
-        *,
-        repeated: bool = False,
-        codec: PartCodec | None = None,
-        content_types: tuple[str, ...] = (),
-        style: ParameterPlan | None = None,
-    ) -> None:
-        """Keep the member's name, kind, repeats, codec, media, and style."""
-        self.name = name
-        self.kind: PartKind = kind
-        self.repeated = repeated
-        self.codec = codec
-        self.content_types = content_types
-        self.style = style
-
-    def media(self, named: str | None) -> str | None:
-        """Return the media type of a part: the one it names within the encoding's, or the encoding's default.
-
-        A named media type is sent normalized, with the charset of the declared type it falls within when it names none.
-        """
-        if named is None:
-            return next((media for media in self.content_types if "*" not in media.partition(";")[0]), None)
-        if (wanted := normalized(named)) is None or (declared := most_specific(wanted, self.content_types)) is None:
-            raise ParameterEncodingError(_MEDIA)
-        return with_charset(wanted, declared)
 
 
 _ANY: Final = PartPlan("")
@@ -255,11 +206,6 @@ class FormParts:
     media_type: str
 
 
-def _malformed(name: object, cause: BaseException) -> DecodeError:
-    location = ("body",) if name is None else ("body", name if isinstance(name, str) else "?")
-    return DecodeError(reason="unencodable", direction="request", location=location, cause=cause)
-
-
 def multipart_member(value: JSONValue, media_type: str | None = None) -> tuple[bytes, str | None]:
     """Return a part's bytes and media type: a string as it is, another scalar as JSON text, the rest as JSON.
 
@@ -271,18 +217,14 @@ def multipart_member(value: JSONValue, media_type: str | None = None) -> tuple[b
             case str():
                 return value.encode(), None
             case Mapping() | list():
-                return _json_bytes(value), "application/json"
+                return _json_bytes(value), JSON_MEDIA_TYPE
             case _:
                 return _json_bytes(value), None
-    match media_kind(media_type), value:
-        case "json", _:
-            return _json_bytes(value), media_type
-        case _, Mapping() | list():
-            raise ParameterEncodingError(_TEXT)
-        case _, str():
-            return encode_text(value, media_type), media_type
-        case _:
-            return encode_text(_json_bytes(value).decode(), media_type), media_type
+    if media_kind(media_type) == "json":
+        return _json_bytes(value), media_type
+    if isinstance(value, (Mapping, list)):
+        raise ParameterEncodingError(_TEXT)
+    return encode_text(value if isinstance(value, str) else _json_bytes(value).decode(), media_type), media_type
 
 
 def _entry(
@@ -307,7 +249,7 @@ def _part_headers(media_type: str | None, headers: tuple[tuple[str, str], ...]) 
             written[name] = f"{written[name]}, {value}"
             continue
         if folded == "content-type":
-            written.pop("Content-Type", None)
+            _ = written.pop("Content-Type", None)
         names[folded] = key
         written[key] = value
     return written
@@ -323,48 +265,57 @@ def native_files(entries: Iterable[Entry], contents: Iterable[object] | None = N
     ]
 
 
-def _encoded(entries: list[Entry], media_type: str | None) -> tuple[bytes | FormParts, str | None]:
+def _encoded(entries: list[Entry], media_type: str | None) -> tuple[bytes | FormParts, str]:
     """Return a body's bytes, or else its streamed parts, and its media type with a new boundary.
 
     The media type is the one the call sends, multipart/form-data without one, its other parameters kept. A body
-    without parts has no media type, as HTTPX2 sends none. A part header naming Content-Disposition is refused, as
-    HTTPX2 writes it itself, and HTTPX2 checks every part's name and headers before any file input is opened.
+    without parts is its close delimiter alone, which HTTPX2 would not send. A part header naming Content-Disposition
+    is refused, as HTTPX2 writes it itself, and HTTPX2 checks every part's name and headers before any file input is
+    opened.
     """
-    import httpx2  # noqa: PLC0415 - The generator imports this module's plans without HTTPX2.
-
     if any(key.lower() == "content-disposition" for _, _, _, _, headers in entries for key, _ in headers):
-        raise _malformed(None, ValueError(_DISPOSITION))
+        raise request_failure(("body",), cause=ValueError(_DISPOSITION))
+    boundary = urandom(16).hex()
+    sent = f"{media_type or _FORM_DATA}; boundary={boundary}"
+    if not entries:
+        return f"--{boundary}--\r\n".encode(), sent
     try:
-        if not entries:
-            return b"", None
-        sent = f"{media_type or _FORM_DATA}; boundary={urandom(16).hex()}"
         if all(type(content) is bytes for _, _, content, _, _ in entries):
             return httpx2.Request("POST", "/", headers={"Content-Type": sent}, files=native_files(entries)).read(), sent
-        httpx2.Request("POST", "/", files=native_files(entries, (b"" for _ in entries)))
+        _ = httpx2.Request("POST", "/", files=native_files(entries, (b"" for _ in entries)))
     except (TypeError, ValueError) as error:
-        raise _malformed(None, error) from None
+        raise request_failure(("body",), cause=error) from None
     return FormParts(tuple(entries), sent), sent
 
 
-def encode_multipart(
-    value: JSONValue,
-    content_types: Mapping[str, str] | None = None,
-    styled: Mapping[str, ParameterPlan] | None = None,
-    sent: str | None = None,
-) -> tuple[bytes | FormParts, str | None]:
+def _shaped(plan: PartPlan | None) -> Literal["application/json"] | None:
+    """Return the media type a member's plan gives each value: JSON for the JSON kind, else the value's shape's."""
+    return JSON_MEDIA_TYPE if plan is not None and plan.kind == "json" else None
+
+
+def encode_multipart(value: JSONValue, form: MultipartForm, sent: str | None = None) -> tuple[bytes | FormParts, str]:
     """Encode an object as ordered form-data parts, repeating a part for each array member; an empty one writes none.
 
-    The body is sent in the media type `sent` names. A member with an encoding's media type is written in it. A member
-    in `styled` writes a part for each name and value its query style gives, without percent-encoding, and no two
-    members may then write parts of the same name.
+    A form cannot write null, so a None member is left out as an unset one is.
+
+    The body is sent in the media type `sent` names. A member with an encoding's media type in the form is written in
+    it. A member the form encodes writes a part for each name and value its query style gives, without
+    percent-encoding, and no two members may then write parts of the same name. A member the form plans, or else any
+    member when it plans the others, is written as its plan says: a part for each item only when it repeats, as JSON
+    when it is of the JSON kind.
     """
     if not isinstance(value, Mapping):
         msg = "A multipart form value must be an object"
         raise ParameterEncodingError(msg)
+    content_types = dict(form.content_types)
+    styled = {plan.name: plan for plan in form.encoded}
+    plans = {plan.name: plan for plan in form.parts or ()}
     entries: list[Entry] = []
     owners: dict[str, str] = {}
     for name, item in value.items():
-        if styled and (style := styled.get(name)) is not None:
+        if item is None:
+            continue
+        if (style := styled.get(name)) is not None:
             pairs = part_pairs(style, item)
             if any(owners.setdefault(key, name) != name for key, _ in pairs):
                 raise ParameterEncodingError(_CLAIMED)
@@ -372,15 +323,17 @@ def encode_multipart(
             continue
         if styled and owners.setdefault(name, name) != name:
             raise ParameterEncodingError(_CLAIMED)
-        declared = None if content_types is None else content_types.get(name)
-        for member in item if isinstance(item, list) else (item,):
-            content, media_type = multipart_member(member, declared)
+        plan = plans.get(name, form.additional)
+        for member in item if isinstance(item, list) and (plan is None or plan.repeated) else (item,):
+            content, media_type = multipart_member(member, content_types.get(name) or _shaped(plan))
             entries.append(_entry(name, content, media_type))
     return _encoded(entries, sent)
 
 
 def _refused(part: object) -> NoReturn:
-    raise _malformed(getattr(part, "name", "?"), TypeError(_PART))
+    name = getattr(part, "name", "?")
+    location = ("body",) if name is None else ("body", name if isinstance(name, str) else "?")
+    raise request_failure(location, cause=TypeError(_PART))
 
 
 def _errors(plan: PartPlan) -> tuple[type[Exception], ...]:
@@ -388,12 +341,12 @@ def _errors(plan: PartPlan) -> tuple[type[Exception], ...]:
 
 
 def _field(part: FieldPart[object], plan: PartPlan) -> list[Entry]:
-    """Return a field part's entries, one for each item of a repeated member and none for UNSET.
+    """Return a field part's entries, one for each item of a repeated member and none for UNSET or None.
 
     A styled member writes a part for each name and value its style gives, without percent-encoding, in the charset of
     the media type its part names, UTF-8 without one.
     """
-    if (value := part.value) is UNSET:
+    if (value := part.value) is UNSET or value is None:
         return []
     try:
         wire = cast("JSONValue", value if (codec := plan.codec) is None else codec.dump(value))
@@ -411,32 +364,36 @@ def _field(part: FieldPart[object], plan: PartPlan) -> list[Entry]:
         items = wire if plan.repeated and isinstance(wire, list) else (wire,)
         return [_member(part, item, plan) for item in items]
     except _errors(plan) as error:
-        raise _malformed(part.name, error) from None
+        raise request_failure(("body", part.name), cause=error) from None
 
 
 def _member(part: FieldPart[object], item: JSONValue, plan: PartPlan) -> Entry:
     if plan.content_types:
         content, media_type = multipart_member(item, plan.media(part.content_type))
     else:
-        content, shaped = multipart_member(item)
+        content, shaped = multipart_member(item, _shaped(plan))
         media_type = part.content_type or shaped
     return _entry(part.name, content, media_type, part.headers)
 
 
 def _file(part: FilePart[SyncBinaryBody | AsyncBinaryBody], plan: PartPlan) -> Entry:
-    if not is_binary_input(part.content):
-        raise _malformed(part.name, TypeError(_SYNC))
+    """Return a file part's entry, the text of a member typed `str` in the charset of the part's media type."""
+    content = part.content
+    text = content if plan.text and isinstance(content, str) else None
+    if text is None and not is_binary_input(content):
+        raise request_failure(("body", part.name), cause=TypeError(_SYNC))
     try:
         media_type = plan.media(part.content_type) if plan.content_types else part.content_type
         if media_type is None and plan.content_types:
-            raise ParameterEncodingError(_MEDIA)
+            raise ParameterEncodingError(MEDIA_OUTSIDE_ENCODING)
+        sent = content if text is None else encode_text(text, media_type or _OCTETS)
     except (CodecError, TypeError, AttributeError) as error:
-        raise _malformed(part.name, error) from None
-    return _entry(part.name, part.content, media_type or _OCTETS, part.headers, part.filename)
+        raise request_failure(("body", part.name), cause=error) from None
+    return _entry(part.name, sent, media_type or _OCTETS, part.headers, part.filename)
 
 
 def _named(part: object) -> bool:
-    return isinstance(getattr(part, "name", None), str) and isinstance(part, FieldPart | FilePart)
+    return isinstance(getattr(part, "name", None), str) and isinstance(part, (FieldPart, FilePart))
 
 
 def is_file_part(value: object) -> TypeIs[FilePart[SyncBinaryBody | AsyncBinaryBody]]:
@@ -453,13 +410,13 @@ def encode_parts(
     plans: tuple[PartPlan, ...] | None = None,
     additional: PartPlan | None = None,
     sent: str | None = None,
-) -> tuple[bytes | FormParts, str | None]:
+) -> tuple[bytes | FormParts, str]:
     """Encode the parts a call gives in their order, each by the plan of its member when the schema has them.
 
     A file part without a media type is sent as application/octet-stream, and the body in the media type `sent` names.
     """
     if not is_multipart(body):
-        raise _malformed(None, TypeError(_MULTIPART))
+        raise request_failure(("body",), cause=TypeError(_MULTIPART))
     declared = {} if plans is None else {plan.name: plan for plan in plans}
     entries: list[Entry] = []
     for part in body.parts:
@@ -482,6 +439,7 @@ class PartFile:
     __slots__ = ("_chunks", "_content")
 
     def __init__(self, content: BinaryContent) -> None:
+        super().__init__()
         self._content = content
         self._chunks: Iterator[bytes] | None = None
 
@@ -515,8 +473,7 @@ class MultipartAttempt:
 
         A threaded attempt, one with a file the call opened from a path, is read in a thread in async mode.
         """
-        import httpx2  # noqa: PLC0415 - The generator imports this module's plans without HTTPX2.
-
+        super().__init__()
         self._threaded = threaded
         native = httpx2.Request(
             "POST",
@@ -550,7 +507,8 @@ class MultipartForm:
     """How a form-data body is written: the parts a call gives, checked by its members' plans, or an object's members.
 
     An object's members are written in the media types of their encodings, and a member in `encoded` writes a part for
-    each name and value its query style gives.
+    each name and value its query style gives. With `members`, `parts` plans the members written as JSON, or every
+    member when `additional` plans the other properties as JSON.
     """
 
     parts: tuple[PartPlan, ...] | None = None
@@ -559,16 +517,11 @@ class MultipartForm:
     content_types: tuple[tuple[str, str], ...] = ()
     encoded: tuple[ParameterPlan, ...] = ()
 
-    def encode(self, value: object, sent: str) -> tuple[bytes | FormParts, str | None]:
+    def encode(self, value: object, sent: str) -> tuple[bytes | FormParts, str]:
         """Return the body and its media type, which keeps the sent type's parameters beside its boundary."""
         if not self.members:
             return encode_parts(value, self.parts, self.additional, sent)
-        return encode_multipart(
-            cast("JSONValue", value),
-            dict(self.content_types) if self.content_types else None,
-            {plan.name: plan for plan in self.encoded} if self.encoded else None,
-            sent,
-        )
+        return encode_multipart(cast("JSONValue", value), self, sent)
 
 
 class BoundParts(BoundBody):
@@ -580,6 +533,7 @@ class BoundParts(BoundBody):
         super().__init__(pieces, bindings)
         self._parts = parts
 
+    @override
     def attempt(self) -> SyncContent:
         """Encode the parts for one synchronous attempt, each file part opened from its captured position."""
         parts = self._parts
@@ -589,6 +543,7 @@ class BoundParts(BoundBody):
             parts.media_type,
         )
 
+    @override
     async def aattempt(self) -> AsyncContent:
         """Encode the parts for one asynchronous attempt, read in a thread when the call opened a path."""
         parts = self._parts
@@ -606,6 +561,7 @@ class MultipartBodies(BinaryBodies):
     __slots__ = ()
 
     @staticmethod
+    @override
     def inputs(body: object) -> Iterable[object]:
         """Return a body's native input, or the file inputs of a multipart body's parts."""
         if is_multipart(body):
@@ -613,6 +569,7 @@ class MultipartBodies(BinaryBodies):
         return (body,)
 
     @staticmethod
+    @override
     def bind(content: object, entry: BodyEntry | None, *, asynchronous: bool) -> BoundBody:
         """Bind a native input, or each file input of a multipart body's parts, without buffering native streams."""
         if not isinstance(content, FormParts):
@@ -625,6 +582,7 @@ class MultipartBodies(BinaryBodies):
         return BoundParts(pieces, bindings, content)
 
     @staticmethod
+    @override
     def raw(body: object) -> tuple[object, str | None]:
         """Return a raw call's body as it is sent: a multipart body's parts encoded, any other body as it is given."""
         return encode_parts(body) if is_multipart(body) else (body, None)
